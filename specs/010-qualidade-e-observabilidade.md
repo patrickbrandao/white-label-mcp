@@ -18,7 +18,7 @@ Depende de: 001, 002, 004, 005, 006
 
 - RF-01: `scripts/verify.sh quick` compara com o ponto em que o trabalho saiu do `main`, incluindo arquivos ainda sem commit; `WLM_BASE` informa outro ponto. A linha `//! verify: <módulos>` em um teste de integração o limita às mudanças nesses módulos; sem ela, ele roda a cada mudança em `src/`. Roda todas as etapas mesmo após uma falha e devolve erro se alguma falhar.
 - RF-02: `scripts/verify.sh full` para na primeira falha.
-- RF-03: ambos mostram, no fim, o resultado e o tempo de cada etapa.
+- RF-03: ambos mostram, no fim, o resultado e o tempo de cada etapa. Os testes rodam em paralelo, com até 4 processos, e o resumo mostra quantos foram aprovados, falharam e foram ignorados. O teste de carga roda sempre sozinho.
 - RF-04: `quick` aceita um filtro de testes depois de `--`.
 - A cobertura conta só o código do produto: os módulos de teste ficam fora da conta.
 
