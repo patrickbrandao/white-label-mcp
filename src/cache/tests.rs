@@ -5,7 +5,11 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use tokio::time::{sleep, timeout};
 
-use super::{Active, CacheSource, Handle, store::Store};
+use super::{
+    Active, CacheSource, Handle,
+    store::Store,
+    value::{Key, Value},
+};
 use crate::content::{
     changes::{Change, Interest, Subscription},
     model::{List, Listed, SKILL_FILE},
@@ -467,6 +471,89 @@ async fn replaced_and_released_items_count_while_they_are_sent() {
         pass(Duration::from_secs(1)).await;
         assert!(expected.contains(&rig.bytes()), "{}", rig.bytes());
     }
+}
+
+fn file_key(path: &str) -> Key {
+    Key::File(Arc::new(uri(path)))
+}
+
+/// Quem recebeu um item ainda vai pegar o conteúdo, sem a trava. Se ele fosse
+/// dado como livre antes disso, o cache passaria do teto.
+#[tokio::test(start_paused = true)]
+async fn items_already_delivered_are_not_free() {
+    let (rig, active, held) = crowded().await;
+    let name = "".into();
+    let cached = |path| {
+        let mut shelf = rig.source.0.shelf();
+        shelf.get(&name, &file_key(path)).unwrap().0.clone()
+    };
+    let delivered = ["a", "b"].map(cached);
+    // Os envios terminam; resta quem tem só o item.
+    drop(held);
+    let resource = active.read(&uri("c")).await.unwrap();
+    assert!(matches!(resource.body, Body::Parts { .. }));
+    assert!(rig.bytes() > 200_000);
+    let contents = delivered.each_ref().map(Value::content);
+    drop(delivered);
+    assert!(rig.bytes() > 200_000);
+    drop(contents);
+    pass(Duration::from_secs(1)).await;
+    assert_eq!(text(&active, &uri("c")).await.unwrap().len(), 100_000);
+    rig.bytes();
+}
+
+/// A checagem de mudanças não prende o conteúdo do que confere.
+#[tokio::test(start_paused = true)]
+async fn items_being_checked_can_leave() {
+    let (rig, active, held) = crowded().await;
+    drop(held);
+    let checked = rig.source.0.shelf().servers[""].fresh();
+    assert_eq!(text(&active, &uri("c")).await.unwrap().len(), 100_000);
+    let mut shelf = rig.source.0.shelf();
+    let state = shelf.servers.get_mut("").unwrap();
+    assert!(state.peek(&file_key("a")).is_none());
+    // Um item novo com a mesma chave não é o que foi conferido.
+    for (key, id, _) in &checked {
+        state.mark_same_stale(key, id + 1000);
+    }
+    let fresh = state.fresh().len();
+    assert!(fresh > 0);
+    for (key, id, _) in &checked {
+        state.mark_same_stale(key, *id);
+    }
+    assert!(state.fresh().len() < fresh);
+}
+
+/// Um conteúdo que saiu do cache durante a releitura e volta com ela conta uma
+/// só vez, e é devolvido no fim.
+#[tokio::test(start_paused = true)]
+async fn content_that_returns_to_the_cache_counts_once() {
+    let (rig, active, held) = crowded().await;
+    let name = "".into();
+    let key = file_key("a");
+    let before = rig.bytes();
+    let again = {
+        let mut shelf = rig.source.0.shelf();
+        assert!(shelf.remove("", &key).is_none(), "it is being sent");
+        let Some((Value::File(old), _)) = shelf.get(&name, &file_key("b")) else {
+            panic!("the file must be in the cache");
+        };
+        // A releitura de um arquivo que não mudou devolve o mesmo conteúdo.
+        let again = Value::File(Arc::new((**old).clone()));
+        assert!(shelf.remove("", &file_key("b")).is_none());
+        again
+    };
+    assert_eq!(rig.bytes(), before);
+    {
+        let mut shelf = rig.source.0.shelf();
+        let (garbage, is_kept) = shelf.insert(&name, file_key("b"), again);
+        assert!(is_kept && garbage.len() == 1);
+    }
+    assert_eq!(rig.bytes(), before);
+    drop((active, held));
+    pass(IDLE + Duration::from_secs(1)).await;
+    assert_eq!(rig.bytes(), 0);
+    assert!(!rig.source.0.shelf().has_leaving());
 }
 
 /// 005 RF-16 e RF-18: acima do limite de itens, vale a lista anterior.

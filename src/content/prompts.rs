@@ -42,8 +42,18 @@ pub fn load_instructions(
 }
 
 impl Instructions {
+    pub fn version(&self) -> InstructionsVersion {
+        InstructionsVersion(self.signature)
+    }
+}
+
+/// O que basta para conferir o arquivo, sem manter o texto na RAM.
+#[derive(Debug)]
+pub struct InstructionsVersion(u64);
+
+impl InstructionsVersion {
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
-        Ok(items_signature(&instructions_item(folder)?) == self.signature)
+        Ok(items_signature(&instructions_item(folder)?) == self.0)
     }
 }
 
@@ -165,8 +175,24 @@ pub fn load_body(
 }
 
 impl Body {
+    pub fn version(&self) -> BodyVersion {
+        BodyVersion {
+            info: Arc::clone(self.prompt.info()),
+            signature: self.signature,
+        }
+    }
+}
+
+/// O que basta para conferir o arquivo, sem manter o corpo na RAM.
+#[derive(Debug)]
+pub struct BodyVersion {
+    info: Arc<PromptInfo>,
+    signature: u64,
+}
+
+impl BodyVersion {
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
-        let item = body_item(folder, &self.prompt.info().name)?;
+        let item = body_item(folder, &self.info.name)?;
         Ok(items_signature(&item) == self.signature)
     }
 }
@@ -306,9 +332,9 @@ mod tests {
         let folder = TestFolder::new(&[("prompts/a.md", "one"), ("prompts/b.md", "x")]);
         let first = load(&folder.open(), None, |_| None).unwrap();
         let first_body = body(&folder, "a", None).unwrap();
-        assert!(first_body.is_current(&folder.open()).unwrap());
+        assert!(first_body.version().is_current(&folder.open()).unwrap());
         folder.write("prompts/a.md", "{{broken}}");
-        assert!(!first_body.is_current(&folder.open()).unwrap());
+        assert!(!first_body.version().is_current(&folder.open()).unwrap());
         assert_ne!(signature(&folder.open()).unwrap(), first.signature());
 
         let second = load(&folder.open(), Some(&first), |_| None).unwrap();
@@ -330,7 +356,7 @@ mod tests {
         let none = load(None);
         assert_eq!(none.text, None);
         folder.write("INSTRUCTIONS.md", "Use com calma.\n");
-        assert!(!none.is_current(&folder.open()).unwrap());
+        assert!(!none.version().is_current(&folder.open()).unwrap());
         let some = load(Some(&none));
         assert_eq!(some.text.as_deref(), Some("Use com calma.\n"));
         folder.write("INSTRUCTIONS.md", [0xff]);

@@ -13,7 +13,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::value::{Content, Key, ListKind, Name, Value};
+use super::value::{Key, ListKind, Name, Value, Version};
 use crate::content::{
     changes::{Change, ChangeHub},
     disk::Stamp,
@@ -25,23 +25,7 @@ use crate::content::{
 /// Valores retirados. Descarte-os depois de soltar a trava.
 pub type Garbage = Vec<Value>;
 /// Resultado de uma leitura, entregue a todos os que esperam por ela.
-pub type Flight = watch::Receiver<Option<Result<Option<Landed>, LoadFailed>>>;
-
-/// Valor lido. Enquanto não chega a quem o pediu, o conteúdo conta como em uso.
-#[derive(Clone, Debug)]
-pub struct Landed {
-    pub value: Value,
-    _content: Option<Content>,
-}
-
-impl From<Value> for Landed {
-    fn from(value: Value) -> Self {
-        Self {
-            _content: value.content(),
-            value,
-        }
-    }
-}
+pub type Flight = watch::Receiver<Option<Result<Option<Value>, LoadFailed>>>;
 
 pub struct Shelf {
     max_bytes: u64,
@@ -49,7 +33,8 @@ pub struct Shelf {
     bytes: u64,
     items: usize,
     /// O que saiu do cache enquanto era enviado a um cliente, com o tamanho.
-    /// Continua no teto até o envio terminar (005 RF-05).
+    /// Continua no teto até o envio terminar (005 RF-05). Dois valores daqui e
+    /// de `servers` nunca têm o mesmo conteúdo.
     leaving: Vec<(Value, u64)>,
     /// Há uma tarefa que descarta o que terminou de ser enviado?
     pub is_swept: bool,
@@ -95,6 +80,8 @@ struct Entry {
     value: Value,
     cost: u64,
     tick: u64,
+    /// Distingue este item de outro guardado depois com a mesma chave.
+    id: u64,
     /// O arquivo mudou: vale só até a próxima leitura, ou se ela falhar.
     stale: bool,
 }
@@ -141,11 +128,11 @@ impl State {
         self.bytes
     }
 
-    /// Itens que ainda valem.
-    pub fn fresh(&self) -> Vec<(Key, Value)> {
+    /// Itens que ainda valem, para conferir no disco.
+    pub fn fresh(&self) -> Vec<(Key, u64, Version)> {
         let fresh = self.entries.iter().filter(|(_, entry)| !entry.stale);
         fresh
-            .map(|(key, entry)| (key.clone(), entry.value.clone()))
+            .map(|(key, entry)| (key.clone(), entry.id, entry.value.version()))
             .collect()
     }
 
@@ -161,9 +148,9 @@ impl State {
     }
 
     /// Marca o item, se ele ainda for o que foi conferido.
-    pub fn mark_value_stale(&mut self, key: &Key, value: &Value) {
-        if self.peek(key).is_some_and(|it| it.is_same(value)) {
-            self.mark_stale(key);
+    pub fn mark_same_stale(&mut self, key: &Key, id: u64) {
+        if let Some(entry) = self.entries.get_mut(key).filter(|it| it.id == id) {
+            entry.stale = true;
         }
     }
 
@@ -331,16 +318,24 @@ impl Shelf {
     #[must_use]
     pub fn insert(&mut self, name: &Name, key: Key, value: Value) -> (Garbage, bool) {
         let cost = value.cost(&key);
-        let mut garbage = match self.take(name, &key) {
-            // O conteúdo continua no cache, com o item novo.
-            Some((old, _)) if old.shares_content(&value) => vec![old],
-            Some((old, cost)) => Garbage::from_iter(self.retire(old, cost)),
-            None => Garbage::new(),
-        };
+        let mut garbage = Garbage::new();
+        // O conteúdo pode ser o da versão anterior, que está no cache ou, se saiu
+        // dele durante a leitura, em `leaving`. Passa a contar só no item novo.
+        let mut same = self.take_leaving(&value);
+        if let Some((old, cost)) = self.take(name, &key) {
+            if old.shares_content(&value) {
+                same = Some((old, cost));
+            } else {
+                garbage.extend(self.retire(old, cost));
+            }
+        }
         if !self.make_room(cost, &mut garbage) {
+            // Quem tem o conteúdo continua com ele.
+            garbage.extend(same.and_then(|(old, cost)| self.retire(old, cost)));
             garbage.push(value);
             return (garbage, false);
         }
+        garbage.extend(same.map(|(old, _)| old));
         self.tick += 1;
         let tick = self.tick;
         self.order.insert(tick, (Arc::clone(name), key.clone()));
@@ -352,10 +347,12 @@ impl Shelf {
             value,
             cost,
             tick,
+            id: tick,
             stale: false,
         };
         state.entries.insert(key.clone(), entry);
         state.reconcile(&key);
+        debug_assert!(self.bytes <= self.max_bytes);
         (garbage, true)
     }
 
@@ -432,12 +429,19 @@ impl Shelf {
         None
     }
 
+    /// Retira de `leaving` o valor com o mesmo conteúdo de `value`.
+    fn take_leaving(&mut self, value: &Value) -> Option<(Value, u64)> {
+        let mut leaving = self.leaving.iter();
+        let index = leaving.position(|(it, _)| it.shares_content(value))?;
+        let (value, cost) = self.leaving.swap_remove(index);
+        self.bytes -= cost;
+        Some((value, cost))
+    }
+
     /// Retira o que terminou de ser enviado.
     #[must_use]
     pub fn sweep(&mut self) -> Garbage {
-        let done = self
-            .leaving
-            .extract_if(.., |(value, _)| value.is_disposable());
+        let done = self.leaving.extract_if(.., |(value, _)| !value.is_in_use());
         let mut garbage = Garbage::new();
         for (value, cost) in done {
             self.bytes -= cost;

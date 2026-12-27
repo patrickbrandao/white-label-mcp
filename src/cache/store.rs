@@ -15,7 +15,7 @@ use tokio::{
 
 use super::{
     Stats,
-    shelf::{Flight, Garbage, Landed, Shelf},
+    shelf::{Flight, Garbage, Shelf},
     value::{Key, Name, Opened, Unit, Value},
     watch::Watcher,
 };
@@ -181,7 +181,7 @@ impl Store {
                 }
             };
             let result = landed(&mut flight).await?;
-            match result.as_ref().and_then(|it| T::unwrap(&it.value)) {
+            match result.as_ref().and_then(T::unwrap) {
                 // A leitura de outro pode ter partido de dados anteriores.
                 Some(value) if !is_mine && !is_valid(value) => {}
                 value => return Ok(value.map(Arc::clone)),
@@ -196,7 +196,7 @@ impl Store {
         key: &Key,
         previous: Option<Arc<T>>,
         mut step: impl FnMut(&Folder, Option<&T>) -> Result<Progress<T>, DiskError> + Send + 'static,
-    ) -> Result<Option<Landed>, LoadFailed> {
+    ) -> Result<Option<Value>, LoadFailed> {
         let loaded: Result<(bool, Loaded), LoadFailed> = loop {
             let old = previous.clone();
             let work = self.on_disk(name, None, move |folder| {
@@ -221,6 +221,9 @@ impl Store {
             let label = self.label(name);
             self.site.journal(&label).disk("", None, error);
         }
+        // Só uma falha ainda precisa dela. Mantê-la contaria como uso e a deixaria
+        // no teto junto com a versão nova.
+        let previous = previous.filter(|_| matches!(loaded, Ok((_, Err(_)))));
         let mut garbage = Garbage::new();
         let mut is_crowded = false;
         let mut shelf = self.shelf();
@@ -244,9 +247,7 @@ impl Store {
                 }
                 Ok(None)
             }
-            Ok((_, Err(_))) => previous
-                .map(|it| Some(T::wrap(it).into()))
-                .ok_or(LoadFailed),
+            Ok((_, Err(_))) => previous.map(|it| Some(T::wrap(it))).ok_or(LoadFailed),
             Err(LoadFailed) => Err(LoadFailed),
         };
         self.sweep_later(&mut shelf);
@@ -272,18 +273,19 @@ impl Store {
         name: &Name,
         key: &Key,
         value: Value,
-    ) -> Result<Landed, LoadFailed> {
-        let landed = Landed::from(value.clone());
+    ) -> Result<Value, LoadFailed> {
+        // Conta como uso até chegar a quem pediu.
+        let landed = value.clone();
         let (removed, is_kept) = shelf.insert(name, key.clone(), value);
         garbage.extend(removed);
         // Um conteúdo pequeno é copiado para a resposta e não fica preso.
-        let size = landed.value.content().map_or(0, |it| it.size());
+        let size = landed.content().map_or(0, |it| it.size());
         if is_kept || size <= PART_MAX {
             return Ok(landed);
         }
-        let Value::File(file) = &landed.value else {
+        let Value::File(file) = &landed else {
             // O que nunca caberia é entregue: só ocorre com um teto minúsculo.
-            return if landed.value.cost(key) > shelf.max_bytes() {
+            return if landed.cost(key) > shelf.max_bytes() {
                 Ok(landed)
             } else {
                 Err(LoadFailed)
@@ -293,7 +295,7 @@ impl Store {
         let value = Value::File(Arc::new(file));
         let (removed, _) = shelf.insert(name, key.clone(), value.clone());
         garbage.extend(removed);
-        Ok(value.into())
+        Ok(value)
     }
 
     /// Descarta o que saiu do cache quando terminar de ser enviado. Não há aviso
@@ -358,7 +360,7 @@ impl Store {
 }
 
 /// Espera uma leitura terminar.
-async fn landed(flight: &mut Flight) -> Result<Option<Landed>, LoadFailed> {
+async fn landed(flight: &mut Flight) -> Result<Option<Value>, LoadFailed> {
     let result = flight.wait_for(Option::is_some).await;
     // Só há erro se o runtime estiver sendo encerrado.
     let result = result.map_err(|_| LoadFailed)?;

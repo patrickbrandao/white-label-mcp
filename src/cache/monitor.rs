@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep_until};
 use super::{
     shelf::{Garbage, ListCheck, Shelf, State},
     store::Store,
-    value::{Checker, Key, ListKind, Name, Value},
+    value::{Checker, Key, ListKind, Name, Value, Version},
     watch::Owner,
 };
 use crate::{
@@ -89,8 +89,8 @@ impl Drop for ForgetOnClose {
 
 /// O que uma checagem confere.
 struct Plan {
-    /// Itens em cache que ainda valem.
-    cached: Vec<(Key, Value)>,
+    /// Itens em cache que ainda valem, com o identificador de cada um.
+    cached: Vec<(Key, u64, Version)>,
     lists: Vec<ListKind>,
     followed: Vec<ResourceUri>,
 }
@@ -105,7 +105,7 @@ fn secret_dir(file: &Path) -> Option<PathBuf> {
 struct Findings {
     /// Pastas a acompanhar além das percorridas.
     dirs: BTreeSet<PathBuf>,
-    stale: Vec<(Key, Value)>,
+    stale: Vec<(Key, u64)>,
     lists: Vec<(ListKind, u64)>,
     followed: Vec<(ResourceUri, Option<Stamp>)>,
     /// As pastas acompanhadas mudaram durante a checagem.
@@ -223,8 +223,9 @@ impl Store {
     /// Libera a RAM de um servidor ocioso. Só o resumo das listas fica, se
     /// houver canal aberto.
     fn release(shelf: &mut Shelf, name: &Name) -> Garbage {
+        let items = shelf.items();
         let garbage = shelf.clear(name);
-        if !garbage.is_empty() {
+        if shelf.items() < items {
             shelf.releases += 1;
         }
         if let Some(state) = shelf.servers.get_mut(name) {
@@ -310,8 +311,8 @@ impl Store {
             let Some(state) = shelf.same_state(name, id) else {
                 return;
             };
-            for (key, value) in &findings.stale {
-                state.mark_value_stale(key, value);
+            for (key, id) in &findings.stale {
+                state.mark_same_stale(key, *id);
             }
             for (uri, stamp) in findings.followed {
                 let Some(seen) = state.followed.get_mut(&uri) else {
@@ -373,14 +374,14 @@ impl Plan {
     fn run(self, folder: &Folder) -> Findings {
         let mut checker = Checker::new(folder);
         let mut findings = Findings::default();
-        for (key, value) in self.cached {
-            if let Value::Opened(opened) = &value {
+        for (key, id, version) in self.cached {
+            if let Version::Whole(Value::Opened(opened)) = &version {
                 let secret = opened.loaded.token_file.as_deref();
                 findings.dirs.extend(secret.and_then(secret_dir));
             }
-            match checker.is_current(&key, &value) {
+            match checker.is_current(&key, &version) {
                 Ok(true) => {}
-                Ok(false) => findings.stale.push((key, value)),
+                Ok(false) => findings.stale.push((key, id)),
                 Err(_) => findings.failed = true,
             }
         }

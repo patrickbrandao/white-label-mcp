@@ -3,14 +3,17 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{Ordering, fence},
+    },
 };
 
 use crate::content::{
-    disk::DiskError,
+    disk::{DiskError, Stamp},
     footprint::{Footprint, block, shared},
     model::Prompt,
-    prompts::{self, Body, Instructions, Prompts},
+    prompts::{self, Body, BodyVersion, Instructions, InstructionsVersion, Prompts},
     resources::{self, File, FileBody, Meta, Resources},
     server::{self, Loaded, Secrets},
     site::Folder,
@@ -113,13 +116,6 @@ macro_rules! values {
                     $(Self::$name(value) => Arc::strong_count(value) == 1,)*
                 }
             }
-
-            pub fn is_same(&self, other: &Self) -> bool {
-                match (self, other) {
-                    $((Self::$name(a), Self::$name(b)) => Arc::ptr_eq(a, b),)*
-                    _ => false,
-                }
-            }
         }
 
         $(impl Unit for $name {
@@ -174,14 +170,35 @@ impl Value {
         }
     }
 
-    /// O conteúdo está sendo enviado, ou alguém vai recebê-lo?
+    /// O conteúdo está sendo enviado, ou alguém pode vir a enviá-lo? Se sim,
+    /// descartar este valor não devolveria a RAM dele.
+    ///
+    /// Quem tem o valor copia a referência ao conteúdo sem a trava do cache; por
+    /// isso ter o valor já é uso. Assim, para um valor que está no cache, a
+    /// resposta `false` não muda enquanto a trava estiver com quem perguntou.
     pub fn is_in_use(&self) -> bool {
-        self.content().is_some_and(|it| it.owners() > 2)
+        let Some(content) = self.content() else {
+            return false;
+        };
+        if !self.is_only_owner() {
+            return true;
+        }
+        // Quem largou o valor pode ter ficado com o conteúdo: a contagem abaixo
+        // precisa ser posterior à de cima.
+        fence(Ordering::Acquire);
+        // Este valor e `content`.
+        content.owners() > 2
     }
 
-    /// Descartar este valor devolveria a RAM dele?
-    pub fn is_disposable(&self) -> bool {
-        self.is_only_owner() && !self.is_in_use()
+    /// O que basta para conferir o item no disco. Não mantém o conteúdo na RAM
+    /// nem impede que ele saia do cache.
+    pub fn version(&self) -> Version {
+        match self {
+            Self::File(it) => Version::File(it.stamp),
+            Self::Body(it) => Version::Body(it.version()),
+            Self::Instructions(it) => Version::Instructions(it.version()),
+            _ => Version::Whole(self.clone()),
+        }
     }
 
     pub fn shares_content(&self, other: &Self) -> bool {
@@ -192,6 +209,16 @@ impl Value {
             _ => false,
         }
     }
+}
+
+/// Versão de um item em cache.
+#[derive(Debug)]
+pub enum Version {
+    File(Stamp),
+    Body(BodyVersion),
+    Instructions(InstructionsVersion),
+    /// O que não tem conteúdo a enviar.
+    Whole(Value),
 }
 
 impl Content {
@@ -247,24 +274,31 @@ impl<'a> Checker<'a> {
     }
 
     /// O que está em cache ainda é o que está no disco?
-    pub fn is_current(&mut self, key: &Key, value: &Value) -> Result<bool, DiskError> {
+    pub fn is_current(&mut self, key: &Key, version: &Version) -> Result<bool, DiskError> {
         let folder = self.folder;
+        let value = match version {
+            Version::File(stamp) => {
+                return Ok(match key {
+                    Key::File(uri) => resources::stamp(folder, uri)? == Some(*stamp),
+                    _ => false,
+                });
+            }
+            Version::Body(it) => return it.is_current(folder),
+            Version::Instructions(it) => return it.is_current(folder),
+            Version::Whole(value) => value,
+        };
         Ok(match value {
             Value::Opened(it) => *it.path == *folder.path() && it.loaded.is_current(folder)?,
-            Value::Instructions(it) => it.is_current(folder)?,
             Value::Tools(it) => it.signature() == self.tools()?,
             Value::Prompts(it) => it.signature() == self.prompts()?,
-            Value::Body(it) => it.is_current(folder)?,
             Value::Meta(it) => it.is_current(folder)?,
             Value::Resources(it) => it.signature() == self.resources()?,
             Value::Skills(it) => it.signature() == self.skills()?,
             Value::Digests(it) => it.is_current(folder)?,
-            Value::File(it) => match key {
-                Key::File(uri) => resources::stamp(folder, uri)? == Some(it.stamp),
-                _ => false,
-            },
             // Conferido a cada uso.
             Value::Secrets(_) => true,
+            // Têm versão própria.
+            Value::Instructions(_) | Value::Body(_) | Value::File(_) => false,
         })
     }
 
