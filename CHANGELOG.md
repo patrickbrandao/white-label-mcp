@@ -8,4 +8,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Especificações 000 a 010, aprovadas, plano em cinco fases e ADRs 0001 a 0015.
 - Execução automática até a 1.0.0 e publicação ensaiada no GHCR e no Docker Hub.
 - Esqueleto do servidor: `/healthz`, log JSON, encerramento limpo e subcomando `healthcheck`.
+- Verificação em dois níveis: `scripts/verify.sh quick` e `full`.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.

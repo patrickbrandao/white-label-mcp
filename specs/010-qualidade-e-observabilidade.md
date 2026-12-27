@@ -16,10 +16,11 @@ Depende de: 001, 002, 004, 005, 006
 | Construção e teste das imagens | não | sim |
 | Teste de carga | não | sim |
 
-- RF-01: `scripts/verify.sh quick` compara com o ponto em que o trabalho saiu do `main`, incluindo arquivos ainda sem commit. Roda todas as etapas mesmo após uma falha e devolve erro se alguma falhar.
+- RF-01: `scripts/verify.sh quick` compara com o ponto em que o trabalho saiu do `main`, incluindo arquivos ainda sem commit; `WLM_BASE` informa outro ponto. A linha `//! verify: <módulos>` em um teste de integração o limita às mudanças nesses módulos; sem ela, ele roda a cada mudança em `src/`. Roda todas as etapas mesmo após uma falha e devolve erro se alguma falhar.
 - RF-02: `scripts/verify.sh full` para na primeira falha.
 - RF-03: ambos mostram, no fim, o resultado e o tempo de cada etapa.
 - RF-04: `quick` aceita um filtro de testes depois de `--`.
+- A cobertura conta só o código do produto: os módulos de teste ficam fora da conta.
 
 ## Conformidade MCP
 - RF-05: a suíte oficial `@modelcontextprotocol/conformance`, com versão fixada, roda contra o servidor em cada versão que ela cobre: 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28. A suíte só testa 2026-07-28 por padrão; as demais são pedidas com `--spec-version`.
