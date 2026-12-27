@@ -4,6 +4,8 @@ use std::{fmt, fs::File, io::Read, path::Path};
 
 /// Maior token aceito, em bytes.
 const TOKEN_MAX: u64 = 4096;
+/// Maior arquivo de token aceito: folga para as quebras de linha do fim.
+const FILE_MAX: u64 = TOKEN_MAX + 16;
 
 /// Token de acesso. `Debug` não mostra o valor, e não há `Display` nem
 /// `Serialize`; por isso um token não compila como campo de log:
@@ -45,9 +47,13 @@ impl Token {
         }
         let mut content = Vec::new();
         File::open(path)
-            // Folga para as quebras de linha do fim.
-            .and_then(|file| file.take(TOKEN_MAX + 16).read_to_end(&mut content))
+            // Um byte a mais mostra que o arquivo continua: cortado, ele daria
+            // um token diferente do escrito.
+            .and_then(|file| file.take(FILE_MAX + 1).read_to_end(&mut content))
             .map_err(unreadable)?;
+        if content.len() as u64 > FILE_MAX {
+            return Err(format!("the token file is longer than {FILE_MAX} bytes"));
+        }
         match str::from_utf8(content.trim_ascii()) {
             Ok(text) => Self::new(text),
             Err(_) => Err("the token file is not UTF-8 text".to_owned()),
@@ -97,6 +103,18 @@ mod tests {
         assert_eq!(from_content(b" s3cret\r\n").unwrap().expose(), "s3cret");
         let longest = format!("{}\n", "x".repeat(4096));
         assert!(from_content(longest.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn long_file_is_refused_instead_of_cut() {
+        let longest = "x".repeat(4096);
+        // O espaço no início empurraria o fim do token para fora da leitura.
+        for spaces in [17, 20, 5000] {
+            let content = format!("{}{longest}", " ".repeat(spaces));
+            assert!(from_content(content.as_bytes()).is_err());
+        }
+        let content = format!("{}{longest}", " ".repeat(16));
+        assert_eq!(from_content(content.as_bytes()).unwrap().expose(), longest);
     }
 
     #[test]

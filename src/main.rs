@@ -3,6 +3,7 @@
 use std::{fs, io, path::Path, process::ExitCode, time::Duration};
 
 use axum::Router;
+use rustix::process::{Resource, getrlimit};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -10,13 +11,17 @@ use tokio::{
 use white_label_mcp::{
     config::Config,
     observability::{health, log},
-    transport::{self, server},
+    transport::{
+        self,
+        server::{self, Limits},
+    },
 };
 
-/// Prazo das requisições em andamento após `SIGTERM`.
-const REQUEST_GRACE: Duration = Duration::from_secs(10);
-/// Prazo final para o que restar, até o total de 13 s.
-const FINAL_GRACE: Duration = Duration::from_secs(3);
+/// Prazo final para o que restar.
+const FINAL_GRACE: Duration = Duration::from_secs(2);
+/// Prazo para o log sair, se alguém o estiver lendo. Com os 10 s das
+/// requisições em andamento, o total é de 13 s.
+const LOG_GRACE: Duration = Duration::from_secs(1);
 
 const USAGE: &str = "usage: white-label-mcp [healthcheck | --version]";
 
@@ -36,7 +41,17 @@ fn main() -> ExitCode {
     }
 }
 
+/// Escreve os últimos eventos ao sair de escopo, inclusive em um panic.
+struct FlushLog;
+
+impl Drop for FlushLog {
+    fn drop(&mut self) {
+        log::flush(LOG_GRACE);
+    }
+}
+
 fn start(app: Router) -> ExitCode {
+    let _flush = FlushLog;
     log::install_panic_hook();
     let config = match Config::from_env() {
         Ok(config) => config,
@@ -138,17 +153,36 @@ async fn serve(config: &Config, app: Router) -> io::Result<()> {
             _ = terminate.recv() => "SIGTERM",
             _ = interrupt.recv() => "SIGINT",
         };
-        log::info("stopping").field("signal", name).emit();
+        // Nesta ordem: o encerramento não pode depender do log.
         trigger.start();
+        log::info("stopping").field("signal", name).emit();
     });
 
-    let interrupted = server::serve(listener, app, shutdown, REQUEST_GRACE).await;
+    let limits = Limits {
+        connections: connection_limit(config.connection_max),
+        ..Limits::default()
+    };
+    let interrupted = server::serve(listener, app, shutdown, limits).await;
     if interrupted > 0 {
         log::warn("requests_interrupted")
             .field("connections", interrupted)
             .emit();
     }
     Ok(())
+}
+
+/// Conexões que o limite de arquivos abertos do processo comporta, até `wanted`.
+fn connection_limit(wanted: usize) -> usize {
+    let open_files = getrlimit(Resource::Nofile).current;
+    let limit = server::connections_for(wanted, open_files);
+    if limit < wanted {
+        log::warn("connection_max_reduced")
+            .field("configured", wanted)
+            .field("effective", limit)
+            .field("open_files", open_files)
+            .emit();
+    }
+    limit
 }
 
 fn healthcheck() -> ExitCode {

@@ -4,6 +4,10 @@
 //! eventos do processo. Tokens, parâmetros, saídas de tools e conteúdo de
 //! arquivos nunca são registrados, em nenhum nível.
 //!
+//! [`Event::emit`] nunca espera pela saída: a linha entra em uma fila, que uma
+//! thread própria escreve. Com a fila cheia, o evento é descartado e contado.
+//! Por isso o processo chama [`flush`] antes de sair.
+//!
 //! ```
 //! use white_label_mcp::observability::log;
 //!
@@ -12,17 +16,29 @@
 
 use std::{
     io::Write,
+    mem,
     str::FromStr,
-    sync::atomic::{AtomicU8, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
 
 /// Maior texto vindo do cliente aceito em um campo, em caracteres.
 const CLIENT_TEXT_MAX: usize = 256;
+/// Bytes de eventos à espera da escrita, cerca de mil linhas.
+const QUEUE_MAX: usize = 256 * 1024;
+/// Memória que a fila mantém reservada depois de um pico.
+const QUEUE_KEEP: usize = 8 * 1024;
+/// Pilha da thread de escrita, que só copia bytes.
+const WRITER_STACK: usize = 128 * 1024;
 
 static MAX_LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+static QUEUE: Queue = Queue::new(QUEUE_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -145,8 +161,8 @@ impl Event {
 
     pub fn emit(self) {
         if self.enabled {
-            // Sem saída padrão não há onde relatar a falha.
-            let _ = std::io::stdout().write_all(&self.render(SystemTime::now()));
+            QUEUE.push(&self.render(SystemTime::now()));
+            start_writer();
         }
     }
 
@@ -162,6 +178,153 @@ impl Event {
         line.extend_from_slice(&self.fields);
         line.extend_from_slice(b"}\n");
         line
+    }
+}
+
+/// Espera até `limit` pela escrita do que já foi emitido. Devolve se terminou.
+pub fn flush(limit: Duration) -> bool {
+    QUEUE.flush(limit)
+}
+
+/// Inicia a thread de escrita no primeiro evento. Se o sistema a recusar, quem
+/// emite escreve, para o log não se perder.
+fn start_writer() {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let started = STARTED.get_or_init(|| {
+        thread::Builder::new()
+            .name("log".to_owned())
+            .stack_size(WRITER_STACK)
+            .spawn(|| QUEUE.write_forever(std::io::stdout()))
+            .is_ok()
+    });
+    if !started {
+        QUEUE.write_pending(&mut std::io::stdout(), &mut Vec::new());
+    }
+}
+
+/// Linhas à espera da escrita, com tamanho limitado.
+struct Queue {
+    max: usize,
+    state: Mutex<QueueState>,
+    added: Condvar,
+    written: Condvar,
+}
+
+struct QueueState {
+    lines: Vec<u8>,
+    dropped: u64,
+    writing: bool,
+}
+
+impl QueueState {
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.dropped == 0
+    }
+}
+
+impl Queue {
+    const fn new(max: usize) -> Self {
+        Self {
+            max,
+            state: Mutex::new(QueueState {
+                lines: Vec::new(),
+                dropped: 0,
+                writing: false,
+            }),
+            added: Condvar::new(),
+            written: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, line: &[u8]) {
+        let mut state = self.lock();
+        if state.lines.len() + line.len() > self.max {
+            state.dropped += 1;
+        } else {
+            state.lines.extend_from_slice(line);
+        }
+        drop(state);
+        self.added.notify_one();
+    }
+
+    fn write_forever(&self, mut output: impl Write) {
+        let mut batch = Vec::new();
+        loop {
+            let state = self.lock();
+            drop(
+                self.added
+                    .wait_while(state, |state| state.is_empty())
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            self.write_pending(&mut output, &mut batch);
+        }
+    }
+
+    /// Escreve o que houver na fila. `batch` chega e sai vazio: troca de lugar
+    /// com a fila, para reaproveitar a memória das duas.
+    fn write_pending(&self, output: &mut impl Write, batch: &mut Vec<u8>) {
+        let mut state = self.lock();
+        mem::swap(&mut state.lines, batch);
+        let dropped = mem::take(&mut state.dropped);
+        state.writing = true;
+        drop(state);
+
+        if dropped > 0 {
+            // Vale em qualquer nível: podem ter sido erros.
+            let mut notice = Event::new(Level::Warn, "log_dropped");
+            notice.enabled = true;
+            batch.extend(notice.field("events", dropped).render(SystemTime::now()));
+        }
+        // Sem saída padrão não há onde relatar a falha.
+        let _ = output.write_all(batch).and_then(|()| output.flush());
+        batch.clear();
+        batch.shrink_to(QUEUE_KEEP);
+
+        self.lock().writing = false;
+        self.written.notify_all();
+    }
+
+    fn flush(&self, limit: Duration) -> bool {
+        let pending = |state: &mut QueueState| state.writing || !state.is_empty();
+        let (_state, wait) = self
+            .written
+            .wait_timeout_while(self.lock(), limit, pending)
+            .unwrap_or_else(PoisonError::into_inner);
+        !wait.timed_out()
+    }
+}
+
+/// Limita a frequência de um aviso que pode se repetir sem parar.
+pub struct Throttle {
+    interval: Duration,
+    last: Option<Instant>,
+    skipped: u64,
+}
+
+impl Throttle {
+    pub const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+            skipped: 0,
+        }
+    }
+
+    /// Conta uma ocorrência. Devolve `None` se ela deve ficar fora do log ou,
+    /// se deve entrar, quantas ficaram de fora desde a anterior.
+    pub fn pass(&mut self, now: Instant) -> Option<u64> {
+        if let Some(last) = self.last
+            && now.duration_since(last) < self.interval
+        {
+            self.skipped += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(mem::take(&mut self.skipped))
     }
 }
 
@@ -202,6 +365,8 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io, sync::mpsc};
+
     use serde_json::{Value, json};
 
     fn event(enabled: bool) -> Event {
@@ -252,6 +417,72 @@ mod tests {
     fn disabled_event_builds_nothing() {
         let event = event(false).server("s").field("n", 1).client_text("t", "x");
         assert!(event.server.is_none() && event.fields.is_empty());
+    }
+
+    /// Saída que só aceita bytes depois de liberada.
+    struct Gated {
+        open: mpsc::Receiver<()>,
+        written: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl Write for Gated {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            // Quem libera também pode já ter terminado.
+            let _ = self.open.recv();
+            self.written.send(bytes.to_vec()).unwrap();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocked_output_drops_events_and_reports_how_many() {
+        const LIMIT: Duration = Duration::from_secs(5);
+        let queue: &Queue = Box::leak(Box::new(Queue::new(8)));
+        let (open, gate) = mpsc::channel();
+        let (sender, written) = mpsc::channel();
+        thread::spawn(move || {
+            queue.write_forever(Gated {
+                open: gate,
+                written: sender,
+            });
+        });
+
+        assert!(queue.flush(Duration::ZERO));
+        queue.push(b"first\n");
+        // Espera a escrita começar, e com isso travar.
+        while !queue.lock().writing {
+            thread::yield_now();
+        }
+        queue.push(b"second\n");
+        queue.push(b"third\n");
+        queue.push(b"fourth\n");
+        assert!(!queue.flush(Duration::from_millis(10)));
+
+        drop(open);
+        assert!(queue.flush(LIMIT));
+        assert_eq!(written.recv_timeout(LIMIT).unwrap(), b"first\n");
+        let rest = written.recv_timeout(LIMIT).unwrap();
+        let notice: Value =
+            serde_json::from_slice(rest.strip_prefix(b"second\n").unwrap()).unwrap();
+        assert_eq!(notice["event"], "log_dropped");
+        assert_eq!(notice["events"], 2);
+    }
+
+    #[test]
+    fn throttle_lets_one_pass_per_interval_and_counts_the_others() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut throttle = Throttle::new(Duration::from_secs(60));
+        assert_eq!(throttle.pass(start), Some(0));
+        assert_eq!(throttle.pass(after(1)), None);
+        assert_eq!(throttle.pass(after(59)), None);
+        assert_eq!(throttle.pass(after(60)), Some(2));
+        assert_eq!(throttle.pass(after(61)), None);
+        assert_eq!(throttle.pass(after(200)), Some(1));
     }
 
     #[test]

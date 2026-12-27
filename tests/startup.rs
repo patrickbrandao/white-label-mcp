@@ -83,7 +83,9 @@ async fn unusable_token_prevents_the_startup_without_showing_it() {
     let content = Content::new()
         .file("token", SECRET)
         .file("empty", "\n")
-        .file("two-lines", format!("{SECRET}\n{SECRET}"));
+        .file("two-lines", format!("{SECRET}\n{SECRET}"))
+        // 003 RF-16: cortado, ainda seria um token válido, mas outro.
+        .file("long", format!("{:20}{SECRET:x<4096}", ""));
     let path = |name: &str| content.path().join(name).to_str().unwrap().to_owned();
     let spaced = format!("{SECRET} {SECRET}");
     let cases = [
@@ -101,6 +103,7 @@ async fn unusable_token_prevents_the_startup_without_showing_it() {
             vec![("WLM_TOKEN_FILE", path("two-lines"))],
             "WLM_TOKEN_FILE",
         ),
+        (vec![("WLM_TOKEN_FILE", path("long"))], "WLM_TOKEN_FILE"),
         // Engano comum: o próprio token no lugar do caminho.
         (
             vec![("WLM_TOKEN_FILE", SECRET.to_owned())],
@@ -167,10 +170,10 @@ async fn healthcheck_follows_the_state_of_the_server() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("WLM_LISTEN"));
 }
 
-/// 001, falhas: um cliente que não termina a requisição não segura o processo
-/// além do prazo total de 13 s.
+/// 001, encerramento: uma conexão sem os cabeçalhos completos é fechada na hora
+/// e não segura o processo.
 #[tokio::test]
-async fn unfinished_request_does_not_delay_the_exit_beyond_the_limit() {
+async fn unfinished_request_does_not_delay_the_exit() {
     let server = Server::builder(Content::new()).start().await;
     let mut stream = TcpStream::connect(server.address).unwrap();
     stream
@@ -182,7 +185,7 @@ async fn unfinished_request_does_not_delay_the_exit_beyond_the_limit() {
 
     let started = Instant::now();
     let exit = server.stop().await;
-    assert!(started.elapsed() < Duration::from_secs(13), "{exit:#?}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{exit:#?}");
     assert_eq!(exit.status.code(), Some(0), "{exit:#?}");
     assert_eq!(exit.logs.last().unwrap()["event"], "stopped");
 }

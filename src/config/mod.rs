@@ -27,6 +27,8 @@ const MIB: u64 = 1024 * KIB;
 const TOOLS_MAX: usize = 10_000;
 /// Maior valor aceito para as sessões antigas.
 const SESSIONS_MAX: usize = 1_000_000;
+/// Maior valor aceito para as conexões.
+const CONNECTIONS_MAX: usize = 100_000;
 
 /// `WLM_MODE`: como a pasta montada vira servidores MCP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +99,9 @@ pub struct Config {
     pub session_timeout: Duration,
     /// `WLM_SESSION_MAX`: sessões antigas simultâneas.
     pub session_max: usize,
+    /// `WLM_CONNECTION_MAX`: conexões simultâneas. O limite de arquivos abertos
+    /// do processo pode reduzi-lo na inicialização.
+    pub connection_max: usize,
     /// `WLM_ALLOWED_ORIGINS`: origens de navegador aceitas, normalizadas como
     /// no cabeçalho `Origin`. Vazia, só valem as locais.
     pub allowed_origins: Vec<String>,
@@ -149,6 +154,9 @@ impl Config {
             session_timeout: env.get("WLM_SESSION_TIMEOUT", seconds(1800), value::duration)?,
             session_max: env.get("WLM_SESSION_MAX", 1000, |text| {
                 value::count(text, SESSIONS_MAX)
+            })?,
+            connection_max: env.get("WLM_CONNECTION_MAX", 1000, |text| {
+                value::count(text, CONNECTIONS_MAX)
             })?,
             allowed_origins: network::allowed_origins(&env.text("WLM_ALLOWED_ORIGINS")?)
                 .map_err(|reason| ConfigError::new("WLM_ALLOWED_ORIGINS", reason))?,
@@ -277,7 +285,7 @@ mod tests {
     /// Todas as variáveis, com valores válidos e inválidos. As de token têm
     /// testes próprios, e toda pasta é um valor válido de `WLM_ROOT` aqui: a
     /// existência dela é conferida na inicialização.
-    const VARIABLES: [(&str, &[&str], &[&str]); 21] = [
+    const VARIABLES: [(&str, &[&str], &[&str]); 22] = [
         ("WLM_ROOT", &["/srv/mcp", "./data"], &[]),
         (
             "WLM_LISTEN",
@@ -315,6 +323,7 @@ mod tests {
         ("WLM_SKILL_TOOLS", &["true", "false"], &["yes", "1"]),
         ("WLM_SESSION_TIMEOUT", &["1m", "24h"], &["30min", "0h"]),
         ("WLM_SESSION_MAX", &["1", "1000000"], &["0", "1000001"]),
+        ("WLM_CONNECTION_MAX", &["1", "100000"], &["0", "100001"]),
         (
             "WLM_ALLOWED_ORIGINS",
             &["https://a.example, http://b:3000", " "],
@@ -367,8 +376,9 @@ mod tests {
             assert!(config.skill_tools);
             assert_eq!(config.session_timeout, Duration::from_secs(30 * 60));
             assert_eq!(config.session_max, 1000);
+            assert_eq!(config.connection_max, 1000);
             assert!(config.allowed_origins.is_empty());
-            assert_eq!(config.trusted_proxies.len(), 19);
+            assert_eq!(config.trusted_proxies.len(), 20);
             assert_eq!(config.metrics_listen, None);
             assert_eq!(config.log_level, Level::Info);
         }
@@ -416,6 +426,7 @@ mod tests {
             ("WLM_SKILL_TOOLS", "false"),
             ("WLM_SESSION_TIMEOUT", "4s"),
             ("WLM_SESSION_MAX", "8"),
+            ("WLM_CONNECTION_MAX", "9"),
             ("WLM_ALLOWED_ORIGINS", "https://a.example"),
             ("TRUSTED_PROXIES", "172.30.0.2/32"),
             ("WLM_METRICS_LISTEN", "127.0.0.1:9090"),
@@ -438,6 +449,7 @@ mod tests {
         assert!(!config.skill_tools);
         assert_eq!(config.session_timeout, Duration::from_secs(4));
         assert_eq!(config.session_max, 8);
+        assert_eq!(config.connection_max, 9);
         assert_eq!(config.allowed_origins, ["https://a.example"]);
         assert_eq!(config.trusted_proxies, ["172.30.0.2/32".parse().unwrap()]);
         assert_eq!(

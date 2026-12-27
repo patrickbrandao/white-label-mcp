@@ -6,7 +6,7 @@ use ipnet::{IpNet, Ipv4Net};
 
 /// Faixas confiáveis quando `TRUSTED_PROXIES` está vazia. A lista é a de
 /// `specs/008-acesso-ip-e-limites.md`, sem acréscimos.
-const PRIVATE_RANGES: [&str; 19] = [
+const PRIVATE_RANGES: [&str; 20] = [
     "0.0.0.0/8",
     "10.0.0.0/8",
     "100.64.0.0/10",
@@ -23,6 +23,7 @@ const PRIVATE_RANGES: [&str; 19] = [
     "224.0.0.0/4",
     "240.0.0.0/4",
     "255.255.255.255/32",
+    "::1/128",
     "2001:db8::/32",
     "4000::/2",
     "8000::/1",

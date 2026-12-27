@@ -140,6 +140,19 @@ ldd /bin/busybox | grep -q "=>" || fail "ldd não listou as bibliotecas do busyb
 if ldd /usr/local/bin/white-label-mcp 2>&1 | grep -q "=>"; then fail "o binário não é estático"; fi
 '
 
+# Abre conexões com 400 KB de cabeçalho incompleto cada uma e as mantém
+# (specs/001-arquitetura.md, RF-01). Depois, o servidor precisa atender.
+# shellcheck disable=SC2016 # expande no container
+FLOOD='
+trap "" PIPE
+printf -v filler "%*s" 409600 ""
+for _ in $(seq 100); do
+  exec {connection}<> /dev/tcp/127.0.0.1/8080 || exit 1
+  printf "GET / HTTP/1.1\r\nA: %s" "$filler" >&"$connection"
+done 2> /dev/null
+white-label-mcp healthcheck
+'
+
 wait_healthy() {
   local deadline=$((SECONDS + 60))
   until [ "$(docker inspect -f '{{.State.Health.Status}}' "$1")" = healthy ]; do
@@ -164,9 +177,15 @@ test_container() {
     fail "healthcheck aprovado sem servidor"
   fi
 
-  # Sem compose nem pasta montada, sobe com a /data vazia da própria imagem.
-  docker run --detach --pull never --platform "linux/$arch" --read-only --name "$ID-alone" "$image" > /dev/null
+  # Sem compose nem pasta montada, sobe com a /data vazia da própria imagem. A
+  # memória é a da meta de carga; sem swap, passar dela mata o servidor.
+  docker run --detach --pull never --platform "linux/$arch" --read-only --name "$ID-alone" \
+    --memory 32m --memory-swap 32m "$image" > /dev/null
   wait_healthy "$ID-alone"
+  if [ "$arch" = "$NATIVE" ]; then
+    docker exec "$ID-alone" bash -c "$FLOOD" || fail "o servidor não resistiu a cabeçalhos sem fim em 32 MB"
+    equal "container após cabeçalhos sem fim" "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$ID-alone")" "true false"
+  fi
   docker rm --force "$ID-alone" > /dev/null
 
   # A porta 0 deixa o Docker escolher uma livre.

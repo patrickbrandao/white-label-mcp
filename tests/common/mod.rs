@@ -104,6 +104,23 @@ impl Builder {
         self
     }
 
+    /// Limita os arquivos que o servidor pode abrir.
+    pub fn open_files(mut self, limit: u32) -> Self {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("ulimit -n {limit} && exec \"$0\""))
+            .arg(self.command.get_program());
+        for (name, value) in self.command.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        self.command = command;
+        self
+    }
+
     /// Inicia o servidor e espera que ele esteja escutando.
     pub async fn start(self) -> Server {
         let process = self.spawn();
