@@ -1,0 +1,7 @@
+# Só o que o Dockerfile copia entra no contexto. Assim nenhum .env, conteúdo ou
+# segredo da pasta vai parar em uma camada.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!src
