@@ -15,9 +15,9 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 
 ### Limites
 - RF-04: o teto de `WLM_CACHE_MAX_BYTES` é global, somando todos os servidores MCP do container.
-- RF-05: ao atingir o teto, sai o item usado há mais tempo, de qualquer servidor. Um item que saiu, mas ainda está sendo enviado a um cliente lento, continua contando no teto. Sem espaço, o arquivo é enviado em partes, direto do disco.
+- RF-05: ao atingir o teto, sai o item usado há mais tempo, de qualquer servidor. Um item que saiu, mas ainda está sendo enviado a um cliente lento, continua contando no teto. Sem espaço, um arquivo acima de 24 KiB é enviado em partes, direto do disco; prompt ou `INSTRUCTIONS.md` acima desse tamanho responde `-32603` até haver espaço.
 - RF-06: arquivo maior que `WLM_CACHE_MAX_FILE` não entra no cache: é lido do disco a cada pedido e enviado em partes, sem ser carregado inteiro.
-- RF-18: cada pasta de conteúdo comporta até o teto do cache dividido por 512 itens, com mínimo de 1.024; acima disso, a lista responde com erro, nunca incompleta. Até quatro leituras de disco ocorrem ao mesmo tempo, e seus buffers temporários ficam fora do teto.
+- RF-18: cada pasta de conteúdo comporta até o teto do cache dividido por 512 itens, com mínimo de 1.024; acima disso, vale a lista anterior ou, sem ela, a resposta é erro, nunca uma lista incompleta. Até quatro leituras de disco ocorrem ao mesmo tempo, e seus buffers temporários ficam fora do teto.
 - RF-07: arquivos de definição (`server`, `tools`, `resources`, `prompts/*.md`, `SKILL.md` e `INSTRUCTIONS.md`) acima de `WLM_CACHE_MAX_FILE` são inválidos.
 
 ### Atualização
@@ -34,7 +34,7 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 ### Conteúdo inválido
 - RF-15: um item inválido sai do ar sozinho; o erro vai para o log com arquivo e motivo, uma vez por versão do arquivo.
 - RF-16: se havia versão válida em cache, ela continua valendo até a correção do arquivo ou a liberação da RAM.
-- RF-17: `server.json/yaml` inválido, sem versão válida em cache, deixa aquele servidor MCP indisponível, com 503. Ele define o acesso, e ignorá-lo poderia abrir um servidor protegido. A ausência anterior do arquivo não conta como versão válida. Se o arquivo de um servidor com token sumir, a ausência é reconferida após um breve intervalo antes de o acesso abrir, porque editores e o Git apagam e recriam arquivos.
+- RF-17: `server.json/yaml` inválido, sem versão válida em cache, deixa aquele servidor MCP indisponível, com 503. Ele define o acesso, e ignorá-lo poderia abrir um servidor protegido. A ausência anterior do arquivo não conta como versão válida. Se o arquivo de um servidor com token sumir, a ausência precisa durar 5 s antes de o acesso abrir, porque editores e o Git apagam e recriam arquivos; até lá vale a versão anterior ou, se ela já saiu do cache, a resposta é 503. O servidor guarda na RAM, fora do teto, que aquele servidor MCP tinha token, nunca o token.
 
 ## Critérios de aceite
 - [ ] Com o servidor ocioso, nenhuma leitura de disco ocorre após a liberação.
