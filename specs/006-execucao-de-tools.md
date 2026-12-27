@@ -41,7 +41,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - RF-04: o processo é criado sem shell. Cada elemento de `command` é um argumento, e o valor de um parâmetro nunca se divide em dois.
 - RF-05: um parâmetro do tipo lista, sozinho em um elemento, vira um argumento por item. Dentro de um elemento maior, é inválido.
 - RF-06: elemento com parâmetro opcional não informado e sem `default` é omitido.
-- RF-07: os valores são validados contra `params` antes de criar o processo. Parâmetro desconhecido é erro.
+- RF-07: os valores são validados contra `params` antes de criar o processo. Parâmetro desconhecido é erro. O erro de validação volta como resultado da tool, com `isError: true`, para que o agente possa corrigir a chamada.
 - RF-08: texto iniciado por `-` é recusado, para não virar opção do comando, salvo com `allowLeadingDash: true` no parâmetro.
 - RF-09: o primeiro elemento de `command` é fixo, sem parâmetros. Se começar com `./`, é relativo à raiz do servidor MCP.
 - RF-10: o diretório de trabalho é a raiz do servidor MCP; a entrada padrão fica fechada.

@@ -22,7 +22,7 @@ Revise o texto a seguir: {{texto}}
 - RF-01: `prompts/<nome>.md` publica o prompt `<nome>`, com nome no formato `^[A-Za-z0-9_-]{1,64}$`.
 - RF-02: o corpo vira uma mensagem de texto do papel `user`.
 - RF-03: `{{argumento}}` é trocado pelo valor informado em todas as ocorrências, em uma única passada; o valor não é interpretado de novo.
-- RF-04: argumento obrigatório ausente é erro. Argumento opcional ausente vira texto vazio.
+- RF-04: argumento obrigatório ausente é erro; argumento desconhecido é ignorado. Argumento opcional ausente vira texto vazio.
 - RF-21: o nome de um argumento casa com `^[A-Za-z0-9_-]{1,64}$`. `{{nome}}` se escreve sem espaços; com espaços, é texto comum.
 - RF-05: `{{nome}}` no corpo sem argumento declarado torna o prompt inválido.
 
@@ -54,7 +54,7 @@ Uma skill é uma pasta em `skills/` com `SKILL.md`, no formato Agent Skills.
 - RF-15: skill com mais de 512 arquivos ou 16 MiB no total é inválida, conforme os limites da extensão.
 
 ### Tools automáticas
-- RF-16: como o suporte dos clientes à extensão ainda está em implantação, o servidor publica também `list_skills` (nome e descrição) e `read_skill` (parâmetros `name` e `file`, com `SKILL.md` como padrão).
+- RF-16: como o suporte dos clientes à extensão ainda está em implantação, o servidor publica também `list_skills` (nome e descrição) e `read_skill` (parâmetros `name` e `file`, com `SKILL.md` como padrão). `read_skill` devolve só texto; arquivo binário resulta em `isError: true`.
 - RF-17: as duas só aparecem quando há skills e podem ser desligadas por `WLM_SKILL_TOOLS` ou por `skillTools` no arquivo do servidor, que vale sobre a variável.
 - RF-18: tool do usuário com o mesmo nome vale sobre a automática, com aviso.
 - RF-19: elas não criam processos nem contam nos limites de execução. A saída respeita o limite de tamanho de tools.

@@ -37,6 +37,8 @@ Pasta inexistente responde 404.
 - RF-02: `Origin` presente e não permitido responde 403. A regra de permissão está em [008](008-acesso-ip-e-limites.md).
 - RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413.
 - RF-04: `tools/list`, `prompts/list` e `resources/list` devolvem os itens em ordem alfabética estável, com paginação. `resources/templates/list` devolve sempre uma lista vazia, pois modelos de URI estão fora de escopo.
+- RF-26: uma página tem até 100 itens ou cerca de 64 KiB, o que vier primeiro. Cursor inválido responde `-32602`.
+- RF-27: o `id` de uma requisição é texto ou inteiro, com até 1024 bytes.
 - RF-05: respostas SSE incluem `X-Accel-Buffering: no`.
 
 ### Versão 2026-07-28
@@ -45,19 +47,19 @@ Pasta inexistente responde 404.
 - RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`), com `data.supported` (versões atendidas) e `data.requested` (versão pedida).
 - RF-09: método desconhecido: 404 com `-32601`.
 - RF-10: resultados trazem `resultType: "complete"`. Os que a especificação define como armazenáveis trazem `ttlMs` igual ao intervalo de atualização e `cacheScope: "private"`. Com `WLM_REFRESH_MODE=off`, `ttlMs` usa 30 s. Todo resultado traz a identidade do servidor no `_meta`, em `serverInfo`, com a chave definida pela especificação.
-- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão. A primeira mensagem é `notifications/subscriptions/acknowledged`, e todo aviso traz `io.modelcontextprotocol/subscriptionId` no `_meta`. Cada assinatura aceita até 256 URIs de resources; acima disso, `-32602`. Quando o servidor encerra a assinatura, envia a resposta final da requisição.
+- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão. A primeira mensagem é `notifications/subscriptions/acknowledged`, e todo aviso traz `io.modelcontextprotocol/subscriptionId` no `_meta`. Cada assinatura aceita até 256 URIs de resources; acima disso, `-32602`. URI que nunca poderia existir fica fora da confirmação, sem erro. Quando o servidor encerra a assinatura, envia a resposta final da requisição.
 - RF-12: fechar a conexão de uma chamada cancela a tool em execução.
 
 ### Versões com `initialize`
 - RF-13: sem `MCP-Protocol-Version` e sem versão no corpo, uma requisição que não seja `initialize` usa a versão negociada na sessão; sem sessão, é tratada como 2025-03-26.
-- RF-14: `initialize` negocia a versão (versão não atendida resulta em 2025-11-25), cria a sessão e devolve `Mcp-Session-Id` com valor aleatório de 128 bits ou mais.
+- RF-14: `initialize` negocia a versão (versão não atendida resulta em 2025-11-25; 2024-11-05 também é aceita no Streamable HTTP), cria a sessão e devolve `Mcp-Session-Id` com valor aleatório de 128 bits ou mais.
 - RF-15: requisição sem o identificador responde 400; com identificador desconhecido ou expirado, 404, o que faz o cliente iniciar outra sessão.
 - RF-16: `GET` abre o canal de avisos do servidor; `DELETE` encerra a sessão e fecha o canal. Um canal aberto mantém a sessão viva. O `GET` e o `/sse` também enviam uma linha de comentário a cada 15 s.
 - RF-17: a sessão guarda apenas identificador, servidor, versão, IP de criação e instante do último uso.
 - RF-18: ao atingir `WLM_SESSION_MAX`, a sessão sem uso há mais tempo é encerrada, começando pelas que não têm canal aberto. Conexões HTTP+SSE não entram nessa conta; quem as limita é `WLM_CONNECTION_MAX`.
 - RF-19: nestas versões, `resources/subscribe` não é oferecido, e a capacidade `subscribe` não é anunciada. Os avisos de mudança nas listas são.
-- RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens. Lote maior é recusado com 400 e `-32600`; o limite não existe na especificação e protege CPU e RAM. `initialize` dentro de lote é erro.
-- RF-25: nestas versões e no HTTP+SSE, `notifications/cancelled` cancela a chamada em andamento, inclusive a tool. No Streamable HTTP, a queda da conexão de um POST não cancela a chamada; vale o tempo limite da tool.
+- RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens. Lote maior é recusado com 400 e `-32600`; o limite não existe na especificação e protege CPU e RAM. `initialize` dentro de lote é erro. As mensagens de um lote são atendidas em sequência.
+- RF-25: nestas versões e no HTTP+SSE, `notifications/cancelled` cancela a chamada em andamento, inclusive a tool. O POST da chamada cancelada termina com 202 e sem corpo. No Streamable HTTP, a queda da conexão de um POST não cancela a chamada; vale o tempo limite da tool.
 
 ### HTTP+SSE (2024-11-05)
 - RF-21: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
