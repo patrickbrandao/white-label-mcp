@@ -43,7 +43,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use tokio::sync::Semaphore;
 
 use self::{
     body::{Bodies, ReadBody},
@@ -53,7 +52,7 @@ use self::{
     session::Sessions,
 };
 use crate::{
-    access::{Access, ClientIp},
+    access::{Access, Budget, ClientIp},
     config::Config,
     content::source::{ActiveServer, ContentSource, OpenError, ServerHandle},
     observability::health,
@@ -67,6 +66,8 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Teto da RAM das URIs assinadas em todos os canais abertos (004 RF-11).
 const SUBSCRIPTIONS_MAX: usize = 4 * 1024 * 1024;
+/// Parte que um cliente sozinho pode ocupar.
+const SUBSCRIPTIONS_PER_CLIENT: usize = SUBSCRIPTIONS_MAX / 2;
 
 /// Rotas que não dependem do conteúdo.
 pub fn router() -> Router {
@@ -183,8 +184,8 @@ struct Service<S: ContentSource, F> {
     bodies: Bodies,
     calls: Calls,
     sessions: Arc<Sessions>,
-    /// Bytes livres de [`SUBSCRIPTIONS_MAX`].
-    subscriptions: Arc<Semaphore>,
+    /// Uso de [`SUBSCRIPTIONS_MAX`].
+    subscriptions: Budget,
     connections: Arc<Connections<Parts<S>>>,
     observer: Arc<dyn RequestObserver>,
     shutdown: Shutdown,
@@ -224,7 +225,7 @@ where
             connections: Arc::new(Connections::new(calls.clone())),
             calls,
             sessions: Arc::new(sessions),
-            subscriptions: Arc::new(Semaphore::new(SUBSCRIPTIONS_MAX)),
+            subscriptions: Budget::new(SUBSCRIPTIONS_PER_CLIENT, SUBSCRIPTIONS_MAX),
             observer,
             shutdown,
         }

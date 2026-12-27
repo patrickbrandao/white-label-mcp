@@ -174,10 +174,8 @@ where
                 return visit.tracker.refuse(StatusCode::NOT_ACCEPTABLE);
             }
             // O canal guarda as URIs enquanto estiver aberto.
-            let cost = u32::try_from(request.channel_cost()).unwrap_or(u32::MAX);
-            held = Arc::clone(&self.subscriptions)
-                .try_acquire_many_owned(cost)
-                .ok();
+            let cost = request.channel_cost();
+            held = self.subscriptions.take(visit.client.ip, cost);
             if held.is_none() {
                 return visit.tracker.refuse(StatusCode::SERVICE_UNAVAILABLE);
             }

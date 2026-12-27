@@ -976,38 +976,53 @@ async fn subscription_delivers_notices_and_comments() {
     channel.assert_closed().await;
 }
 
-/// 004 RF-11: as URIs de todos os canais dividem um teto.
+/// 004 RF-11: as URIs de todos os canais dividem um teto, e cada cliente tem
+/// no máximo metade dele.
 #[tokio::test]
 async fn subscribed_uris_have_a_limit_for_the_process() {
     let harness = Harness::new();
-    let listen = async |count: usize| {
+    let listen = async |client: &str, count: usize| {
         let uris = (0..count).map(|it| format!("wlm://resources/{it:0>200}"));
         let filter = json!({"resourceSubscriptions": Vec::from_iter(uris)});
         let filter = json!({"notifications": filter});
-        harness
-            .call(MODERN, "", "subscriptions/listen", filter)
-            .await
+        let mut request = call(MODERN, "", "subscriptions/listen", filter);
+        let peer = SocketAddr::new(client.parse().unwrap(), 1234);
+        request.extensions_mut().insert(ConnectInfo(peer));
+        harness.send(request).await
     };
-    let free = || harness.service.subscriptions.available_permits();
-    let mut open = Vec::new();
-    let refused = loop {
-        let reply = listen(256).await;
-        if reply.status() != 200 {
-            break reply;
+    // Abre até a recusa.
+    let fill = async |client: &str| {
+        let mut open = Vec::new();
+        loop {
+            let reply = listen(client, 256).await;
+            if reply.status() != 200 {
+                let refused = (reply.status(), reply.header("retry-after"));
+                assert_eq!(refused, (503, Some("5")));
+                return open;
+            }
+            open.push(reply);
         }
-        open.push(reply);
     };
-    assert_eq!(
-        (refused.status(), refused.header("retry-after")),
-        (503, Some("5"))
-    );
-    assert!((20..60).contains(&open.len()), "{}", open.len());
+    let usage = || harness.service.subscriptions.usage();
+    let mut open = fill("45.80.10.1").await;
+    assert!(usage().0 <= SUBSCRIPTIONS_MAX / 2);
+    let others = fill("45.80.10.2").await;
+    assert_eq!(open.len(), others.len());
+    let count = open.len() + others.len();
+    assert!((20..60).contains(&count), "{count}");
+    // Longe da parte dele, o terceiro para no teto do processo: cabe no máximo
+    // uma, nas sobras dos outros dois.
+    let third = fill("45.80.10.3").await;
+    assert!(third.len() <= 1, "{}", third.len());
+    assert!(usage().0 <= SUBSCRIPTIONS_MAX);
+    drop(third);
+    assert_eq!(usage().1, 2);
     assert_eq!(
         harness.log.0.lock().unwrap().last().unwrap(),
         "POST /mcp demo 2026-07-28 - - - Refused(503)"
     );
     // As listas não ocupam o teto.
-    let lists = listen(0).await;
+    let lists = listen("45.80.10.1", 0).await;
     assert_eq!(lists.status(), 200);
 
     // O espaço volta com o canal fechado, mesmo sem a confirmação lida.
@@ -1016,9 +1031,11 @@ async fn subscribed_uris_have_a_limit_for_the_process() {
     let accepted = &first["params"]["notifications"]["resourceSubscriptions"];
     assert_eq!(accepted.as_array().unwrap().len(), 256);
     drop(last);
-    assert_eq!(listen(256).await.status(), 200);
-    drop((open, lists));
-    assert_eq!(free(), SUBSCRIPTIONS_MAX);
+    assert_eq!(listen("45.80.10.1", 256).await.status(), 200);
+    drop(open);
+    assert_eq!(usage().1, 1);
+    drop((others, lists));
+    assert_eq!(usage(), (0, 0));
     assert!(!harness.server.has_subscribers());
 }
 

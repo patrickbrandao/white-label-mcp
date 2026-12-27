@@ -14,6 +14,7 @@ use common::{
     Content, Mode, Server,
     mcp::{Sse, message},
 };
+use reqwest::Response;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
@@ -53,51 +54,66 @@ async fn long_subscriptions_use_little_memory() {
     assert_grown(&server, before, 16);
 }
 
-/// 004 RF-11: assinaturas dentro do limite de cada uma, até o teto do processo.
+/// Assina 256 URIs em nome do cliente `ip`. `None` se faltar espaço.
+async fn subscribe(server: &Server, ip: &str, channel: usize, width: usize) -> Option<Response> {
+    let uris = (0..256).map(|uri| format!("wlm://resources/{channel}-{uri:0>width$}"));
+    let params = json!({"notifications": {"resourceSubscriptions": Vec::from_iter(uris)}});
+    let request = server.mcp().call("subscriptions/listen", params);
+    let response = request.header("x-forwarded-for", ip).open().await;
+    match response.status().as_u16() {
+        200 => Some(response),
+        503 => {
+            assert_eq!(response.headers()["retry-after"], "5");
+            None
+        }
+        status => panic!("{status}"),
+    }
+}
+
+/// 004 RF-11: assinaturas dentro do limite de cada uma, até a parte de cada
+/// cliente e o teto do processo.
 async fn many_subscriptions_share_a_memory_limit() {
-    let content = Content::new().file("prompts/a.md", "x");
-    let server = Mode::Single.builder(content).start().await;
-    let endpoint = server.mcp();
-    endpoint.list("prompts").await;
+    const CLIENTS: [&str; 3] = ["45.80.10.1", "45.80.10.2", "45.80.10.3"];
     // URIs curtas, que custam mais pelas estruturas, e longas, pelo texto.
     for width in [10, 230] {
-        let mut open = Vec::new();
-        let mut refused = 0;
+        let content = Content::new().file("prompts/a.md", "x");
+        let server = Mode::Single.builder(content).start().await;
+        server.mcp().list("prompts").await;
         let before = server.resident_memory();
-        for channel in 0..150 {
-            let uris = (0..256).map(|uri| format!("wlm://resources/{channel}-{uri:0>width$}"));
-            let params = json!({"notifications": {"resourceSubscriptions": Vec::from_iter(uris)}});
-            let response = endpoint.call("subscriptions/listen", params).open().await;
-            match response.status().as_u16() {
-                200 => open.push(response),
-                503 => {
-                    assert_eq!(response.headers()["retry-after"], "5");
-                    refused += 1;
-                }
-                status => panic!("{status}"),
+        let mut open = Vec::new();
+        let mut accepted = [0; CLIENTS.len()];
+        for (client, ip) in CLIENTS.into_iter().enumerate() {
+            for channel in 0..50 {
+                let response = subscribe(&server, ip, client * 50 + channel, width).await;
+                accepted[client] += usize::from(response.is_some());
+                open.extend(response);
             }
         }
-        assert!(open.len() >= 16 && refused > 0, "{} {refused}", open.len());
+        // O primeiro para na parte dele, que o segundo também consegue. Para o
+        // terceiro só resta o que sobrou do teto do processo.
+        let [first, second, third] = accepted;
+        assert!(first < 50 && first == second, "{accepted:?}");
+        assert!(third < first && open.len() >= 16, "{accepted:?}");
         sleep(Duration::from_millis(500)).await;
         assert_grown(&server, before, 16);
         // Quem acompanha só listas não depende desse espaço.
         let filter = json!({"promptsListChanged": true});
-        let (lists, _) = endpoint.listen(json!(1), filter).await;
-        drop((open, lists));
+        let (lists, _) = server.mcp().listen(json!(1), filter).await;
 
-        // O espaço volta quando os clientes saem.
-        let uris = Vec::from_iter((0..256).map(|uri| format!("wlm://resources/{uri:0>width$}")));
-        let params = json!({"notifications": {"resourceSubscriptions": uris}});
+        // Todo o espaço volta quando os clientes caem, também para outros.
+        drop((open, lists));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while endpoint
-            .call("subscriptions/listen", params.clone())
-            .open()
-            .await
-            .status()
-            != 200
-        {
-            assert!(Instant::now() < deadline);
-            sleep(Duration::from_millis(50)).await;
+        let mut open = Vec::new();
+        for ip in ["45.80.10.4", CLIENTS[0]] {
+            for channel in 0..first {
+                open.push(loop {
+                    if let Some(response) = subscribe(&server, ip, channel, width).await {
+                        break response;
+                    }
+                    assert!(Instant::now() < deadline);
+                    sleep(Duration::from_millis(50)).await;
+                });
+            }
         }
     }
 }

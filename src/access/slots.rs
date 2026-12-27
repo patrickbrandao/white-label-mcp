@@ -194,7 +194,7 @@ impl Drop for Permit {
 }
 
 /// Endereço que representa o cliente nos contadores.
-fn client_of(ip: IpAddr) -> IpAddr {
+pub(super) fn client_of(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
         ip => ip,

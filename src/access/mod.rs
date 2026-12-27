@@ -13,10 +13,12 @@
 //!    servidor MCP para uso.
 //!
 //! O limite de tools por cliente é de [`ToolSlots`], que o executor de tools
-//! consulta em cada chamada.
+//! consulta em cada chamada. O do espaço das assinaturas é de [`Budget`], que o
+//! transporte consulta ao abrir cada uma.
 //!
 //! `/healthz` e as métricas não passam por aqui (008 RF-09).
 
+mod budget;
 mod client_ip;
 mod origin;
 mod slots;
@@ -40,6 +42,7 @@ use crate::{
     observability::log::{self, Throttle},
 };
 
+pub use budget::{Budget, Share};
 pub use client_ip::{ClientIp, IpSource};
 pub use origin::Cors;
 pub use slots::{Busy, Permit, SlotStats, ToolSlots};
