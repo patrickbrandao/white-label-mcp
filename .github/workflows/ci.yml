@@ -1,6 +1,9 @@
 # Verificação completa a cada push no main e em cada tag de versão
 # (specs/010-qualidade-e-observabilidade.md).
 #
+# As etapas de `scripts/verify.sh full` são divididas entre jobs simultâneos. O
+# job `verify` reúne o resultado: quem publica depende só dele (`needs: verify`).
+#
 # As ações são fixadas por commit, com a versão ao lado; as duas mudam juntas:
 #   gh api repos/<dono>/<ação>/commits/<versão> --jq .sha
 name: CI
@@ -19,14 +22,15 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
+# A compilação incremental só aumentaria o cache.
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  verify:
-    name: Verificação completa
+  tests:
+    name: Lint, testes e cobertura
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      # A compilação incremental só aumentaria o cache.
-      CARGO_INCREMENTAL: "0"
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,36 +40,21 @@ jobs:
       - name: Instalar o Rust
         run: rustup toolchain install
 
-      - name: Instalar cargo-deny e cargo-llvm-cov
+      - name: Instalar cargo-llvm-cov
         env:
-          DENY_VERSION: 0.22.3
-          DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
-          LLVM_COV_VERSION: 0.9.4
-          LLVM_COV_SHA256: bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
+          VERSION: 0.9.4
+          SHA256: bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
         run: |
-          download() {
-            curl --silent --show-error --fail --location --retry 5 --retry-all-errors \
-              --output "$RUNNER_TEMP/$1" "$2"
-            echo "$3  $RUNNER_TEMP/$1" | sha256sum --check --strict
-          }
-          target=x86_64-unknown-linux-musl
+          archive=$RUNNER_TEMP/cargo-llvm-cov.tar.gz
+          curl --silent --show-error --fail --location --retry 5 --retry-all-errors \
+            --output "$archive" "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$VERSION/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/bin"
-          download deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/cargo-deny-$DENY_VERSION-$target.tar.gz" "$DENY_SHA256"
-          download llvm-cov.tar.gz "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$LLVM_COV_VERSION/cargo-llvm-cov-$target.tar.gz" "$LLVM_COV_SHA256"
-          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP/bin" --strip-components=1 "cargo-deny-$DENY_VERSION-$target/cargo-deny"
-          tar -xzf "$RUNNER_TEMP/llvm-cov.tar.gz" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      # Emulação para testar a imagem arm64. O Buildx e o Compose já vêm no
-      # runner.
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-          platforms: arm64
-          cache-image: false
-
       # Só dependências baixadas e compiladas; nenhum arquivo de credencial. O
-      # cache é gravado apenas quando a verificação passa.
+      # cache é gravado apenas quando o job passa, e cada job tem o seu.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -73,30 +62,147 @@ jobs:
             ~/.cargo/registry/cache
             target/debug
             target/llvm-cov-target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-tests-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Versões das ferramentas
+        run: |
+          rustc --version
+          cargo llvm-cov --version
+
+      - name: Verificação
+        run: ./scripts/verify.sh full --only format,lint,tests,coverage
+
+      - name: Guardar o relatório da falha
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cobertura-${{ github.run_attempt }}
+          path: target/coverage.lcov
+          if-no-files-found: ignore
+          retention-days: 7
+
+  conformance:
+    name: Conformidade e dependências
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # O rustup do runner lê versão e componentes de rust-toolchain.toml.
+      - name: Instalar o Rust
+        run: rustup toolchain install
+
+      - name: Instalar cargo-deny
+        env:
+          VERSION: 0.22.3
+          SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          archive=$RUNNER_TEMP/cargo-deny.tar.gz
+          curl --silent --show-error --fail --location --retry 5 --retry-all-errors \
+            --output "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/cargo-deny-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" --strip-components=1 "cargo-deny-$VERSION-x86_64-unknown-linux-musl/cargo-deny"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+          key: cargo-conformance-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
       - name: Versões das ferramentas
         run: |
           rustc --version
           cargo deny --version
-          cargo llvm-cov --version
           echo "node $(node --version)"
-          docker version --format 'docker {{.Server.Version}}'
-          docker buildx version
-          docker compose version
 
-      - name: Verificação completa
-        run: ./scripts/verify.sh full
+      - name: Verificação
+        run: ./scripts/verify.sh full --only conformance,dependencies
 
       # O log do servidor não tem parâmetros, saídas nem tokens (specs/010,
       # RF-15), e o conteúdo é o de exemplo.
-      - name: Guardar os relatórios da falha
+      - name: Guardar o relatório da falha
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: relatorios-${{ github.run_attempt }}
-          path: |
-            target/conformance
-            target/coverage.lcov
+          name: conformidade-${{ github.run_attempt }}
+          path: target/conformance
           if-no-files-found: ignore
           retention-days: 7
+
+  # Cada plataforma na sua arquitetura, sem emulação. Assim os testes que
+  # dependem do kernel, como a busca de tokens em /proc, rodam nas duas. Sem
+  # cache de construção: a maior parte do tempo é a otimização final, que ele não
+  # evita.
+  images:
+    name: Imagens (${{ matrix.only }})
+    strategy:
+      # Uma falha em uma plataforma não esconde o resultado da outra.
+      fail-fast: false
+      matrix:
+        include:
+          - only: images-amd64
+            runner: ubuntu-24.04
+          - only: images-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # O Buildx e o Compose já vêm no runner.
+      - name: Versões das ferramentas
+        run: |
+          docker version --format 'docker {{.Server.Version}} {{.Server.Arch}}'
+          docker buildx version
+          docker compose version
+
+      - name: Verificação
+        run: ./scripts/verify.sh full --only ${{ matrix.only }}
+
+  # A carga mede o servidor: nada mais roda na máquina dela.
+  load:
+    name: Carga
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verificação
+        run: ./scripts/verify.sh full --only load
+
+  # Aprova só com todos os outros aprovados. Sem `always()`, uma falha deixaria
+  # este job pulado, e o GitHub aceita um job pulado como verificação exigida.
+  verify:
+    name: Verificação completa
+    needs: [tests, conformance, images, load]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Falha, cancelamento e job pulado reprovam.
+      - name: Conferir os resultados
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'length == 4 and all(.[]; .result == "success")' <<< "$RESULTS"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Uma etapa nova de verify.sh sem job reprova, em vez de deixar de rodar.
+      - name: Conferir que cada etapa tem um job
+        run: |
+          sed -nE 's/.*[- ]only:? ([a-z0-9,-]+)$/\1/p' .github/workflows/ci.yml | tr ',' '\n' | sort > "$RUNNER_TEMP/jobs"
+          ./scripts/verify.sh full --list | sort | diff - "$RUNNER_TEMP/jobs"

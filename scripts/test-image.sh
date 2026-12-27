@@ -220,11 +220,19 @@ params:
 END
   done
 
-  # Enche /tmp e /run e deixa os arquivos lá. Sem o teto do compose, só para
-  # quando a memória do container acaba.
+  # Enche /tmp e /run, primeiro com dados e depois com arquivos vazios, que só
+  # ocupam memória do kernel, e deixa tudo lá. Sem os tetos do compose, a memória
+  # do container acaba.
   cat > "$data/bin/fill.sh" <<'END'
 for path in /tmp /run; do
-  dd if=/dev/zero of="$path/wlm-fill" bs=1M 2>&1 | grep -o "No space left on device" | sed "s|^|$path: |"
+  mkdir "$path/wlm-fill"
+  dd if=/dev/zero of="$path/wlm-fill/data" bs=1M 2>&1 | grep -o "No space left on device" | sed "s|^|$path: |"
+done
+for path in /tmp /run; do
+  for ((count = 0; count < 400000; count++)); do
+    : 2> /dev/null > "$path/wlm-fill/$count" || break
+  done
+  [ "$count" -eq 400000 ] || echo "$path: $count empty files"
 done
 exit 1
 END
@@ -352,14 +360,18 @@ test_full_disk() {
       *"$path: No space left on device"*) ;;
       *) fail "$path não tem tamanho máximo; resposta: $answer" ;;
     esac
+    case "$answer" in
+      *"$path: "[1-9]*" empty files"*) ;;
+      *) fail "$path não tem quantidade máxima de arquivos; resposta: $answer" ;;
+    esac
   done
   case "$answer" in *'"isError":true'*) ;; *) fail "disco cheio não é erro da tool: $answer" ;; esac
   # Os arquivos continuam lá, como os que uma tool esquece.
   answer=$(call_tool "$address" bash '{"text":"cheio"}')
   expect_text bash "$answer" "bash:cheio"
-  compose exec -T "$SERVICE" sh -c 'white-label-mcp healthcheck && rm /tmp/wlm-fill /run/wlm-fill' ||
+  compose exec -T "$SERVICE" sh -c 'white-label-mcp healthcheck && rm -r /tmp/wlm-fill /run/wlm-fill' ||
     fail "healthcheck reprovado com /tmp e /run cheios"
-  echo "/tmp e /run cheios: ok"
+  echo "/tmp e /run cheios de dados e de arquivos: ok"
 }
 
 # A imagem que um usuário monta com FROM (specs/009, RF-08) roda uma tool com o
@@ -467,7 +479,11 @@ END
   equal "/healthz" "$(curl --silent --show-error --fail --max-time 5 "http://$address/healthz")" ok
 
   # A proteção é do kernel. Sob emulação, o processo visto por ele é o emulador.
-  [ "$arch" != "$NATIVE" ] || test_environ "$address"
+  if [ "$arch" = "$NATIVE" ]; then
+    test_environ "$address"
+  else
+    echo "tokens fora do alcance das tools: não testado sob emulação"
+  fi
   test_tools "$variant" "$address"
   test_full_disk "$address" "$container"
   finish_extension

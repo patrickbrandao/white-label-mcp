@@ -2,13 +2,16 @@
 # Verificação do projeto em dois níveis (specs/010-qualidade-e-observabilidade.md).
 #
 # Uso: scripts/verify.sh quick [-- <filtro de testes>...]
-#      scripts/verify.sh full
+#      scripts/verify.sh full [--only <etapa>[,<etapa>...]]
+#      scripts/verify.sh full --list
 #
 # quick  Formatação, lint e os testes ligados ao que mudou desde o ponto em que
 #        o trabalho saiu de origin/main, incluindo arquivos sem commit. Roda
 #        todas as etapas, mesmo após uma falha. O que vem depois de `--` vai
 #        para o executor de testes e substitui a seleção pelo que mudou.
-# full   Todas as etapas. Na primeira falha, cancela o que falta.
+# full   Todas as etapas. Na primeira falha, cancela o que falta. `--only` roda só
+#        as escolhidas, e o resumo diz que foi parcial: é como o CI as divide
+#        entre máquinas. `--list` mostra os nomes.
 #
 # Os arquivos de teste rodam em paralelo, cada um em um `cargo test`, depois de
 # compilados todos juntos. No `full`, dependências, imagens e conformidade também
@@ -32,15 +35,45 @@ MIN_COVERAGE=80
 # Testes que mais demoram. Começam primeiro, para não sobrarem sozinhos no fim.
 SLOWEST="mcp_slow"
 
+# Etapas do `full`. Uma nova entra também em um job de .github/workflows/ci.yml,
+# que confere esta lista.
+STEPS="format lint tests coverage dependencies images-amd64 images-arm64 conformance load"
+ONLY=""  # etapas escolhidas, entre espaços; vazio roda todas
+
 usage() {
   echo "uso: scripts/verify.sh quick [-- <filtro de testes>...]" >&2
-  echo "     scripts/verify.sh full" >&2
+  echo "     scripts/verify.sh full [--only <etapa>[,<etapa>...]]" >&2
+  echo "     scripts/verify.sh full --list" >&2
+  echo "etapas: $STEPS" >&2
   exit 2
 }
 
 LEVEL=${1:-}
 [ "$#" -gt 0 ] && shift
 FILTER=()
+
+# select_steps <etapa>[,<etapa>...]
+select_steps() {
+  local names name
+  IFS=, read -r -a names <<<"$1"
+  # Um nome errado não pode virar uma verificação que não verifica nada.
+  [ "${#names[@]}" -gt 0 ] || usage
+  for name in "${names[@]}"; do
+    case "$name" in
+      *[!a-z0-9-]* | "") ;;
+      *) case " $STEPS " in *" $name "*) ONLY="$ONLY $name "; continue ;; esac ;;
+    esac
+    echo "ERRO: etapa desconhecida: \"$name\"" >&2
+    usage
+  done
+}
+
+# wants <etapa>
+wants() {
+  [ -n "$ONLY" ] || return 0
+  case "$ONLY" in *" $1 "*) ;; *) return 1 ;; esac
+}
+
 case "$LEVEL" in
   quick)
     if [ "$#" -gt 0 ]; then
@@ -49,7 +82,17 @@ case "$LEVEL" in
       FILTER=("$@")
     fi
     ;;
-  full) [ "$#" -eq 0 ] || usage ;;
+  full)
+    case "$#:${1:-}" in
+      0:) ;;
+      1:--list)
+        echo "${STEPS// /$'\n'}"
+        exit
+        ;;
+      2:--only) select_steps "$2" ;;
+      *) usage ;;
+    esac
+    ;;
   *) usage ;;
 esac
 
@@ -453,13 +496,16 @@ step_dependencies() {
   cargo deny --locked check
 }
 
+IMAGE_ARCHS=()  # plataformas escolhidas
+
 step_images() {
   if [ ! -f Dockerfile ]; then
     skip "Dockerfile ainda não existe"
   elif [ ! -f scripts/test-image.sh ]; then
     fail "Dockerfile existe, mas falta scripts/test-image.sh"
   else
-    need docker "https://docs.docker.com/get-started/get-docker/" && bash scripts/test-image.sh
+    need docker "https://docs.docker.com/get-started/get-docker/" &&
+      bash scripts/test-image.sh "${IMAGE_ARCHS[@]}"
   fi
 }
 
@@ -497,9 +543,17 @@ finish() {
 
 canceled() { [ "$FAILED" -ne 0 ] && [ "$LEVEL" = full ]; }
 
-# step <nome> <função>
+# not_wanted <nome>: deixa no resumo que a etapa não foi pedida.
+not_wanted() { record "$1" "fora" "-"; }
+
+# step <etapa> <nome> <função>
 step() {
   local began=$SECONDS
+  if ! wants "$1"; then
+    not_wanted "$2"
+    return
+  fi
+  shift
   SKIPPED=""
   DETAIL=""
   if canceled; then
@@ -515,7 +569,7 @@ step() {
 step_name() {
   case "$1" in
     dependencies) echo "Dependências" ;;
-    images) echo "Imagens" ;;
+    images) echo "Imagens (${IMAGE_ARCHS[*]})" ;;
     conformance) echo "Conformidade MCP" ;;
   esac
 }
@@ -540,8 +594,10 @@ finish_step() {
   [ "$2" = 0 ]
 }
 
+# steps <etapa>...
 steps() {
   local item
+  [ "$#" -gt 0 ] || return 0
   if canceled; then
     for item in "$@"; do finish_step "$item" "" 0; done
     return
@@ -575,19 +631,30 @@ else
 fi
 select_parts
 
-step "Formatação" step_format
-step "Lint" step_lint
-step "Compilação dos testes" step_compile
-step "Testes de unidade e integração" step_tests
+step format "Formatação" step_format
+step lint "Lint" step_lint
+step tests "Compilação dos testes" step_compile
+step tests "Testes de unidade e integração" step_tests
 if [ "$LEVEL" = full ]; then
-  step "Cobertura" step_coverage
-  steps dependencies images conformance
-  step "Carga" step_load
+  step coverage "Cobertura" step_coverage
+  parallel=()
+  if wants dependencies; then parallel+=(dependencies); else not_wanted "Dependências"; fi
+  for arch in amd64 arm64; do
+    if wants "images-$arch"; then IMAGE_ARCHS+=("$arch"); else not_wanted "Imagens ($arch)"; fi
+  done
+  [ "${#IMAGE_ARCHS[@]}" -eq 0 ] || parallel+=(images)
+  if wants conformance; then parallel+=(conformance); else not_wanted "Conformidade MCP"; fi
+  steps ${parallel[@]+"${parallel[@]}"}
+  step load "Carga" step_load
 fi
 
-printf '\nResumo (%s, %s s)\n%s' "$LEVEL" "$SECONDS" "$SUMMARY"
+printf '\nResumo (%s%s, %s s)\n%s' "$LEVEL" "${ONLY:+ PARCIAL}" "$SECONDS" "$SUMMARY"
 if [ "$FAILED" -ne 0 ]; then
   echo "Resultado: REPROVADA"
   exit 1
 fi
-echo "Resultado: aprovada"
+if [ -n "$ONLY" ]; then
+  echo "Resultado: aprovada só nas etapas pedidas; não vale como verificação completa"
+else
+  echo "Resultado: aprovada"
+fi

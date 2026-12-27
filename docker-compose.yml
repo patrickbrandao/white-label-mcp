@@ -34,10 +34,13 @@ services:
       - ${WLM_DATA_DIR:-./data}:/data:ro
     read_only: true
     # O que as tools gravam aqui conta em mem_limit. Sem teto, arquivos
-    # esquecidos encerrariam o servidor por falta de memória.
+    # esquecidos encerrariam o servidor por falta de memória. nr_inodes limita a
+    # quantidade de arquivos e pastas: cada um ocupa até 1,5 KB além do conteúdo,
+    # mesmo vazio. É um a cada 4 KB do tamanho padrão, o mínimo que um arquivo
+    # com conteúdo ocupa; por isso, nesse tamanho, só arquivos vazios o atingem.
     tmpfs:
-      - /tmp:size=${WLM_TMP_SIZE:-64m},mode=1777
-      - /run:size=${WLM_RUN_SIZE:-16m},mode=1777
+      - /tmp:size=${WLM_TMP_SIZE:-64m},nr_inodes=16384,mode=1777
+      - /run:size=${WLM_RUN_SIZE:-16m},nr_inodes=4096,mode=1777
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
