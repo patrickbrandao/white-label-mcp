@@ -25,6 +25,7 @@ use std::{io, sync::Arc};
 
 pub use source::{Active, Handle, Parts};
 use store::Store;
+use tokio::sync;
 
 use crate::{config::Config, content::site::Site};
 
@@ -47,16 +48,24 @@ pub struct Stats {
     pub releases: u64,
     /// Itens descartados para respeitar o teto desde o início.
     pub evictions: u64,
-    /// Operações de disco desde o início.
+    /// Operações de disco desde o início, sem a leitura inicial.
     pub disk_operations: u64,
 }
 
 impl CacheSource {
-    /// Escolhe o modo da pasta montada, pelos nomes que existem nela. Não lê
-    /// nenhum arquivo, não inicia tarefas e pode ser chamada fora do runtime.
+    /// Escolhe o modo da pasta montada, pelos nomes que existem nela, e lê só o
+    /// arquivo de cada servidor MCP, para conhecer as variáveis que guardam
+    /// tokens. Pode ser chamada fora do runtime.
     pub fn new(config: &Config) -> io::Result<Self> {
         let site = Arc::new(Site::new(config)?);
-        Ok(Self(Arc::new(Store::new(site, config))))
+        Self::with_site(site, config)
+    }
+
+    fn with_site(site: Arc<Site>, config: &Config) -> io::Result<Self> {
+        let (over, first_read) = sync::watch::channel(false);
+        let store = Arc::new(Store::new(site, config, first_read));
+        store.read_servers(over)?;
+        Ok(Self(store))
     }
 
     pub fn stats(&self) -> Stats {

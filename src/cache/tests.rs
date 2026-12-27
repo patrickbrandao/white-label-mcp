@@ -15,7 +15,6 @@ use tokio::time::{sleep, timeout};
 
 use super::{
     Active, CacheSource, Handle,
-    store::Store,
     value::{Key, Value},
 };
 use crate::content::{
@@ -47,8 +46,7 @@ impl Rig {
     fn with(files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
         let folder = TestFolder::with(files, variables);
         let config = config(folder.path(), variables);
-        let store = Store::new(Arc::clone(&folder.site), &config);
-        let source = CacheSource(Arc::new(store));
+        let source = CacheSource::with_site(Arc::clone(&folder.site), &config).unwrap();
         Self { folder, source }
     }
 
@@ -1201,10 +1199,57 @@ async fn secret_variables_cover_every_server_and_every_version() {
     rig.source.open(Some("two")).await.unwrap();
     // Sem esperar pela checagem, e com a variável anterior ainda em uso.
     rig.write("two/server.yaml", env("USER"));
-    assert_eq!(secrets().await.unwrap(), "PATH,USER,HOME");
+    assert_eq!(secrets().await.unwrap(), "HOME,PATH,USER");
     // Um arquivo ilegível pode citar qualquer variável.
     rig.write("one/server.yaml", "[broken");
     assert_eq!(secrets().await.unwrap_err(), LoadFailed);
+}
+
+/// 006 RF-13: o que já foi citado não depende mais do disco nem do cache.
+#[tokio::test(start_paused = true)]
+async fn secret_variables_are_never_forgotten() {
+    let files = [
+        ("one/prompts/a.md", "x"),
+        ("two/server.yaml", "token: {env: TOKEN_TWO}"),
+        ("three/server.yaml", "token: {env: TOKEN_THREE}"),
+    ];
+    let rig = Rig::with(&files, &[MULTI]);
+    // Nada foi pedido ainda.
+    assert_eq!(rig.operations(), 0);
+    assert_eq!(rig.bytes(), 0);
+    rig.remove("two/server.yaml");
+    rig.remove("three");
+    let secrets = async || {
+        let active = rig.source.open(Some("one")).await.unwrap().enter();
+        active.secret_variables().await.unwrap().join(",")
+    };
+    assert_eq!(secrets().await, "TOKEN_THREE,TOKEN_TWO");
+    rig.write("four/server.yaml", "token: {env: TOKEN_FOUR}");
+    assert_eq!(secrets().await, "TOKEN_FOUR,TOKEN_THREE,TOKEN_TWO");
+    rig.write("four/server.yaml", "name: four");
+    pass(IDLE).await;
+    assert_eq!(rig.bytes(), 0);
+    assert_eq!(secrets().await, "TOKEN_FOUR,TOKEN_THREE,TOKEN_TWO");
+}
+
+/// Uma conferência que começou antes de o arquivo existir não serve.
+#[tokio::test]
+async fn secret_variables_are_checked_after_each_request() {
+    let rig = Rig::with(&[("one/prompts/a.md", "x")], &[MULTI]);
+    let active = rig.source.open(Some("one")).await.unwrap().enter();
+    for index in 0..30 {
+        let name = format!("TOKEN_{index}");
+        let early = active.secret_variables();
+        let late = async {
+            tokio::task::yield_now().await;
+            let file = format!("new{index}/server.yaml");
+            rig.write(&file, format!("token: {{env: {name}}}"));
+            active.secret_variables().await
+        };
+        let (early, late) = tokio::join!(early, late);
+        early.unwrap();
+        assert!(late.unwrap().iter().any(|it| **it == *name), "{name}");
+    }
 }
 
 // --- Modo `watch` ------------------------------------------------------------

@@ -152,6 +152,7 @@ pub trait ToolHost: ActiveServer {
     fn working_dir(&self) -> &Path;
 
     /// Variáveis citadas em `token.env` por qualquer servidor MCP do container,
+    /// desde o início do processo, mesmo que o arquivo tenha mudado ou sumido,
     /// para retirá-las do ambiente da tool (006 RF-13). No modo vários, exige
     /// ler o arquivo de todos os servidores; chame só quando a tool herdar
     /// variáveis. `WLM_TOKEN` e `WLM_TOKEN_FILE` não vêm aqui.

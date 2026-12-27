@@ -1,10 +1,13 @@
 //! Leitura única de cada item e acesso ao disco.
 
 use std::{
+    io,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
+    thread,
     time::Duration,
 };
 
@@ -39,6 +42,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// calcular o digest de um que não para de mudar. Cada tentativa o lê inteiro.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Quanto a leitura inicial pode atrasar a partida do servidor.
+const FIRST_READ_WAIT: Duration = Duration::from_secs(1);
+
 pub struct Store {
     pub site: Arc<Site>,
     pub refresh_mode: RefreshMode,
@@ -49,13 +55,15 @@ pub struct Store {
     shelf: Mutex<Shelf>,
     disk: Arc<Semaphore>,
     disk_operations: AtomicU64,
+    /// `true` quando [`Self::read_servers`] termina.
+    pub first_read: watch::Receiver<bool>,
 }
 
 /// O que uma leitura encontrou.
 type Loaded = Result<Option<Value>, DiskError>;
 
 impl Store {
-    pub fn new(site: Arc<Site>, config: &Config) -> Self {
+    pub fn new(site: Arc<Site>, config: &Config, first_read: watch::Receiver<bool>) -> Self {
         Self {
             site,
             refresh_mode: config.refresh_mode,
@@ -65,7 +73,39 @@ impl Store {
             shelf: Mutex::new(Shelf::new(config.cache_max_bytes)),
             disk: Arc::new(Semaphore::new(DISK_MAX)),
             disk_operations: AtomicU64::new(0),
+            first_read,
         }
+    }
+
+    /// Lê o arquivo de cada servidor MCP, só para conhecer as variáveis que
+    /// guardam tokens: um arquivo pode sumir antes do primeiro acesso, e a
+    /// variável continuaria no ambiente (006 RF-13). Nada fica em cache.
+    ///
+    /// Com muitas pastas, continua em uma thread depois de [`FIRST_READ_WAIT`]; só
+    /// as tools que herdam variáveis esperam por ela. Não precisa do runtime.
+    pub fn read_servers(self: &Arc<Self>, over: watch::Sender<bool>) -> io::Result<()> {
+        let store = Arc::clone(self);
+        let permit = Arc::clone(&self.disk).try_acquire_owned();
+        let (sender, is_over) = mpsc::channel::<()>();
+        let work = move || {
+            // Uma falha já está no log, e cada tool que herda variáveis confere
+            // tudo de novo.
+            let label = store.site.default_label("").into();
+            match store.site.open("", &label, None) {
+                Ok(folder) => drop(server::load_secrets(&folder)),
+                Err(error) => drop(store.site.journal(&label).disk("", None, &error)),
+            }
+            drop(permit);
+            // Sem isto, em um panic, as tools que herdam variáveis falham.
+            over.send_replace(true);
+            drop(sender);
+        };
+        thread::Builder::new()
+            .name("first-read".to_owned())
+            .spawn(work)?;
+        // Termina quando `sender` é descartado.
+        let _ = is_over.recv_timeout(FIRST_READ_WAIT);
+        Ok(())
     }
 
     pub fn stats(&self) -> Stats {
@@ -258,7 +298,7 @@ impl Store {
             let reason = "slow clients are holding the whole cache";
             let label = self.label(name);
             let journal = self.site.journal(&label);
-            journal.failed(&key.file(), &std::io::Error::other(reason));
+            journal.failed(&key.file(), &io::Error::other(reason));
         }
         result
     }

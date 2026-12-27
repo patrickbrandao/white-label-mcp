@@ -530,6 +530,21 @@ async fn foreign_cursors_are_refused() {
     }
 }
 
+/// 006 RF-07. Em `prompts/get`, `null` equivale à ausência.
+#[tokio::test]
+async fn null_arguments_are_refused_only_in_tool_calls() {
+    let server = server();
+    for version in Version::ALL {
+        let params = |name: &str| json!({"name": name, "arguments": null});
+        let answer = call(&server, version, "tools/call", params("echo")).await;
+        assert_eq!(answer.code(), -32602);
+        assert_eq!(answer.status, Status::Answered);
+        let answer = call(&server, version, "prompts/get", params("greet")).await;
+        let message = &answer.message["error"]["message"];
+        assert_eq!(message, "Missing required argument: who");
+    }
+}
+
 // --- Prompts -----------------------------------------------------------------
 
 #[tokio::test]

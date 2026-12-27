@@ -88,7 +88,6 @@ impl Footprint for Server {
             + text(&self.identity.title)
             + text(&self.identity.version)
             + self.token.as_ref().map_or(0, |it| text(it.expose()))
-            + optional(self.token_variable.as_deref())
     }
 }
 

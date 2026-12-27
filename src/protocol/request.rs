@@ -8,7 +8,7 @@ use serde_json::value::RawValue;
 use super::{
     error::Failure,
     id::RequestId,
-    message::{Bounded, object},
+    message::{Bounded, object, present},
     version::Version,
 };
 use crate::content::{
@@ -169,6 +169,8 @@ impl Request {
             }
             "prompts/get" => {
                 let Named { name, arguments } = read(params)?;
+                // Tolerado só aqui; em `tools/call` é um erro (006 RF-07).
+                let arguments = arguments.filter(|it| it.get() != "null");
                 Call::GetPrompt {
                     name: name.into(),
                     arguments: owned(arguments)?,
@@ -230,7 +232,8 @@ struct Paginated<'a> {
 struct Named<'a> {
     #[serde(borrow)]
     name: Cow<'a, str>,
-    #[serde(borrow, default)]
+    /// `None` só quando o campo falta.
+    #[serde(borrow, default, deserialize_with = "present")]
     arguments: Option<&'a RawValue>,
 }
 

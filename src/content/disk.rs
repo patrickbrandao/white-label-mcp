@@ -63,7 +63,7 @@ impl From<Errno> for DiskError {
             Errno::NOENT | Errno::NOTDIR | Errno::NAMETOOLONG | Errno::ILSEQ | Errno::INVAL => {
                 Self::Missing
             }
-            Errno::ACCESS | Errno::PERM => Self::Refused("permission denied"),
+            Errno::ACCESS | Errno::PERM => Self::Refused(DENIED),
             _ => Self::Failed(errno.into()),
         }
     }
@@ -338,6 +338,8 @@ impl Dir {
     }
 }
 
+/// Motivo da recusa do que existe, mas o sistema não deixa ler.
+pub const DENIED: &str = "permission denied";
 /// Motivo da recusa de uma pasta com itens demais.
 pub const TOO_MANY: &str = "too many files";
 

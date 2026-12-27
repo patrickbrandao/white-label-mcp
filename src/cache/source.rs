@@ -460,39 +460,29 @@ impl Store {
         self: &Arc<Self>,
         name: &Name,
     ) -> Result<Arc<[Box<str>]>, LoadFailed> {
+        // A leitura inicial pode saber de um arquivo que já não existe.
+        let mut first_read = self.first_read.clone();
+        let is_over = first_read.wait_for(|is_over| *is_over).await;
+        is_over.map_err(|_| LoadFailed)?;
         // Conferido no disco a cada uso: um segredo novo não pode vazar até a
-        // próxima checagem.
-        self.mark_stale(name, &Key::Secrets);
+        // próxima checagem, nem por uma conferência que começou antes dele.
+        let now = std::time::Instant::now();
         let load = self.fetch(
             name,
             Key::Secrets,
-            |_| true,
+            |it: &Secrets| it.is_since(now),
             |folder, previous: Option<&Secrets>| {
-                if let Some(previous) = previous
-                    && previous.is_current(folder).unwrap_or(false)
-                {
-                    return Ok(Some(previous.clone()));
-                }
+                let renewed = previous.and_then(|it| it.renewed(folder));
                 // Uma falha não pode resultar na versão anterior.
-                Ok(server::load_secrets(folder).unwrap_or_default())
+                Ok(renewed.or_else(|| server::load_secrets(folder)))
             },
         );
-        let mut variables = Arc::clone(&load.await?.ok_or(LoadFailed)?.variables);
-        // Um servidor pode estar no ar com a versão anterior do arquivo.
-        let mut missing = Vec::new();
-        for state in self.shelf().servers.values() {
-            if let Some(Value::Opened(opened)) = state.peek(&Key::Server)
-                && let Some(server) = &opened.loaded.server
-                && let Some(variable) = &server.token_variable
-                && !variables.contains(variable)
-            {
-                missing.push(variable.clone());
-            }
-        }
-        if !missing.is_empty() {
-            variables = variables.iter().cloned().chain(missing).collect();
-        }
-        Ok(variables)
+        let secrets = load.await?.ok_or(LoadFailed)?;
+        let mut variables = self.site.guards.variables().to_vec();
+        variables.extend(secrets.variables.iter().cloned());
+        variables.sort_unstable();
+        variables.dedup();
+        Ok(variables.into())
     }
 }
 

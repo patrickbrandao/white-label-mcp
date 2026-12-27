@@ -1,6 +1,6 @@
 //! `server.json` ou `server.yaml`: identidade, acesso e limites.
 
-use std::{collections::BTreeSet, path::Path, sync::Arc, thread, time::Duration};
+use std::{path::Path, sync::Arc, thread, time::Duration};
 
 use tokio::time::Instant;
 
@@ -29,8 +29,6 @@ pub struct Server {
     pub identity: Identity,
     pub limits: Limits,
     pub token: Option<Token>,
-    /// Variável citada em `token.env`.
-    pub token_variable: Option<Box<str>>,
     pub skill_tools: bool,
 }
 
@@ -92,8 +90,7 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
         Ok(Err((stamp, reason))) => {
             folder.journal().invalid(file, stamp, &reason);
             // Ele pode ter sido escrito para proteger o servidor.
-            let variable = guards.variable(folder.name());
-            guards.protect(folder.name(), file, variable.as_deref());
+            guards.protect(folder.name(), file);
             return Ok(keep_previous(None));
         }
     };
@@ -101,12 +98,8 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
         Some(Secret::File(path)) => Some(path.clone()),
         _ => None,
     };
-    let token_variable = match &declaration.secret {
-        Some(Secret::Variable(name)) => Some(name.clone()),
-        _ => None,
-    };
     if declaration.secret.is_some() {
-        guards.protect(folder.name(), file, token_variable.as_deref());
+        guards.protect(folder.name(), file);
     } else if !is_settled || !guards.may_open(folder.name(), found, folder.stamp().ok()) {
         return Ok(keep_previous(Some(Instant::now() + RECHECK)));
     }
@@ -124,7 +117,6 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
             identity: declaration.identity,
             limits: declaration.limits,
             token: token.and_then(Result::ok),
-            token_variable,
             skill_tools: declaration.skill_tools,
         })),
     };
@@ -167,16 +159,23 @@ fn file_signature(item: Option<&Item>, token_file: Option<&Path>) -> u64 {
     signature((items_signature(item), token_file.map(Stamp::of_path)))
 }
 
-/// Acha o arquivo e espera um pouco se ele acabou de mudar ou de sumir. `false`
-/// se ele não parou de mudar: o que foi achado não basta para abrir o acesso.
+/// Acha o arquivo para abrir o servidor. Veja [`settle`].
 fn settled(folder: &Folder) -> Result<(Option<Item>, bool), DiskError> {
-    let mut item = folder.definition(FILE)?;
     // Só espera por um arquivo ausente se ele puder ter acabado de sumir.
-    let mut absences = match folder.site.guards.known(folder.name()) {
-        Known::Protected => 1,
-        Known::Nothing if folder.stamp()?.is_newer_than(SETTLE) => 1,
-        Known::Nothing | Known::Open | Known::Missing => SETTLE_LOOKS,
+    let may_be_back = match folder.site.guards.known(folder.name()) {
+        Known::Protected => true,
+        Known::Nothing => folder.stamp()?.is_newer_than(SETTLE),
+        Known::Open | Known::Missing => false,
     };
+    settle(folder, may_be_back)
+}
+
+/// Acha o arquivo e espera um pouco se ele acabou de mudar ou, com
+/// `may_be_back`, se ele falta. `false` se ele não parou de mudar: o que foi
+/// achado não basta para abrir o acesso.
+fn settle(folder: &Folder, may_be_back: bool) -> Result<(Option<Item>, bool), DiskError> {
+    let mut item = folder.definition(FILE)?;
+    let mut absences = if may_be_back { 1 } else { SETTLE_LOOKS };
     for _ in 0..SETTLE_TRIES {
         let is_waiting = match &item {
             Some(item) => item.version().is_some_and(|it| it.is_newer_than(SETTLE)),
@@ -220,6 +219,14 @@ fn read(folder: &Folder, item: Option<&Item>) -> Result<ReadResult, DiskError> {
 
 fn parse(node: Node, folder: &Folder) -> Result<Declaration, String> {
     let mut fields = Fields::new(node, "")?;
+    let secret = fields.take("token").map(parse_secret);
+    // Antes do resto: a variável guarda um token mesmo que o arquivo tenha outro
+    // erro.
+    if let Some(Ok(Secret::Variable(name))) = &secret
+        && (folder.site.variable)(name).is_some()
+    {
+        folder.site.guards.bar(name);
+    }
     let not_empty = |text: &str| {
         if text.trim().is_empty() || text.contains(char::is_control) {
             Err("must have visible text in one line".to_owned())
@@ -238,7 +245,7 @@ fn parse(node: Node, folder: &Folder) -> Result<Declaration, String> {
             .unwrap_or_else(|| "0.0.0".into()),
         name,
     };
-    let secret = fields.take("token").map(parse_secret).transpose()?;
+    let secret = secret.transpose()?;
     let mut limits = folder.site.limits;
     if let Some(node) = fields.take("limits") {
         let mut fields = Fields::new(node, "limits")?;
@@ -305,55 +312,69 @@ fn resolve(secret: &Secret, folder: &Folder) -> Result<Token, String> {
     token.map_err(|reason| format!("{field}: {reason}"))
 }
 
-/// Variáveis citadas em `token.env` por todos os servidores MCP do container
-/// (006 RF-13), em ordem.
+/// Variáveis citadas em `token.env` por todos os servidores MCP do container, em
+/// uma consulta ao disco. As de antes dela estão em
+/// [`Guards`](super::guard::Guards) (006 RF-13).
 #[derive(Clone, Debug)]
 pub struct Secrets {
     pub variables: Arc<[Box<str>]>,
     signature: u64,
+    /// Momento anterior à consulta ao disco.
+    checked_at: std::time::Instant,
 }
 
-/// `Ok(None)`: algum arquivo não pôde ser interpretado, e a variável que ele
-/// cita é desconhecida.
-pub fn load_secrets(folder: &Folder) -> Result<Option<Secrets>, DiskError> {
-    let mut variables = BTreeSet::new();
+/// Lê o arquivo de todos os servidores. `None` se algum não pôde ser lido: a
+/// variável que ele cita é desconhecida. As dos demais ficam registradas.
+pub fn load_secrets(folder: &Folder) -> Option<Secrets> {
+    let checked_at = std::time::Instant::now();
+    let mut variables = Vec::new();
     let mut seen = Vec::new();
-    let mut complete = true;
-    for_each_server(folder, |server| {
-        let item = server.definition(FILE)?;
+    let mut is_complete = true;
+    let all_visited = for_each_server(folder, |server| {
+        // Um arquivo ainda em escrita pode não ter chegado ao token.
+        let (item, is_settled) = settle(server, server.stamp()?.is_newer_than(SETTLE))?;
+        is_complete &= is_settled;
         match read(server, item.as_ref())? {
             Ok((declaration, _)) => {
-                match declaration.secret {
-                    Some(Secret::Variable(name)) => drop(variables.insert(name)),
-                    Some(_) => {}
-                    // O arquivo que a citava pode estar sendo trocado.
-                    None => variables.extend(folder.site.guards.variable(server.name())),
+                if let Some(Secret::Variable(name)) = declaration.secret {
+                    variables.push(name);
                 }
             }
             Err((stamp, reason)) => {
                 let file = item.as_ref().map_or(FILE, |it| &it.file);
                 server.journal().invalid(file, stamp, &reason);
-                complete = false;
+                is_complete = false;
             }
         }
         seen.push(server_signature(server, item.as_ref()));
         Ok(())
-    })?;
-    Ok(complete.then(|| Secrets {
-        variables: variables.into_iter().collect(),
+    });
+    (is_complete && all_visited).then(|| Secrets {
+        variables: variables.into(),
         signature: signature(seen),
-    }))
+        checked_at,
+    })
 }
 
 impl Secrets {
-    pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
+    /// A consulta ao disco começou depois de `moment`?
+    pub fn is_since(&self, moment: std::time::Instant) -> bool {
+        self.checked_at >= moment
+    }
+
+    /// Confere o disco de novo. `None` se algum arquivo mudou.
+    pub fn renewed(&self, folder: &Folder) -> Option<Self> {
+        let checked_at = std::time::Instant::now();
         let mut seen = Vec::new();
-        for_each_server(folder, |server| {
+        let all_visited = for_each_server(folder, |server| {
             let item = server.definition(FILE)?;
             seen.push(server_signature(server, item.as_ref()));
             Ok(())
-        })?;
-        Ok(signature(seen) == self.signature)
+        });
+        (all_visited && signature(seen) == self.signature).then(|| Self {
+            checked_at,
+            ..self.clone()
+        })
     }
 }
 
@@ -361,24 +382,36 @@ fn server_signature(server: &Folder, item: Option<&Item>) -> u64 {
     signature((server.default_name(), items_signature(item)))
 }
 
-/// Uma pasta aberta por vez, para não esgotar os descritores.
+/// Uma pasta aberta por vez, para não esgotar os descritores. A falha de uma não
+/// impede as outras; `false` se houve alguma, já registrada no log.
 fn for_each_server(
     folder: &Folder,
     mut visit: impl FnMut(&Folder) -> Result<(), DiskError>,
-) -> Result<(), DiskError> {
+) -> bool {
     let site = &folder.site;
     if !site.multi {
-        return visit(folder);
+        return visit(folder).is_ok();
     }
-    for name in site.server_names(folder.root())? {
+    let names = match site.server_names(folder.root()) {
+        Ok(names) => names,
+        Err(error) => {
+            site.journal("").disk("", None, &error);
+            return false;
+        }
+    };
+    let mut all_visited = true;
+    for name in names {
         match site.open(&name, &name.as_str().into(), None) {
-            Ok(folder) => visit(&folder)?,
+            Ok(folder) => all_visited &= visit(&folder).is_ok(),
             // Removida depois da listagem.
             Err(DiskError::Missing) => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                site.journal(&name).disk("", None, &error);
+                all_visited = false;
+            }
         }
     }
-    Ok(())
+    all_visited
 }
 
 #[cfg(test)]
@@ -386,7 +419,10 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::content::{guard::ABSENCE, site::testing::TestFolder};
+    use crate::content::{
+        guard::ABSENCE,
+        site::testing::{TestFolder, write},
+    };
 
     fn load_one(text: &str) -> (Option<Arc<Server>>, Vec<String>) {
         let folder = TestFolder::new(&[("server.yaml", text)]);
@@ -466,12 +502,9 @@ mod tests {
         );
         assert!(log.is_empty(), "{log:?}");
 
-        let (server, log) = load_one("token: {env: PATH}");
-        // O valor de PATH pode ter espaços; aqui só importa de onde ele vem.
-        if let Some(server) = server {
-            assert_eq!(server.token_variable.as_deref(), Some("PATH"));
-            assert!(log.is_empty(), "{log:?}");
-        }
+        let (server, log) = load_one("token: {env: TOKEN_A}");
+        assert_eq!(server.unwrap().token.as_ref().unwrap().expose(), "t0ken");
+        assert!(log.is_empty(), "{log:?}");
 
         let (server, log) = load_one("token: {value: s3cret}");
         assert_eq!(server.unwrap().token.as_ref().unwrap().expose(), "s3cret");
@@ -540,16 +573,85 @@ mod tests {
             ("c/tools/x", ""),
         ];
         let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]).named("c");
-        let secrets = load_secrets(&folder.open()).unwrap().unwrap();
-        assert_eq!(*secrets.variables, ["TOKEN_A".into(), "TOKEN_B".into()]);
-        assert!(secrets.is_current(&folder.open()).unwrap());
+        let secrets = load_secrets(&folder.open()).unwrap();
+        assert_eq!(barred(&folder), "TOKEN_A,TOKEN_B");
+        assert!(secrets.renewed(&folder.open()).is_some());
         folder.write("d/server.yaml", "token: {");
-        assert!(!secrets.is_current(&folder.open()).unwrap());
-        assert!(load_secrets(&folder.open()).unwrap().is_none());
+        assert!(secrets.renewed(&folder.open()).is_none());
+        assert!(load_secrets(&folder.open()).is_none());
 
         let folder = TestFolder::new(&[("server.yaml", "token: {env: TOKEN_A}")]);
-        let secrets = load_secrets(&folder.open()).unwrap().unwrap();
-        assert_eq!(*secrets.variables, ["TOKEN_A".into()]);
+        load_secrets(&folder.open()).unwrap();
+        assert_eq!(barred(&folder), "TOKEN_A");
+    }
+
+    /// Nomes das variáveis que nenhuma tool recebe.
+    fn barred(folder: &TestFolder) -> String {
+        folder.site.guards.variables().join(",")
+    }
+
+    /// Um servidor que não pode ser lido não esconde os outros nem o que ele
+    /// mesmo já citou.
+    #[test]
+    fn unreadable_server_does_not_hide_the_other_variables() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let files = [
+            ("a/server.yaml", "token: {env: TOKEN_A}\nlimits: 1"),
+            ("b/server.yaml", "["),
+            ("c/server.yaml", "token: {env: TOKEN_C}"),
+        ];
+        let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]).named("c");
+        assert!(load_secrets(&folder.open()).is_none());
+        assert_eq!(barred(&folder), "TOKEN_A,TOKEN_C");
+
+        folder.write("a/server.yaml", "token: {env: TOKEN_A}");
+        folder.write("b/server.yaml", "name: b");
+        assert!(load_secrets(&folder.open()).is_some());
+        // Uma pasta sem permissão de leitura. O root lê tudo.
+        let mode = |mode| {
+            let path = folder.path().join("b");
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        let is_denied = fs::read_dir(folder.path().join("b")).is_err();
+        let found = load_secrets(&folder.open());
+        mode(0o755);
+        assert_eq!(found.is_none(), is_denied);
+    }
+
+    /// O registro só tem nomes que existem no ambiente do processo.
+    #[test]
+    fn variables_outside_the_environment_are_not_kept() {
+        let folder = TestFolder::new(&[]);
+        for index in 0..20 {
+            let text = format!("token: {{env: WLM_TEST_MISSING_{index}}}");
+            write(folder.path(), "server.yaml", text);
+            load_secrets(&folder.open()).unwrap();
+        }
+        assert_eq!(barred(&folder), "");
+    }
+
+    /// O arquivo em escrita ainda pode ganhar um token. Em uma máquina ocupada,
+    /// quem escreve pode demorar mais que a espera; por isso há mais tentativas.
+    #[test]
+    fn file_being_written_is_read_only_when_it_settles() {
+        let is_noticed = |_| {
+            let folder = TestFolder::with(&[("a/tools/x", "")], &[("WLM_MODE", "multi")]);
+            let folder = folder.named("a");
+            let path = folder.path().join("b");
+            std::fs::create_dir(&path).unwrap();
+            let writer = thread::spawn(move || {
+                for text in ["name: b\n", "token: {env: TOKEN_B}"] {
+                    thread::sleep(SETTLE / 5);
+                    std::fs::write(path.join("server.yaml"), text).unwrap();
+                }
+            });
+            let secrets = load_secrets(&folder.open());
+            writer.join().unwrap();
+            secrets.is_some() && barred(&folder) == "TOKEN_B"
+        };
+        assert!((0..10).any(is_noticed));
     }
 
     const TOKEN: &str = "token: {value: s3cret}";
@@ -653,7 +755,7 @@ mod tests {
         let folder = TestFolder::new(&[("server.yaml", "token: {env: TOKEN_A}")]);
         load(&folder.open(), None).unwrap();
         remove(&folder, "server.yaml");
-        let secrets = load_secrets(&folder.open()).unwrap().unwrap();
-        assert_eq!(*secrets.variables, ["TOKEN_A".into()]);
+        load_secrets(&folder.open()).unwrap();
+        assert_eq!(barred(&folder), "TOKEN_A");
     }
 }

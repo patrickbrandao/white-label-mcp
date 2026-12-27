@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    disk::{Content, Dir, DiskError, Found, FoundFile, Stamp, TOO_MANY, Trace},
+    disk::{Content, DENIED, Dir, DiskError, Found, FoundFile, Stamp, TOO_MANY, Trace},
     guard::Guards,
     model::Limits,
     node::{self, Format, Node},
@@ -132,13 +132,15 @@ impl Site {
     }
 
     /// Nomes das pastas que são servidores MCP, no modo vários. Avisa das que
-    /// têm nome inválido (003 RF-10).
+    /// têm nome inválido (003 RF-10). Uma pasta que não pôde ser aberta também
+    /// vem: quem a usar decide o que fazer com a falha.
     pub fn server_names(&self, root: &Dir) -> Result<Vec<String>, DiskError> {
         let journal = Journal::new(&self.reports, "");
         let mut servers = Vec::new();
         for name in root.names(self.max_items)? {
-            if !matches!(root.find(&name), Ok(Found::Dir(_))) {
-                continue;
+            match root.find(&name) {
+                Ok(Found::Dir(_)) | Err(DiskError::Failed(_) | DiskError::Refused(DENIED)) => {}
+                _ => continue,
             }
             match name.to_str() {
                 Some(name) if is_server_name(name) => servers.push(name.to_owned()),
@@ -453,10 +455,15 @@ pub(crate) mod testing {
             for (path, text) in files {
                 write(root.path(), path, text);
             }
-            let site = Arc::new(Site::new(&config(root.path(), variables)).unwrap());
+            let mut site = Site::new(&config(root.path(), variables)).unwrap();
+            // O ambiente dos testes não pode ser alterado: `TOKEN_*` existem.
+            site.variable = |name| match name.starts_with("TOKEN_") {
+                true => Some("t0ken".into()),
+                false => std::env::var_os(name),
+            };
             Self {
                 root,
-                site,
+                site: Arc::new(site),
                 name: "",
             }
         }
