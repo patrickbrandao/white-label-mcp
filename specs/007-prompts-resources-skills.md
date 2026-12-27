@@ -31,7 +31,7 @@ Revise o texto a seguir: {{texto}}
 - RF-07: o tipo vem da extensão; sem extensão conhecida, `text/plain` para UTF-8 válido e `application/octet-stream` nos demais.
 - RF-22: `resources/list` segue a ordem da URI e omite `mimeType` quando ele só pode ser conhecido lendo o arquivo.
 - RF-08: conteúdo UTF-8 é devolvido em `text`; o restante, em `blob` Base64.
-- RF-09: `resources.json/yaml` acrescenta `title`, `description` e `mimeType` por caminho. Caminho inexistente gera aviso.
+- RF-09: `resources.json/yaml` acrescenta `title`, `description` e `mimeType` por caminho. `title` só é enviado a partir da versão 2025-06-18, que o criou. Caminho inexistente gera aviso.
 
 ```yaml
 resources:

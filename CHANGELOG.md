@@ -17,4 +17,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Protocolo MCP nas cinco versões, Streamable HTTP, HTTP+SSE, sessões e avisos de mudança.
 - Leitura da pasta nos modos único e vários, com cache, atualização e liberação por ociosidade.
 - IP real do cliente, `Origin` e token.
+- Log de cada requisição, sem parâmetros, conteúdo nem segredos.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.

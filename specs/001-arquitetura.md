@@ -58,7 +58,7 @@ Valem antes do token, porque qualquer um que alcance a porta pode abrir conexõe
 - RF-05: avisos repetidos de falha ao aceitar ou de teto atingido têm frequência limitada no log.
 
 ## Stack
-- Rust estável (1.101.0 em 2026-12-27), com axum e tokio. Ver [0002](decisions/0002-linguagem-rust.md) e [0003](decisions/0003-protocolo-proprio.md).
+- Rust estável (1.101.0 em 2026-12-27), com axum e tokio, em uma única thread de atendimento. Leitura de disco, criação de processos e outro trabalho bloqueante ficam em threads à parte. Medido com 4 núcleos, o modo de uma thread atendeu mais requisições com menos da metade da CPU. Ver [0002](decisions/0002-linguagem-rust.md) e [0003](decisions/0003-protocolo-proprio.md).
 - O SDK oficial `rmcp` entra apenas como dependência de teste, no papel de cliente.
 - Imagens, plataformas e registros: [009](009-imagens-e-distribuicao.md).
 - Testes, logs e métricas: [010](010-qualidade-e-observabilidade.md).
