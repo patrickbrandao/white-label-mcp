@@ -41,11 +41,20 @@ O servidor não grava dados. A pasta montada é somente leitura e é a única fo
 | Configuração inválida | O processo encerra com erro que cita a variável |
 | Tool travada | Processo encerrado no tempo limite; ver [006](006-execucao-de-tools.md) |
 
-Ao receber `SIGTERM`, o servidor para de aceitar conexões, fecha na hora os canais de avisos e as conexões SSE sem chamada em andamento, espera até 10 s pelas demais requisições, encerra as tools restantes e sai. O prazo total é de 13 s, e o compose dá 15 s. `SIGINT` tem o mesmo efeito.
+Ao receber `SIGTERM`, o servidor para de aceitar conexões, fecha na hora os canais de avisos e as conexões SSE sem chamada em andamento, espera até 10 s pelas demais requisições, encerra as tools restantes e sai. O prazo total é de 13 s, e o compose dá 15 s. `SIGINT` tem o mesmo efeito. Uma conexão que ainda não enviou os cabeçalhos completos não conta como requisição em andamento e é fechada na hora. O encerramento não depende de a saída de log estar sendo lida.
 
 O servidor fala só HTTP/1.1; HTTP/2 e TLS ficam a cargo do proxy reverso.
 
 O processo pode ser o PID 1 do container e, nesse papel, recolhe processos órfãos deixados pelas tools.
+
+## Proteção das conexões
+Valem antes do token, porque qualquer um que alcance a porta pode abrir conexões.
+
+- RF-01: linha de requisição e cabeçalhos somam até 16 KiB por conexão; acima disso, 431.
+- RF-02: os cabeçalhos completos precisam chegar em 30 s.
+- RF-03: uma escrita sem progresso por 30 s fecha a conexão. Um canal de avisos parado por falta de avisos não é escrita sem progresso.
+- RF-04: há até `WLM_CONNECTION_MAX` conexões simultâneas. Se o limite de arquivos abertos do processo não comportar esse número, o servidor o reduz e avisa no log. Ao atingir o teto, a nova conexão recebe 503 e é fechada; conexões de loopback têm uma reserva, para a verificação de saúde continuar funcionando.
+- RF-05: avisos repetidos de falha ao aceitar ou de teto atingido têm frequência limitada no log.
 
 ## Stack
 - Rust estável (1.101.0 em 2026-12-27), com axum e tokio. Ver [0002](decisions/0002-linguagem-rust.md) e [0003](decisions/0003-protocolo-proprio.md).
