@@ -38,8 +38,8 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - `protocolo`: token, limite por IP e fila;
   - `infra`: métricas e imagem completa.
 - **Critério de saída:**
-  - [ ] Critérios de aceite de 006, 007 e 008 atendidos.
-  - [ ] Conformidade aprovada em todos os cenários aplicáveis.
+  - [x] Critérios de aceite de 006, 007 e 008 atendidos.
+  - [x] Conformidade aprovada em todos os cenários aplicáveis.
 
 ## Fase 4 — Versão 0.1.0
 - **Objetivo:** primeira versão pública, para uso inicial.
