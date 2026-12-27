@@ -137,9 +137,9 @@ pub trait ActiveServer: Send + Sync + 'static {
     /// Skill com os digests dos arquivos. A primeira chamada lê todos eles, em
     /// partes; peça só as skills da página que será respondida.
     ///
-    /// Uma skill removida depois da listagem dá [`ItemError::NotFound`]: em uma
-    /// lista, pule-a.
-    fn skill(&self, name: &str) -> impl Future<Output = Result<Arc<Skill>, ItemError>> + Send;
+    /// Uma skill removida depois da listagem dá [`SkillError::NotFound`], e uma
+    /// que não para de mudar, [`SkillError::Changing`]: em uma lista, pule-as.
+    fn skill(&self, name: &str) -> impl Future<Output = Result<Arc<Skill>, SkillError>> + Send;
 }
 
 /// O que só `tools` precisa saber para criar um processo. Fica fora de
@@ -232,6 +232,24 @@ pub enum ItemError {
     NotFound,
     /// Ver [`LoadFailed`].
     Failed,
+}
+
+/// Por que os digests de uma skill não vieram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillError {
+    /// Não existe ou está fora do ar.
+    NotFound,
+    /// Um arquivo não para de mudar, e não há digests anteriores. O aviso já foi
+    /// para o log.
+    Changing,
+    /// [`LoadFailed`].
+    Failed,
+}
+
+impl From<LoadFailed> for SkillError {
+    fn from(_: LoadFailed) -> Self {
+        Self::Failed
+    }
 }
 
 impl From<LoadFailed> for ItemError {

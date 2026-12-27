@@ -275,7 +275,7 @@ mod tests {
             ),
         ]);
         let open = folder.open();
-        let skills = skills::load(&open, None).unwrap();
+        let skills = skills::load(&open, None, |_, _| None).unwrap();
         let meta = resources::load_meta(&open, None).unwrap();
         let uri = ResourceUri::resource("a").unwrap();
         let resources::Progress::Done(Some(file)) =
@@ -284,7 +284,7 @@ mod tests {
             panic!("the file must be ready");
         };
         let skills::DigestsResult::Ready(digests) =
-            skills::load_digests(&open, "a", &skills, None).unwrap()
+            skills::load_digests(&open, "a", &skills, None, |_, _| None).unwrap()
         else {
             panic!("the skill must be ready");
         };

@@ -38,7 +38,7 @@ use super::{
     },
     source::{
         ActiveServer, Body, ContentSource, Encoding, ItemError, LoadFailed, OpenError, PART_MAX,
-        Part, PartReader, Resource, ServerHandle,
+        Part, PartReader, Resource, ServerHandle, SkillError,
     },
     uri::ResourceUri,
 };
@@ -532,9 +532,9 @@ impl ActiveServer for MemoryActive {
         Ok(Arc::new(List::new(skills.collect())))
     }
 
-    async fn skill(&self, name: &str) -> Result<Arc<Skill>, ItemError> {
+    async fn skill(&self, name: &str) -> Result<Arc<Skill>, SkillError> {
         let state = self.server.load()?;
-        let skill = state.skills.get(name).ok_or(ItemError::NotFound)?;
+        let skill = state.skills.get(name).ok_or(SkillError::NotFound)?;
         let files = skill.files.iter().map(|(path, bytes)| SkillFile {
             path: path.clone(),
             digest: Digest(Sha256::digest(bytes).into()),
@@ -807,7 +807,7 @@ mod tests {
             collect(active.read(&uri).await.unwrap()).await.unwrap(),
             "x"
         );
-        assert_eq!(active.skill("x").await.err(), Some(ItemError::NotFound));
+        assert_eq!(active.skill("x").await.err(), Some(SkillError::NotFound));
 
         // A tool do usuário vale sobre a automática.
         server.put_tool(tool(LIST_SKILLS, "ls"));

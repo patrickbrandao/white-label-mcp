@@ -20,7 +20,7 @@ use crate::content::{
         Action, Identity, List, Listed, Prompt, PromptArgument, PromptInfo, ResourceInfo,
         SKILL_FILE, Skill, Tool,
     },
-    source::{ActiveServer, Body, Encoding, ItemError, LoadFailed},
+    source::{ActiveServer, Body, Encoding, ItemError, LoadFailed, SkillError},
     uri::ResourceUri,
 };
 
@@ -253,9 +253,9 @@ impl<A: ActiveServer, T: ToolRunner<A>> Context<'_, A, T> {
                     out.item();
                     write_skill(&mut out, &skill)?;
                 }
-                // Removida depois da listagem.
-                Err(ItemError::NotFound) => {}
-                Err(ItemError::Failed) => return Err(Failure::internal()),
+                // Removida depois da listagem, ou mudando sem parar (RF-13).
+                Err(SkillError::NotFound | SkillError::Changing) => {}
+                Err(SkillError::Failed) => return Err(Failure::internal()),
             }
             if out.len() >= limit && index + 1 < page.items.len() {
                 next = Some(info.key());
@@ -271,12 +271,12 @@ impl<A: ActiveServer, T: ToolRunner<A>> Context<'_, A, T> {
             Some(ResourceUri::Skill { name, path }) if *path == *SKILL_FILE => {
                 self.server.skill(&name).await
             }
-            _ => Err(ItemError::NotFound),
+            _ => Err(SkillError::NotFound),
         };
         let skill = match found {
             Ok(skill) => skill,
-            Err(ItemError::NotFound) => return Err(Failure::invalid_params("Skill not found")),
-            Err(ItemError::Failed) => return Err(Failure::internal()),
+            Err(SkillError::NotFound) => return Err(Failure::invalid_params("Skill not found")),
+            Err(SkillError::Changing | SkillError::Failed) => return Err(Failure::internal()),
         };
         let mut out = self.open(true);
         out.key("skill");

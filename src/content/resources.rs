@@ -563,7 +563,7 @@ mod tests {
 
     fn load_all(folder: &TestFolder) -> Resources {
         let open = folder.open();
-        let skills = skills::load(&open, None).unwrap();
+        let skills = skills::load(&open, None, |_, _| None).unwrap();
         let meta = load_meta(&open, None).unwrap();
         let resources = load(&open, &skills, &meta).unwrap();
         assert!(resources.used(&skills, &meta));

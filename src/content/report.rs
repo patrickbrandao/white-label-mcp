@@ -39,6 +39,11 @@ impl Reports {
     }
 }
 
+fn minute() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs() / 60)
+}
+
 /// Registra os avisos de um servidor MCP.
 #[derive(Clone, Copy)]
 pub struct Journal<'a> {
@@ -85,13 +90,20 @@ impl<'a> Journal<'a> {
         }
     }
 
+    /// Arquivo que não para de mudar e por isso não tem digest, no máximo uma
+    /// vez por minuto para cada um.
+    pub fn changing(&self, file: &str) {
+        let reason = "the file keeps changing";
+        if self.is_new("content_changing", file, minute(), reason) {
+            self.emit(Level::Warn, "content_changing", file, reason);
+        }
+    }
+
     /// Falha passageira de leitura, no máximo uma vez por minuto para cada
     /// arquivo.
     pub fn failed(&self, file: &str, error: &std::io::Error) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let minute = now.map_or(0, |now| now.as_secs() / 60);
         let reason = error.to_string();
-        if self.is_new("content_read_failed", file, minute, &reason) {
+        if self.is_new("content_read_failed", file, minute(), &reason) {
             self.emit(Level::Error, "content_read_failed", file, &reason);
         }
     }

@@ -7,13 +7,14 @@ use tokio::time::Instant;
 use super::{
     CacheSource,
     monitor::Use,
-    store::Store,
+    store::{RETRY_INTERVAL, Store},
     value::{Key, ListKind, Name, Opened, Value},
 };
 use crate::{
     config::Token,
     content::{
         changes::{Interest, Subscription},
+        disk::Stamp,
         model::{
             Identity, Limits, List, Prompt, PromptInfo, ResourceInfo, SKILL_FILE, Skill, SkillInfo,
             Tool,
@@ -25,7 +26,7 @@ use crate::{
         skills::{self, Digests, DigestsResult, Skills},
         source::{
             ActiveServer, Body, ContentSource, Encoding, ItemError, LoadFailed, OpenError, Part,
-            PartReader, Resource, ServerHandle, ToolHost,
+            PartReader, Resource, ServerHandle, SkillError, ToolHost,
         },
         tools::{self, Tools},
         uri::ResourceUri,
@@ -205,7 +206,7 @@ impl ActiveServer for Active {
         Ok(Arc::clone(&skills.list))
     }
 
-    async fn skill(&self, name: &str) -> Result<Arc<Skill>, ItemError> {
+    async fn skill(&self, name: &str) -> Result<Arc<Skill>, SkillError> {
         let digests = self.store().digests(self.name(), name).await?;
         Ok(Arc::clone(&digests.skill))
     }
@@ -330,45 +331,74 @@ impl Store {
     }
 
     async fn skills(self: &Arc<Self>, name: &Name) -> Result<Arc<Skills>, LoadFailed> {
+        let (store, server) = (Arc::clone(self), Arc::clone(name));
         let load = self.fetch(
             name,
             Key::Skills,
             |_| true,
-            |folder, previous| skills::load(folder, previous).map(Some),
+            move |folder, previous| {
+                let kept = |skill: &str, stamp| store.kept_text(&server, skill, stamp);
+                skills::load(folder, previous, kept).map(Some)
+            },
         );
         load.await?.ok_or(LoadFailed)
     }
 
-    /// Skill com digests da mesma versão do cabeçalho publicado.
+    /// Texto do `SKILL.md` de uma skill nesta versão, se estiver em cache.
+    fn kept_text(&self, name: &Name, skill: &str, stamp: Stamp) -> Option<Arc<str>> {
+        self.shelf().servers.get(name)?.skill_text(skill, stamp)
+    }
+
+    /// Skill com digests da mesma versão do cabeçalho publicado. Se o `SKILL.md`
+    /// mudar mais rápido do que é lido, valem os últimos digests.
     async fn digests(
         self: &Arc<Self>,
         name: &Name,
         skill: &str,
-    ) -> Result<Arc<Digests>, ItemError> {
+    ) -> Result<Arc<Digests>, SkillError> {
         let skill: Arc<str> = skill.into();
+        let mut last = None;
         for _ in 0..TRIES {
             let skills = self.skills(name).await?;
-            let info = skills.list.get(&skill).ok_or(ItemError::NotFound)?;
+            let info = skills.list.get(&skill).ok_or(SkillError::NotFound)?;
             let (wanted, used) = (Arc::clone(&skill), Arc::clone(&skills));
+            let (store, server) = (Arc::clone(self), Arc::clone(name));
             let load = self.fetch(
                 name,
                 Key::Skill(Arc::clone(&skill)),
-                |it: &Digests| Arc::ptr_eq(&it.skill.info, info),
+                |it: &Digests| {
+                    Arc::ptr_eq(&it.skill.info, info)
+                        && it.retry_at.is_none_or(|at| Instant::now() < at)
+                },
                 move |folder, previous| {
-                    let result = skills::load_digests(folder, &wanted, &used, previous)?;
+                    let previous = previous.filter(|it| it.retry_at.is_none());
+                    let kept = |skill: &str, stamp| store.kept_text(&server, skill, stamp);
+                    let result = skills::load_digests(folder, &wanted, &used, previous, kept)?;
                     Ok(match result {
                         DigestsResult::Ready(digests) => Some(digests),
-                        DigestsResult::Gone | DigestsResult::Outdated => None,
+                        DigestsResult::Changing => previous.cloned().or_else(|| {
+                            let info = used.list.get(&wanted)?;
+                            Some(Digests::changing(info, Instant::now() + RETRY_INTERVAL))
+                        }),
+                        DigestsResult::Outdated => previous.cloned(),
+                        DigestsResult::Gone => None,
                     })
                 },
             );
-            if let Some(digests) = load.await? {
-                return Ok(digests);
+            match load.await? {
+                Some(digests) if digests.retry_at.is_some() => return Err(SkillError::Changing),
+                Some(digests) if Arc::ptr_eq(&digests.skill.info, info) => return Ok(digests),
+                digests => last = digests.or(last),
             }
             // Os cabeçalhos em cache não são mais os do disco.
             self.mark_stale(name, &Key::Skills);
         }
-        Err(ItemError::NotFound)
+        last.ok_or_else(|| {
+            let label = self.label(name);
+            let journal = self.site.journal(&label);
+            journal.changing(&format!("skills/{skill}/{SKILL_FILE}"));
+            SkillError::Changing
+        })
     }
 
     /// Arquivo publicado. O `SKILL.md` é sempre da versão válida que está no ar,

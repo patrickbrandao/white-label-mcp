@@ -17,7 +17,8 @@ use super::value::{Key, ListKind, Name, Value, Version};
 use crate::content::{
     changes::{Change, ChangeHub},
     disk::Stamp,
-    model::Revision,
+    model::{Revision, SKILL_FILE},
+    resources::FileBody,
     source::LoadFailed,
     uri::ResourceUri,
 };
@@ -241,9 +242,57 @@ impl State {
         }
     }
 
+    /// Texto do `SKILL.md` de uma skill nesta versão, mesmo desatualizado.
+    pub fn skill_text(&self, skill: &str, stamp: Stamp) -> Option<Arc<str>> {
+        let uri = ResourceUri::skill(skill, SKILL_FILE)?;
+        match self.peek(&Key::File(Arc::new(uri)))? {
+            Value::File(file) if file.stamp == stamp => match &file.body {
+                FileBody::Text(text) => Some(Arc::clone(text)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Com o `SKILL.md` do disco quebrado, a skill só fica no ar enquanto o texto
+    /// anterior estiver em cache (007 RF-15). `key` entrou ou saiu: se o texto de
+    /// alguma se perdeu, as listas são refeitas sem ela.
+    fn check_held(&mut self, key: &Key) {
+        let Some(Value::Skills(skills)) = self.peek(&Key::Skills) else {
+            return;
+        };
+        let is_lost = |(name, stamp)| self.skill_text(name, stamp).is_none();
+        let has_lost = match key {
+            Key::Skills => skills.held().any(is_lost),
+            Key::File(uri) => match &**uri {
+                ResourceUri::Skill { name, path } if **path == *SKILL_FILE => {
+                    let held = skills.held_stamp(name);
+                    held.is_some_and(|stamp| is_lost((name, stamp)))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !has_lost {
+            return;
+        }
+        self.mark_stale(&Key::Skills);
+        if self.hub.has_subscribers() {
+            // Nada mudou no disco, e a checagem não perceberia.
+            for kind in [ListKind::Tools, ListKind::Resources] {
+                let known = &mut self.known[kind as usize];
+                if known.revision.is_some() {
+                    known.signature = None;
+                }
+            }
+            self.check_by(Instant::now());
+        }
+    }
+
     /// O digest de um arquivo de skill e o conteúdo em cache precisam ser da
     /// mesma versão (007 RF-14). Chegou `key`: o outro lado é relido se diferir.
     fn reconcile(&mut self, key: &Key) {
+        self.check_held(key);
         match (key, self.peek(key)) {
             (Key::File(uri), Some(Value::File(file))) => {
                 let ResourceUri::Skill { name, path } = &**uri else {
@@ -251,12 +300,13 @@ impl State {
                 };
                 let skill = Key::Skill(name.as_ref().into());
                 if let Some(Value::Digests(digests)) = self.peek(&skill)
+                    && digests.retry_at.is_none()
                     && digests.stamp(path) != Some(file.stamp)
                 {
                     self.mark_stale(&skill);
                 }
             }
-            (Key::Skill(name), Some(Value::Digests(digests))) => {
+            (Key::Skill(name), Some(Value::Digests(digests))) if digests.retry_at.is_none() => {
                 let digests = Arc::clone(digests);
                 for (key, entry) in &mut self.entries {
                     if let (Key::File(uri), Value::File(file)) = (key, &entry.value)
@@ -423,6 +473,9 @@ impl Shelf {
     #[must_use]
     pub fn remove(&mut self, name: &str, key: &Key) -> Option<Value> {
         let (value, cost) = self.take(name, key)?;
+        if let Some(state) = self.servers.get_mut(name) {
+            state.check_held(key);
+        }
         self.retire(value, cost)
     }
 

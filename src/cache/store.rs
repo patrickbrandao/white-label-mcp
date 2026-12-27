@@ -35,9 +35,9 @@ use crate::{
 const DISK_MAX: usize = 4;
 /// Intervalo até descartar o que saiu do cache enquanto era enviado.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
-/// Espera para tentar de novo guardar um arquivo que não coube no cache. Cada
-/// tentativa o lê inteiro.
-const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Espera para tentar de novo guardar um arquivo que não coube no cache, ou
+/// calcular o digest de um que não para de mudar. Cada tentativa o lê inteiro.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Store {
     pub site: Arc<Site>,

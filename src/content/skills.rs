@@ -39,6 +39,20 @@ pub(super) struct Piece {
     info: Option<Arc<SkillInfo>>,
 }
 
+impl Piece {
+    /// Versão no ar que não é mais a do disco, por ele estar quebrado.
+    fn held(&self) -> Option<Stamp> {
+        self.info
+            .as_ref()
+            .and(self.valid)
+            .filter(|valid| self.seen.main != Ok(Some(*valid)))
+    }
+
+    fn version(&self) -> Option<(Arc<SkillInfo>, Stamp)> {
+        self.info.clone().zip(self.valid)
+    }
+}
+
 /// Uma pasta de skill como está no disco.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Seen {
@@ -46,6 +60,15 @@ struct Seen {
     main: Result<Option<Stamp>, &'static str>,
     /// Resumo de todos os arquivos, ou por que a skill passa dos limites.
     tree: Result<u64, &'static str>,
+}
+
+impl Seen {
+    /// Com o `SKILL.md` quebrado, a versão anterior pode continuar no ar? Uma
+    /// skill acima dos limites não pode: os outros arquivos da versão anterior
+    /// não estão em cache, só os digests. Sem `SKILL.md`, ela foi removida.
+    fn allows_previous(&self) -> bool {
+        self.tree.is_ok() && self.main != Ok(None)
+    }
 }
 
 /// Arquivos publicados de uma skill, em ordem de caminho.
@@ -113,7 +136,15 @@ pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
 }
 
 /// Lê os `SKILL.md` que mudaram desde `previous`.
-pub fn load(folder: &Folder, previous: Option<&Skills>) -> Result<Skills, DiskError> {
+///
+/// `kept` devolve o texto do `SKILL.md` de uma skill em uma versão, se estiver em
+/// cache. Sem ele, a versão anterior de um arquivo quebrado não pode ser lida
+/// pelo cliente, e a skill sai de todas as vias (007 RF-15).
+pub fn load(
+    folder: &Folder,
+    previous: Option<&Skills>,
+    kept: impl Fn(&str, Stamp) -> Option<Arc<str>>,
+) -> Result<Skills, DiskError> {
     let scan = scan(folder)?;
     let signature = summary(&scan);
     let known: HashMap<&str, &Piece> = previous
@@ -122,16 +153,22 @@ pub fn load(folder: &Folder, previous: Option<&Skills>) -> Result<Skills, DiskEr
         .map(|piece| (&*piece.name, piece))
         .collect();
     let mut pieces = Vec::with_capacity(scan.len());
-    for (name, seen) in scan {
+    for (name, mut seen) in scan {
         let old = known.get(name.as_str()).copied();
-        let kept = || old.map_or((None, None), |it| (it.valid, it.info.clone()));
-        let (valid, info) = match old {
-            Some(old) if old.seen == seen => kept(),
-            _ => match read(folder, &name, &seen, old)? {
-                Some((info, stamp)) => (Some(stamp), Some(info)),
-                None => kept(),
-            },
+        let current = match old {
+            Some(old) if old.seen == seen => old.version().filter(|_| old.held().is_none()),
+            _ => read(folder, &name, &seen, old)?,
         };
+        let version = if let Some((_, stamp)) = &current {
+            // Pode ter mudado entre a varredura e a leitura.
+            seen.main = Ok(Some(*stamp));
+            current
+        } else {
+            let previous = old.filter(|_| seen.allows_previous());
+            let previous = previous.and_then(Piece::version);
+            previous.filter(|(_, stamp)| kept(&name, *stamp).is_some())
+        };
+        let (info, valid) = version.unzip();
         pieces.push(Piece {
             name: name.into(),
             seen,
@@ -227,19 +264,37 @@ impl Skills {
         self.signature
     }
 
-    /// Versão do `SKILL.md` que está no ar.
-    pub fn valid_stamp(&self, name: &str) -> Option<Stamp> {
+    fn piece(&self, name: &str) -> Option<&Piece> {
         // A varredura segue a ordem dos nomes.
         let found = self.pieces.binary_search_by(|it| (*it.name).cmp(name));
-        let piece = &self.pieces[found.ok()?];
+        Some(&self.pieces[found.ok()?])
+    }
+
+    /// Versão do `SKILL.md` que está no ar.
+    pub fn valid_stamp(&self, name: &str) -> Option<Stamp> {
+        let piece = self.piece(name)?;
         piece.info.as_ref().and(piece.valid)
+    }
+
+    /// A mesma, se só existir em cache, porque o arquivo do disco está quebrado.
+    pub fn held_stamp(&self, name: &str) -> Option<Stamp> {
+        self.piece(name)?.held()
+    }
+
+    /// Skills no ar com um `SKILL.md` que só existe em cache.
+    pub fn held(&self) -> impl Iterator<Item = (&str, Stamp)> {
+        let pieces = self.pieces.iter();
+        pieces.filter_map(|piece| Some((&*piece.name, piece.held()?)))
     }
 }
 
 /// Skill com os digests.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Digests {
     pub skill: Arc<Skill>,
+    /// Um arquivo não parou de mudar, e não há digests: `skill` não tem arquivos.
+    /// A partir deste momento vale tentar de novo.
+    pub retry_at: Option<tokio::time::Instant>,
     /// Versão de cada arquivo, na ordem de `skill.files`.
     pub(super) stamps: Box<[Stamp]>,
     /// Resumo dos arquivos no disco quando os digests foram calculados.
@@ -251,17 +306,21 @@ pub enum DigestsResult {
     Ready(Digests),
     /// A skill não existe mais ou está fora do ar.
     Gone,
+    /// Um arquivo sem digest anterior não para de mudar.
+    Changing,
     /// O `SKILL.md` do disco não é o que `skills` leu.
     Outdated,
 }
 
 /// Calcula os digests que faltam. Se o `SKILL.md` atual for inválido, o da
-/// versão no ar vem de `previous`.
+/// versão no ar vem de `previous` ou do texto em `kept`, como em [`load`]. Um
+/// arquivo que não para de mudar fica com o digest anterior (007 RF-13).
 pub fn load_digests(
     folder: &Folder,
     name: &str,
     skills: &Skills,
     previous: Option<&Digests>,
+    kept: impl Fn(&str, Stamp) -> Option<Arc<str>>,
 ) -> Result<DigestsResult, DiskError> {
     let (Some(info), Some(valid)) = (skills.list.get(name), skills.valid_stamp(name)) else {
         return Ok(DigestsResult::Gone);
@@ -270,13 +329,20 @@ pub fn load_digests(
         .content(FOLDER)
         .and_then(|base| Ok(base.find_dir(name)?.confined()))
         .and_then(|dir| Ok((files(folder, &dir, name)?, dir)));
-    let (seen, dir) = match found {
+    let (mut seen, dir) = match found {
         Ok(found) => found,
-        Err(DiskError::Missing) => return Ok(DigestsResult::Gone),
-        Err(DiskError::Refused(_)) => return Ok(DigestsResult::Outdated),
+        Err(DiskError::Missing | DiskError::Refused(_)) => return Ok(DigestsResult::Gone),
         Err(error) => return Err(folder.failed(FOLDER, error)),
     };
     let signature = summary(&seen);
+    let held = skills.held_stamp(name).is_some();
+    if let Err(place) = seen.binary_search_by(|(path, _)| (**path).cmp(SKILL_FILE)) {
+        if !held {
+            return Ok(DigestsResult::Gone);
+        }
+        // O do disco não pode ser publicado, mas o do cache está no ar.
+        seen.insert(place, (SKILL_FILE.to_owned(), valid));
+    }
     let known = |path: &str, stamp: Stamp| {
         let previous = previous.filter(|it| it.stamp(path) == Some(stamp))?;
         previous.file(path).cloned()
@@ -291,12 +357,34 @@ pub fn load_digests(
             stamps.push(wanted);
             continue;
         }
-        if is_main && stamp != valid {
-            return Ok(DigestsResult::Outdated);
+        if is_main && (held || stamp != valid) {
+            let Some(text) = held.then(|| kept(name, valid)).flatten() else {
+                return Ok(DigestsResult::Outdated);
+            };
+            files.push(SkillFile {
+                path: path.into(),
+                digest: Digest(Sha256::digest(text.as_bytes()).into()),
+                size: text.len() as u64,
+            });
+            stamps.push(valid);
+            continue;
         }
         match dir.find_file(&path).and_then(|found| hash(&found)) {
-            Ok((_, stamp)) if is_main && stamp != valid => return Ok(DigestsResult::Outdated),
-            Ok((digest, stamp)) => {
+            Ok(None) if is_main => return Ok(DigestsResult::Outdated),
+            Ok(Some((_, stamp))) if is_main && stamp != valid => {
+                return Ok(DigestsResult::Outdated);
+            }
+            Ok(None) => {
+                let journal = folder.journal();
+                journal.changing(&format!("{FOLDER}/{name}/{path}"));
+                let last = previous.and_then(|it| it.file(&path).cloned().zip(it.stamp(&path)));
+                let Some((file, stamp)) = last else {
+                    return Ok(DigestsResult::Changing);
+                };
+                files.push(file);
+                stamps.push(stamp);
+            }
+            Ok(Some((digest, stamp))) => {
                 files.push(SkillFile {
                     path: path.into(),
                     digest,
@@ -318,13 +406,15 @@ pub fn load_digests(
             info: Arc::clone(info),
             files: files.into(),
         }),
+        retry_at: None,
         stamps: stamps.into(),
         signature,
     }))
 }
 
-/// Digest e versão de um arquivo, lido em partes.
-fn hash(file: &FoundFile) -> Result<(Digest, Stamp), DiskError> {
+/// Digest e versão de um arquivo, lido em partes. `None` se ele não parar de
+/// mudar.
+fn hash(file: &FoundFile) -> Result<Option<(Digest, Stamp)>, DiskError> {
     let mut buffer = vec![0; PART_MAX];
     for _ in 0..TRIES {
         let (open, before) = file.open()?;
@@ -342,14 +432,26 @@ fn hash(file: &FoundFile) -> Result<(Digest, Stamp), DiskError> {
         }
         let (_, after) = file.open()?;
         if size == before.size && after == before {
-            return Ok((Digest(hasher.finalize().into()), before));
+            return Ok(Some((Digest(hasher.finalize().into()), before)));
         }
     }
-    let error = std::io::Error::other("the file keeps changing");
-    Err(DiskError::Failed(error))
+    Ok(None)
 }
 
 impl Digests {
+    /// Marca, no lugar dos digests, que um arquivo não para de mudar.
+    pub fn changing(info: &Arc<SkillInfo>, retry_at: tokio::time::Instant) -> Self {
+        Self {
+            skill: Arc::new(Skill {
+                info: Arc::clone(info),
+                files: Box::default(),
+            }),
+            retry_at: Some(retry_at),
+            stamps: Box::default(),
+            signature: 0,
+        }
+    }
+
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
         let name = &self.skill.info.name;
         let files = folder
@@ -384,19 +486,32 @@ mod tests {
     use crate::content::site::testing::TestFolder;
 
     const MAIN: &str = "skills/review/SKILL.md";
+    /// `SKILL.md` que os testes dizem estar em cache.
+    const OLD: &str = "---\nname: review\ndescription: old\n---\nbody\n";
 
     fn main(description: &str) -> String {
         format!("---\nname: review\ndescription: {description}\n---\nbody\n")
     }
 
     fn load_all(folder: &TestFolder, previous: Option<&Skills>) -> Skills {
-        load(&folder.open(), previous).unwrap()
+        load(&folder.open(), previous, |_, _| Some(OLD.into())).unwrap()
+    }
+
+    fn try_digests(
+        folder: &TestFolder,
+        skills: &Skills,
+        previous: Option<&Digests>,
+        kept: Option<&str>,
+    ) -> DigestsResult {
+        let kept = |_: &str, _| kept.map(Into::into);
+        load_digests(&folder.open(), "review", skills, previous, kept).unwrap()
     }
 
     fn digests(folder: &TestFolder, skills: &Skills, previous: Option<&Digests>) -> Digests {
-        match load_digests(&folder.open(), "review", skills, previous).unwrap() {
+        match try_digests(folder, skills, previous, Some(OLD)) {
             DigestsResult::Ready(digests) => digests,
             DigestsResult::Gone => panic!("gone"),
+            DigestsResult::Changing => panic!("changing"),
             DigestsResult::Outdated => panic!("outdated"),
         }
     }
@@ -530,7 +645,7 @@ mod tests {
         let first_digests = digests(&folder, &first, None);
         folder.write(MAIN, "broken");
         // Os cabeçalhos ainda são os antigos.
-        let result = load_digests(&folder.open(), "review", &first, None).unwrap();
+        let result = try_digests(&folder, &first, None, Some(OLD));
         assert!(matches!(result, DigestsResult::Outdated));
         let second = load_all(&folder, Some(&first));
         folder.write("skills/review/a", "2");
@@ -545,8 +660,56 @@ mod tests {
         assert!(digests.is_current(&folder.open()).unwrap());
 
         std::fs::remove_dir_all(folder.path().join("skills/review")).unwrap();
-        let result = load_digests(&folder.open(), "review", &third, None).unwrap();
+        let result = try_digests(&folder, &third, None, Some(OLD));
         assert!(matches!(result, DigestsResult::Gone));
         assert!(load_all(&folder, Some(&third)).list.items().is_empty());
+    }
+
+    /// Sem digests anteriores, o do `SKILL.md` no ar vem do texto em cache, mesmo
+    /// que o do disco nem possa ser aberto.
+    #[test]
+    fn digest_of_a_broken_file_comes_from_the_cached_text() {
+        let folder = TestFolder::new(&[(MAIN, OLD), ("skills/review/a", "1")]);
+        let first = load_all(&folder, None);
+        let expected = digests(&folder, &first, None);
+        folder.write(MAIN, "broken");
+        for _ in 0..2 {
+            let broken = load_all(&folder, Some(&first));
+            assert_eq!(broken.held().count(), 1);
+            let found = digests(&folder, &broken, None);
+            assert_eq!(found.skill.files, expected.skill.files);
+            let result = try_digests(&folder, &broken, None, None);
+            assert!(matches!(result, DigestsResult::Outdated));
+            std::fs::remove_file(folder.path().join(MAIN)).unwrap();
+            folder.link("/etc/hosts", MAIN);
+        }
+        // Removido, e não quebrado.
+        std::fs::remove_file(folder.path().join(MAIN)).unwrap();
+        assert!(load_all(&folder, Some(&first)).list.items().is_empty());
+    }
+
+    /// 007 RF-15.
+    #[test]
+    fn previous_version_needs_the_cached_text_and_the_limits() {
+        let folder = TestFolder::new(&[(MAIN, OLD)]);
+        let first = load_all(&folder, None);
+        folder.write(MAIN, "broken");
+        let held = load_all(&folder, Some(&first));
+        assert_eq!(held.list.items().len(), 1);
+        // O texto saiu do cache: nada mudou no disco, e a skill sai do ar.
+        for previous in [&first, &held] {
+            let lost = load(&folder.open(), Some(previous), |_, _| None).unwrap();
+            assert!(lost.list.items().is_empty());
+        }
+        folder.write(MAIN, OLD);
+        let fixed = load_all(&folder, Some(&held));
+        let large = std::fs::File::create(folder.path().join("skills/review/large")).unwrap();
+        large.set_len(BYTES_MAX).unwrap();
+        let result = try_digests(&folder, &fixed, None, Some(OLD));
+        assert!(matches!(result, DigestsResult::Gone));
+        let over = load_all(&folder, Some(&fixed));
+        assert!(over.list.items().is_empty());
+        large.set_len(1).unwrap();
+        assert_eq!(load_all(&folder, Some(&over)).list.items().len(), 1);
     }
 }

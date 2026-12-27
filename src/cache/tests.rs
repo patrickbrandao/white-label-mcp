@@ -1,7 +1,15 @@
 //! Testes do cache com arquivos de verdade e relógio controlado: as esperas
 //! abaixo são instantâneas, menos as do modo `watch`.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    io::Write,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::time::{sleep, timeout};
 
@@ -16,7 +24,7 @@ use crate::content::{
     site::testing::{TestFolder, config},
     source::{
         ActiveServer, Body, ContentSource, ItemError, LoadFailed, OpenError, PART_MAX, Part,
-        PartReader, ServerHandle, ToolHost,
+        PartReader, ServerHandle, SkillError, ToolHost,
     },
     uri::ResourceUri,
 };
@@ -216,7 +224,10 @@ async fn missing_items_are_not_kept() {
         ItemError::NotFound
     );
     assert_eq!(active.tool("none").await.unwrap_err(), ItemError::NotFound);
-    assert_eq!(active.skill("none").await.unwrap_err(), ItemError::NotFound);
+    assert_eq!(
+        active.skill("none").await.unwrap_err(),
+        SkillError::NotFound
+    );
     let missing = [uri("none"), skill_uri("none")];
     for uri in &missing {
         assert_eq!(text(&active, uri).await.unwrap_err(), ItemError::NotFound);
@@ -910,7 +921,7 @@ async fn broken_files_keep_the_previous_version_with_one_error_each() {
     assert!(active.tool("hello").await.is_err());
     assert_eq!(
         active.skill("review").await.unwrap_err(),
-        ItemError::NotFound
+        SkillError::NotFound
     );
     let log = rig.folder.log();
     assert!(
@@ -991,6 +1002,183 @@ async fn invalid_skill_publishes_no_file() {
         assert_eq!(error, ItemError::NotFound);
     }
     assert!(active.tools().await.unwrap().items().is_empty());
+}
+
+/// Em quais vias a skill `review` está: `skills/list`, `skills/get`,
+/// `resources/list`, `resources/read` e as tools automáticas.
+async fn ways(active: &Active) -> [bool; 5] {
+    let listed = keys(&active.skills().await.unwrap()) == ["review"];
+    let got = active.skill("review").await.is_ok();
+    let resources = active.resources().await.unwrap();
+    let is_resource = keys(&resources).contains(&"skill://review/SKILL.md");
+    let read = text(active, &skill_uri(SKILL_FILE)).await.is_ok();
+    let tools = keys(&active.tools().await.unwrap()) == ["list_skills", "read_skill"];
+    [listed, got, is_resource, read, tools]
+}
+
+fn skill_rig(variables: &[(&str, &str)]) -> Rig {
+    let main = skill_text("Reviews");
+    let files = [
+        ("skills/review/SKILL.md", &*main),
+        ("skills/review/extra.md", "extra"),
+    ];
+    Rig::with(&files, variables)
+}
+
+/// 007 RF-15: a skill que passa do limite sai de todas as vias, sem uma varredura
+/// por pedido, e volta a todas, com aviso.
+#[tokio::test(start_paused = true)]
+async fn skill_over_the_limit_leaves_every_way_and_comes_back() {
+    let rig = skill_rig(&[SINGLE]);
+    let handle = rig.open().await;
+    let active = handle.enter();
+    assert_eq!(ways(&active).await, [true; 5]);
+    let mut channel = handle.subscribe(Interest {
+        resources: true,
+        ..Default::default()
+    });
+    pass(Duration::ZERO).await;
+
+    let large = rig.folder.path().join("skills/review/large");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    assert_eq!(channel.next().await, Some(Change::Resources));
+    assert_eq!(ways(&active).await, [false; 5]);
+    let error = text(&active, &skill_uri("extra.md")).await.unwrap_err();
+    assert_eq!(error, ItemError::NotFound);
+    let before = rig.operations();
+    for _ in 0..5 {
+        assert_eq!(ways(&active).await, [false; 5]);
+    }
+    assert_eq!(rig.operations(), before);
+
+    std::fs::remove_file(large).unwrap();
+    assert_eq!(channel.next().await, Some(Change::Resources));
+    assert_eq!(ways(&active).await, [true; 5]);
+}
+
+/// 007 RF-15: sem o texto anterior em cache, a skill quebrada sai de todas as
+/// vias, a começar por qualquer uma.
+#[tokio::test(start_paused = true)]
+async fn skill_broken_before_it_was_read_leaves_every_way() {
+    for has_digests in [false, true] {
+        let rig = skill_rig(&[SINGLE]);
+        let active = rig.enter().await;
+        assert_eq!(active.resources().await.unwrap().items().len(), 1);
+        if has_digests {
+            active.skill("review").await.unwrap();
+        }
+        rig.write("skills/review/SKILL.md", "broken");
+        pass(INTERVAL).await;
+        assert_eq!(ways(&active).await, [false; 5]);
+        let before = rig.operations();
+        assert_eq!(ways(&active).await, [false; 5]);
+        assert_eq!(rig.operations(), before);
+        rig.write("skills/review/SKILL.md", skill_text("Fixed"));
+        pass(INTERVAL).await;
+        assert_eq!(ways(&active).await, [true; 5]);
+    }
+}
+
+/// 005 RF-16 e 007 RF-15: com o texto em cache, a versão anterior fica em todas
+/// as vias; quando ele sai, ela sai de todas, com aviso.
+#[tokio::test(start_paused = true)]
+async fn broken_skill_stays_while_its_text_is_cached() {
+    let rig = skill_rig(&[SINGLE]);
+    let handle = rig.open().await;
+    let active = handle.enter();
+    active.resources().await.unwrap();
+    let main = text(&active, &skill_uri(SKILL_FILE)).await.unwrap();
+    let mut channel = handle.subscribe(Interest {
+        resources: true,
+        ..Default::default()
+    });
+    pass(Duration::ZERO).await;
+    rig.write("skills/review/SKILL.md", "broken");
+    for _ in 0..3 {
+        pass(INTERVAL).await;
+        assert_eq!(ways(&active).await, [true; 5]);
+        // Calculado sem o arquivo no disco.
+        let skill = active.skill("review").await.unwrap();
+        assert_eq!(skill.files[0].size, main.len() as u64);
+    }
+    assert!(is_quiet(&mut channel).await);
+
+    let key = Key::File(Arc::new(skill_uri(SKILL_FILE)));
+    drop(rig.source.0.shelf().remove("", &key));
+    assert_eq!(channel.next().await, Some(Change::Resources));
+    assert_eq!(ways(&active).await, [false; 5]);
+}
+
+/// Acrescenta bytes ao arquivo sem parar, até ser descartado.
+struct Writer {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    fn new(path: std::path::PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let is_over = Arc::clone(&stop);
+        let mut file = std::fs::File::options().append(true).open(path).unwrap();
+        let thread = std::thread::spawn(move || {
+            while !is_over.load(Ordering::Relaxed) {
+                file.write_all(b"x").unwrap();
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        });
+        let thread = Some(thread);
+        Self { stop, thread }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().map(std::thread::JoinHandle::join);
+    }
+}
+
+/// 007 RF-13.
+#[tokio::test(start_paused = true)]
+async fn file_that_keeps_changing_keeps_its_last_digest() {
+    let rig = skill_rig(&[SINGLE]);
+    let log = "skills/review/x.log";
+    let path = rig.folder.path().join(log);
+    let active = rig.enter().await;
+    rig.write(log, vec![b'a'; 8 * 1024 * 1024]);
+    let writer = Writer::new(path.clone());
+    // Sem digest anterior, e uma só tentativa para pedidos seguidos.
+    let error = active.skill("review").await.unwrap_err();
+    assert_eq!(error, SkillError::Changing);
+    let before = rig.operations();
+    assert!(active.skill("review").await.is_err());
+    assert_eq!(rig.operations(), before);
+    drop(writer);
+    pass(Duration::from_secs(1)).await;
+    let first = active.skill("review").await.unwrap();
+    assert_eq!(&*first.files[2].path, "x.log");
+
+    let writer = Writer::new(path);
+    rig.write("skills/review/extra.md", "longer text");
+    pass(INTERVAL).await;
+    let second = active.skill("review").await.unwrap();
+    assert_eq!(second.files[2], first.files[2]);
+    assert_eq!(second.files[1].size, 11);
+    // Um arquivo novo sem digest: valem todos os anteriores.
+    let other = "skills/review/y.log";
+    rig.write(other, vec![b'a'; 7 * 1024 * 1024]);
+    let other = Writer::new(rig.folder.path().join(other));
+    pass(INTERVAL).await;
+    assert_eq!(active.skill("review").await.unwrap().files, second.files);
+    drop((writer, other));
+    pass(INTERVAL).await;
+    let third = active.skill("review").await.unwrap();
+    assert_eq!(third.files.len(), 4);
+    assert_ne!(third.files[2], first.files[2]);
+    let log = rig.folder.log();
+    let warned = |it: &String| it.starts_with("content_changing") && it.contains("x.log");
+    assert!(log.iter().any(warned), "{log:?}");
 }
 
 // --- Segredos ----------------------------------------------------------------
