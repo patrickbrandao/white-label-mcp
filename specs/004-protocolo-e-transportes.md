@@ -40,7 +40,7 @@ Pasta inexistente responde 404.
 - RF-05: respostas SSE incluem `X-Accel-Buffering: no`.
 
 ### Versão 2026-07-28
-- RF-06: `server/discover` informa as versões atendidas no Streamable HTTP, as capacidades e a identidade do servidor.
+- RF-06: `server/discover` informa as versões atendidas no Streamable HTTP (as quatro primeiras da tabela), as capacidades e a identidade do servidor.
 - RF-07: os cabeçalhos `MCP-Protocol-Version`, `Mcp-Method` e, em `tools/call`, `resources/read` e `prompts/get`, `Mcp-Name` são obrigatórios e devem coincidir com o corpo. Divergência ou ausência: 400 com o erro `HeaderMismatch` (`-32020`). `Mcp-Name` no formato `=?base64?...?=` é decodificado antes da comparação. Corpo cujo `_meta` não traga `protocolVersion` ou `clientCapabilities`: 400 com `-32602`.
 - RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`), com `data.supported` (versões atendidas) e `data.requested` (versão pedida).
 - RF-09: método desconhecido: 404 com `-32601`.
@@ -50,18 +50,18 @@ Pasta inexistente responde 404.
 
 ### Versões com `initialize`
 - RF-13: sem `MCP-Protocol-Version` e sem versão no corpo, uma requisição que não seja `initialize` usa a versão negociada na sessão; sem sessão, é tratada como 2025-03-26.
-- RF-14: `initialize` negocia a versão, cria a sessão e devolve `Mcp-Session-Id` com valor aleatório de 128 bits ou mais.
+- RF-14: `initialize` negocia a versão (versão não atendida resulta em 2025-11-25), cria a sessão e devolve `Mcp-Session-Id` com valor aleatório de 128 bits ou mais.
 - RF-15: requisição sem o identificador responde 400; com identificador desconhecido ou expirado, 404, o que faz o cliente iniciar outra sessão.
-- RF-16: `GET` abre o canal de avisos do servidor e `DELETE` encerra a sessão.
+- RF-16: `GET` abre o canal de avisos do servidor; `DELETE` encerra a sessão e fecha o canal. Um canal aberto mantém a sessão viva. O `GET` e o `/sse` também enviam uma linha de comentário a cada 15 s.
 - RF-17: a sessão guarda apenas identificador, servidor, versão, IP de criação e instante do último uso.
-- RF-18: ao atingir `WLM_SESSION_MAX`, a sessão sem uso há mais tempo é encerrada.
+- RF-18: ao atingir `WLM_SESSION_MAX`, a sessão sem uso há mais tempo é encerrada, começando pelas que não têm canal aberto. Conexões HTTP+SSE não entram nessa conta; quem as limita é `WLM_CONNECTION_MAX`.
 - RF-19: nestas versões, `resources/subscribe` não é oferecido, e a capacidade `subscribe` não é anunciada. Os avisos de mudança nas listas são.
-- RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens. Lote maior é recusado com `-32600`; o limite não existe na especificação e protege CPU e RAM. `initialize` dentro de lote é erro.
+- RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens. Lote maior é recusado com 400 e `-32600`; o limite não existe na especificação e protege CPU e RAM. `initialize` dentro de lote é erro.
 - RF-25: nestas versões e no HTTP+SSE, `notifications/cancelled` cancela a chamada em andamento, inclusive a tool. No Streamable HTTP, a queda da conexão de um POST não cancela a chamada; vale o tempo limite da tool.
 
 ### HTTP+SSE (2024-11-05)
 - RF-21: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
-- RF-22: respostas chegam como eventos `message` nessa conexão; o POST em `/messages` responde 202.
+- RF-22: respostas chegam como eventos `message` nessa conexão; o POST em `/messages` responde 202. Sem identificador, responde 400; com identificador desconhecido ou de outro servidor MCP, 404.
 - RF-23: a URL do evento `endpoint` é relativa à origem, para funcionar atrás de proxy reverso.
 - RF-24: fechar a conexão encerra a sessão e as tools que ela iniciou.
 

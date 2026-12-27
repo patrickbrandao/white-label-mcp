@@ -11,7 +11,7 @@ Quem acessa o servidor pode executar as tools. O MVP protege por token opcional 
 - RF-02: o token global (`WLM_TOKEN` ou `WLM_TOKEN_FILE`) é conferido primeiro e vale para todos os servidores MCP do container.
 - RF-03: se o global estiver ausente ou não conferir, é conferido o token de `server.json/yaml`, vindo de arquivo, variável de ambiente ou valor direto.
 - RF-04: o acesso é aberto apenas quando não há token global nem token do servidor. Nesse caso, um aviso vai para o log quando o servidor MCP é carregado.
-- RF-05: referência a arquivo ou variável que não exista ou esteja vazia deixa o servidor MCP indisponível, com 503. Ele nunca fica aberto por erro de configuração.
+- RF-05: referência a arquivo ou variável que não exista ou esteja vazia deixa o servidor MCP indisponível, com 503, mesmo para quem traz o token global certo. Ele nunca fica aberto por erro de configuração.
 - RF-06: falha de token responde 401 com `WWW-Authenticate: Bearer`, sem dizer qual token foi conferido.
 - RF-07: a comparação é feita em tempo constante. O token não aparece em logs, métricas nem mensagens de erro.
 - RF-08: token em `value` gera aviso no log, sem o valor.
