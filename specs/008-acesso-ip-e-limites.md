@@ -51,7 +51,7 @@ Faixas confiáveis por padrão:
 Quando clientes reais chegam de rede privada, VPN ou CGNAT, `TRUSTED_PROXIES` deve conter o IP exato do proxy. O guia de implantação precisa dizer isso.
 
 ## Limites por IP
-O limite de tools simultâneas por IP está em [006](006-execucao-de-tools.md). Clientes atrás do mesmo endereço público dividem esse limite.
+O limite de tools simultâneas por IP está em [006](006-execucao-de-tools.md). Clientes atrás do mesmo endereço público dividem esse limite. Em IPv6, o cliente é o bloco /64; quem controla um bloco maior obtém vários limites.
 
 ## Critérios de aceite
 - [ ] As quatro linhas da tabela de tokens têm teste, com token certo, errado e ausente.

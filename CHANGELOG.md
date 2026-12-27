@@ -18,4 +18,8 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Leitura da pasta nos modos único e vários, com cache, atualização e liberação por ociosidade.
 - IP real do cliente, `Origin` e token.
 - Log de cada requisição, sem parâmetros, conteúdo nem segredos.
+- Limite de tools simultâneas por cliente e no container, com fila.
+- Métricas Prometheus opcionais, em endereço separado.
+- Imagem completa, com Python e Node.
+- Proteção dos tokens contra leitura pelas tools.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.

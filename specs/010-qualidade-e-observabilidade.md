@@ -68,7 +68,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 ## Saúde e métricas
 - RF-17: `GET /healthz` responde 200 quando o processo atende requisições. Não revela conteúdo nem nomes de servidores.
 - RF-18: com `WLM_METRICS_LISTEN` definida, `/metrics` em formato Prometheus fica nesse endereço, separado da porta principal. Desligado por padrão.
-- RF-19: métricas: requisições e duração por método, tools em execução e em fila, tempos esgotados, bytes e itens em cache, liberações por ociosidade, sessões e conexões abertas. O IP do cliente nunca é rótulo.
+- RF-19: métricas: requisições e duração por método, tools em execução e em fila, tempos esgotados, bytes e itens em cache, liberações por ociosidade, sessões e conexões abertas. O IP do cliente nunca é rótulo. Nomes: `wlm_requests_total{method,result}`, `wlm_request_duration_seconds{method}`, `wlm_tools_running`, `wlm_tools_queued`, `wlm_tool_timeouts_total`, `wlm_cache_bytes`, `wlm_cache_items`, `wlm_cache_idle_releases_total`, `wlm_sessions{transport}` e `wlm_connections`. Método desconhecido aparece como `other`.
 
 ## Retenção
 O servidor não grava arquivos. A retenção dos logs é a do Docker; o compose de exemplo limita o tamanho deles.

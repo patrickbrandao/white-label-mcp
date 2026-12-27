@@ -24,7 +24,7 @@ A imagem Docker é a forma de entrega do produto. A variante mínima serve à me
 - RF-06: a imagem funciona com a raiz somente leitura. A pasta de conteúdo é montada em `/data`, somente leitura, e `/tmp` e `/run` são `tmpfs`, disponíveis para as tools.
 - RF-07: a imagem define `HEALTHCHECK` com o próprio binário (`white-label-mcp healthcheck`).
 - RF-08: um usuário pode estender a imagem com `FROM` e instalar os binários de que suas tools precisam.
-- RF-09: versões de base do Alpine, Python e Node são fixadas no `Dockerfile`.
+- RF-09: versões de base do Alpine, Python e Node são fixadas no `Dockerfile`. Python e Node são fixados na versão menor, porque a revisão exata sai do repositório do Alpine a cada correção. A imagem completa não traz `pip` nem `npm`; quem precisa deles estende a imagem.
 
 ## Compose
 O [docker-compose.yml](../docker-compose.yml) da raiz é o exemplo de referência: raiz somente leitura, sem privilégios adicionais, sem `init` do Docker (ver [006](006-execucao-de-tools.md)), prazo de encerramento de 15 s, limites de CPU, memória, processos e arquivos abertos, com valores ajustáveis por `.env`. O [.env.example](../.env.example) lista as variáveis, sem segredos.

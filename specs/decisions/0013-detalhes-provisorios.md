@@ -22,7 +22,7 @@ A entrevista não cobriu todos os detalhes de que as specs precisam. Os valores 
 | Item | Valor | Motivo | Gatilho de revisão |
 |---|---|---|---|
 | `Origin` | Sem o cabeçalho, aceita; com ele, só `localhost` ou `WLM_ALLOWED_ORIGINS` | A especificação MCP obriga a validar | Clientes web hospedados se tornarem comuns |
-| Fila de tools | 100 chamadas, espera de até o tempo limite da tool | Absorver picos sem crescer sem limite | Teste de carga |
+| Fila de tools | 100 chamadas, espera de até o tempo limite da tool; as 50 finais só para clientes sem outra em espera | Absorver picos sem crescer sem limite nem deixar um cliente ocupar tudo | Teste de carga |
 | Sessões antigas | 30 min sem uso, até 1.000 | Conter a RAM | Medição do custo por sessão |
 | Conexão aberta sem requisições | Não impede liberar a RAM | Clientes deixam conexões abertas por horas | Avisos de mudança se mostrarem tardios |
 | Segredo ausente ou `server` inválido | Servidor MCP indisponível, com 503 | Não abrir um servidor protegido por erro | Nenhum previsto |
