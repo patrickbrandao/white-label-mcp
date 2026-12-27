@@ -33,9 +33,11 @@ services:
     volumes:
       - ${WLM_DATA_DIR:-./data}:/data:ro
     read_only: true
+    # O que as tools gravam aqui conta em mem_limit. Sem teto, arquivos
+    # esquecidos encerrariam o servidor por falta de memória.
     tmpfs:
-      - /tmp
-      - /run
+      - /tmp:size=${WLM_TMP_SIZE:-64m},mode=1777
+      - /run:size=${WLM_RUN_SIZE:-16m},mode=1777
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true

@@ -46,7 +46,7 @@ cleanup() {
     fi
     compose down --volumes --timeout 5 >/dev/null 2>&1
   fi
-  docker rm --force "$ID-alone" >/dev/null 2>&1
+  docker rm --force "$ID-alone" "$ID-extended" >/dev/null 2>&1
   if [ "${#IMAGES[@]}" -gt 0 ]; then docker image rm "${IMAGES[@]}" >/dev/null 2>&1; fi
   rm -rf "$WORK"
   exit "$status"
@@ -176,11 +176,15 @@ bash -c "echo {} | jq -e . > /dev/null" && curl --version > /dev/null || fail "b
 if [ "$1" = full ]; then
   python3 -c "import json, sqlite3, ssl" || fail "python3 não roda"
   node -e "require(\"node:crypto\")" || fail "node não roda"
+  if python3 -c "import pip" 2> /dev/null; then fail "o módulo pip está na imagem"; fi
 else
   for command in python3 node; do
     if command -v $command > /dev/null; then fail "$command está na imagem mínima"; fi
   done
 fi
+for command in pip pip3 npm npx; do
+  if command -v $command > /dev/null; then fail "$command está na imagem"; fi
+done
 
 curl --silent --show-error --fail http://127.0.0.1:9090/metrics | grep -q "^wlm_connections " ||
   fail "/metrics não respondeu no endereço próprio"
@@ -215,6 +219,33 @@ params:
   text: {type: string, required: true}
 END
   done
+
+  # Enche /tmp e /run e deixa os arquivos lá. Sem o teto do compose, só para
+  # quando a memória do container acaba.
+  cat > "$data/bin/fill.sh" <<'END'
+for path in /tmp /run; do
+  dd if=/dev/zero of="$path/wlm-fill" bs=1M 2>&1 | grep -o "No space left on device" | sed "s|^|$path: |"
+done
+exit 1
+END
+  cat > "$data/tools/fill.yaml" <<'END'
+description: Enche as pastas temporárias
+command: ["bash", "bin/fill.sh"]
+END
+
+  # Usa um programa que só existe na imagem estendida.
+  cat > "$data/tools/tree.yaml" <<'END'
+description: Lista uma pasta
+command: ["tree", "-i", "--noreport", "-P", "tree.*", "tools"]
+END
+  mkdir "$WORK/extension"
+  cat > "$WORK/extension/Dockerfile" <<'END'
+ARG BASE
+FROM $BASE AS extended
+USER root
+RUN apk add --no-cache tree
+USER 10001:10001
+END
 
   # Procura os tokens no ambiente de todos os processos, por $1 segundos, e
   # tenta abrir a memória do servidor. O próprio processo prova que a leitura
@@ -254,17 +285,6 @@ check_health() {
   for _ in $(seq 20); do compose exec -T "$SERVICE" white-label-mcp healthcheck || return; done
 }
 
-# Nenhum processo do mesmo usuário lê os tokens, nem durante a verificação de
-# saúde, que é outro processo com o mesmo ambiente.
-test_environ() {
-  local result
-  compose exec -T -e WLM_TOKEN= -e SERVER_TOKEN= "$SERVICE" bash /data/bin/environ.sh 8 > "$WORK/environ.txt" &
-  check_health || fail "healthcheck reprovado"
-  wait $! || fail "a busca por tokens falhou"
-  result=$(cat "$WORK/environ.txt")
-  equal "busca por tokens" "$result" "$HIDDEN"
-}
-
 # --- Tools ------------------------------------------------------------------------
 
 # call_tool <endereço> <nome> <argumentos em JSON>
@@ -290,7 +310,7 @@ expect_text() {
 }
 
 test_tools() {
-  local variant=$1 arch=$2 address=$3 language languages=bash answer
+  local variant=$1 address=$2 language languages=bash answer
   # shellcheck disable=SC2016 # o texto precisa chegar como está
   local text='a; $(id) \"b\" `c` d'
   [ "$variant" = full ] && languages="bash python3 node"
@@ -300,14 +320,70 @@ test_tools() {
   done
 
   echo "tools em $languages: ok"
+}
 
-  [ "$arch" = "$NATIVE" ] || return 0
-  # A tool herda todas as variáveis, menos os tokens.
-  call_tool "$address" environ "{}" > "$WORK/environ.txt" &
+# Nenhum processo do mesmo usuário lê os tokens, nem durante a verificação de
+# saúde, que é outro processo com o mesmo ambiente. Duas buscas ao mesmo tempo:
+# de um processo avulso e de uma tool, que herda todas as variáveis, menos os
+# tokens.
+test_environ() {
+  local address=$1 process tool
+  compose exec -T -e WLM_TOKEN= -e SERVER_TOKEN= "$SERVICE" bash /data/bin/environ.sh 8 > "$WORK/environ-process.txt" &
+  process=$!
+  call_tool "$address" environ "{}" > "$WORK/environ-tool.txt" &
+  tool=$!
   check_health || fail "healthcheck reprovado"
-  wait $! || fail "a tool environ não respondeu"
-  expect_text environ "$(cat "$WORK/environ.txt")" "$HIDDEN\\n"
+  wait "$process" || fail "a busca por tokens falhou"
+  wait "$tool" || fail "a tool environ não respondeu"
+  equal "busca por tokens" "$(cat "$WORK/environ-process.txt")" "$HIDDEN"
+  expect_text environ "$(cat "$WORK/environ-tool.txt")" "$HIDDEN\\n"
   echo "tokens fora do alcance das tools: ok"
+}
+
+# Uma tool que enche as pastas temporárias recebe erro de disco cheio, e o
+# servidor segue atendendo no mesmo container, sem reiniciar.
+test_full_disk() {
+  local address=$1 container=$2 answer state path
+  answer=$(call_tool "$address" fill "{}") || answer="sem resposta"
+  state=$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$container")
+  equal "container (ativo, sem memória, reinícios) após encher /tmp e /run" "$state" "true false 0"
+  for path in /tmp /run; do
+    case "$answer" in
+      *"$path: No space left on device"*) ;;
+      *) fail "$path não tem tamanho máximo; resposta: $answer" ;;
+    esac
+  done
+  case "$answer" in *'"isError":true'*) ;; *) fail "disco cheio não é erro da tool: $answer" ;; esac
+  # Os arquivos continuam lá, como os que uma tool esquece.
+  answer=$(call_tool "$address" bash '{"text":"cheio"}')
+  expect_text bash "$answer" "bash:cheio"
+  compose exec -T "$SERVICE" sh -c 'white-label-mcp healthcheck && rm /tmp/wlm-fill /run/wlm-fill' ||
+    fail "healthcheck reprovado com /tmp e /run cheios"
+  echo "/tmp e /run cheios: ok"
+}
+
+# A imagem que um usuário monta com FROM (specs/009, RF-08) roda uma tool com o
+# programa que ele instalou. É construída e sobe durante os outros testes.
+start_extension() {
+  IMAGES+=("$1-extended")
+  start_build "extension-$2" "$WORK/extension" "$2" extended --build-arg "BASE=$1" --load -t "$1-extended"
+}
+
+# run_extension <imagem> <arquitetura> <PID da construção>
+run_extension() {
+  finish_build "extension-$2" "$3"
+  docker run --detach --pull never --platform "linux/$2" --read-only --name "$ID-extended" \
+    --publish 127.0.0.1::8080 --volume "$WORK/data:/data:ro" --env "SERVER_TOKEN=$SERVER_TOKEN" \
+    "$1-extended" > /dev/null
+}
+
+finish_extension() {
+  local answer name="$ID-extended"
+  wait_healthy "$name"
+  answer=$(call_tool "$(docker port "$name" 8080/tcp)" tree "{}")
+  expect_text tree "$answer" 'tools\ntree.yaml\n'
+  docker rm --force "$name" > /dev/null
+  echo "imagem estendida com FROM: ok"
 }
 
 # Abre conexões com 400 KB de cabeçalho incompleto cada uma e as mantém
@@ -328,20 +404,22 @@ wait_healthy() {
   until [ "$(docker inspect -f '{{.State.Health.Status}}' "$1")" = healthy ]; do
     if [ "$SECONDS" -ge "$deadline" ] || [ "$(docker inspect -f '{{.State.Running}}' "$1")" != true ]; then
       docker logs --tail 50 "$1" >&2
-      fail "o container não ficou saudável sem pasta montada"
+      fail "o container $1 não ficou saudável"
     fi
     sleep 0.5
   done
 }
 
 test_container() {
-  local variant=$1 arch=$2 image="$ID:$1-$2" container address code
+  local variant=$1 arch=$2 image="$ID:$1-$2" container address code extension
   echo "imagem $variant, linux/$arch: construindo"
   IMAGES+=("$image")
   start_build "$variant-$arch" . "$arch" "$variant" --load -t "$image"
   finish_build "$variant-$arch" "$!"
   equal "arquitetura da imagem" "$(docker image inspect -f '{{.Architecture}}' "$image")" "$arch"
   equal "usuário da imagem" "$(docker image inspect -f '{{.Config.User}}' "$image")" 10001:10001
+  start_extension "$image" "$arch"
+  extension=$!
 
   # Sem servidor no container, a checagem de saúde precisa falhar.
   if docker run --rm --pull never --platform "linux/$arch" --name "$ID-probe" "$image" healthcheck 2> /dev/null; then
@@ -367,9 +445,11 @@ WLM_DATA_DIR=$WORK/data
 WLM_TOKEN=$GLOBAL_TOKEN
 WLM_METRICS_LISTEN=127.0.0.1:9090
 END
+  # Sem swap extra, que esconderia a falta de memória.
   cat > "$WORK/override.yml" <<END
 services:
   $SERVICE:
+    memswap_limit: $MEMORY
     environment:
       SERVER_TOKEN: $SERVER_TOKEN
 END
@@ -378,6 +458,7 @@ END
     cat "$WORK/up.log" >&2
     fail "o container não ficou saudável"
   }
+  run_extension "$image" "$arch" "$extension"
   container=$(compose ps --quiet "$SERVICE")
   equal "HEALTHCHECK" "$(docker inspect -f '{{.State.Health.Status}}' "$container")" healthy
   compose exec -T "$SERVICE" sh -c "$CHECKS" sh "$variant"
@@ -386,8 +467,10 @@ END
   equal "/healthz" "$(curl --silent --show-error --fail --max-time 5 "http://$address/healthz")" ok
 
   # A proteção é do kernel. Sob emulação, o processo visto por ele é o emulador.
-  [ "$arch" != "$NATIVE" ] || test_environ
-  test_tools "$variant" "$arch" "$address"
+  [ "$arch" != "$NATIVE" ] || test_environ "$address"
+  test_tools "$variant" "$address"
+  test_full_disk "$address" "$container"
+  finish_extension
   report "$variant" "$arch" "$container"
 
   compose stop > /dev/null 2>&1
@@ -419,6 +502,9 @@ done
 
 write_content
 test_compose_file
+# O limite de memória do compose de referência, em bytes.
+MEMORY=$(sed -n 's/^ *mem_limit: "\([0-9]*\)"$/\1/p' "$WORK/default.yml")
+[ -n "$MEMORY" ] || fail "o compose não limita a memória"
 compile
 start_cache_test
 CACHE_TEST=$!
