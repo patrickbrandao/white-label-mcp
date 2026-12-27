@@ -1,0 +1,46 @@
+[package]
+name = "white-label-mcp"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.101"
+description = "Servidor MCP em container que publica, via HTTP, o conteúdo de uma pasta montada"
+license = "Apache-2.0"
+repository = "https://github.com/patrickbrandao/white-label-mcp"
+publish = false
+
+[dependencies]
+# HTTP. O laço de conexões é próprio (src/transport/server.rs), só com HTTP/1.1,
+# para controlar o prazo de encerramento e a RAM por conexão.
+axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# Leitura de configuração e conteúdo.
+ipnet = "2.12.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = { version = "3.2.0", default-features = false, features = ["deserialize"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+# O servidor só fala HTTP; sem TLS nos clientes de teste.
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+rustix = { version = "1.1.7", features = ["process"] }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["io-util", "process", "test-util"] }
+
+[lints.cargo]
+# Provisório: `ipnet` e `serde-saphyr` entram antes do código que as usa. Retirar
+# esta exceção quando as duas estiverem em uso.
+unused_dependencies = "allow"
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+# `unwind` limita um panic à conexão em que ocorreu, sem derrubar o processo.
+panic = "unwind"
+strip = "symbols"
