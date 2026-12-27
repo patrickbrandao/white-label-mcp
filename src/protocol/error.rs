@@ -148,6 +148,11 @@ pub struct Rejection {
 }
 
 impl Rejection {
+    /// Recusa decidida pelo transporte, como a de uma sessão desconhecida.
+    pub fn invalid_request(message: &'static str) -> Self {
+        Failure::invalid_request(message).into_rejection(None)
+    }
+
     pub fn status(&self) -> Status {
         self.failure.status
     }

@@ -1,13 +1,303 @@
 //! Rotas HTTP, Streamable HTTP, HTTP+SSE e sessões antigas. Dono das sessões e
 //! das conexões.
+//!
+//! # Uso
+//! `main` monta tudo com [`service`] e entrega o resultado a [`server::serve`]:
+//!
+//! ```no_run
+//! # use white_label_mcp::{config::Config, content::memory::*, protocol::NoProcesses};
+//! use white_label_mcp::transport::{self, observer::Unobserved, server};
+//!
+//! # async fn run(config: Config, listener: tokio::net::TcpListener) {
+//! # let source = MemorySource::single(MemoryServer::new("demo"));
+//! let (trigger, shutdown) = server::shutdown_channel();
+//! let tools = |_client| NoProcesses;
+//! let app = transport::service(&config, source, tools, shutdown.clone(), Unobserved);
+//! server::serve(listener, app, shutdown, server::Limits::default()).await;
+//! # drop(trigger);
+//! # }
+//! ```
+//!
+//! # Caminho de uma requisição
+//! IP do cliente, `Origin`, servidor MCP e token; só então o corpo é lido e
+//! entregue ao protocolo. Ver [`Access`].
 
+mod body;
+pub mod observer;
 pub mod server;
+mod session;
+mod stream;
+mod streamable;
+#[cfg(test)]
+mod tests;
 
-use axum::{Router, routing::get};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use crate::observability::health;
+use axum::{
+    Router,
+    body::Body,
+    extract::{ConnectInfo, Request},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    response::{IntoResponse, Response},
+    routing::get,
+};
 
-/// Rotas da porta principal.
+use self::{
+    body::{Bodies, ReadBody},
+    observer::{Ending, RequestObserver, Tracker},
+    server::Shutdown,
+    session::Sessions,
+};
+use crate::{
+    access::{Access, ClientIp},
+    config::Config,
+    content::source::{ContentSource, ServerHandle},
+    observability::health,
+    protocol::{Calls, Protocol, ToolRunner},
+};
+
+/// Intervalo entre comentários em um canal aberto (004 RF-11 e RF-16).
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// Prazo para o corpo chegar inteiro (001 RF-06).
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Rotas que não dependem do conteúdo.
 pub fn router() -> Router {
     Router::new().route("/healthz", get(health::healthz))
+}
+
+/// Todas as rotas da porta principal.
+///
+/// - `tools` cria o executor de cada requisição, com o IP do cliente (006
+///   RF-17).
+/// - `shutdown` é o mesmo entregue a [`server::serve`]: fecha na hora os canais
+///   abertos.
+/// - `observer` recebe cada requisição terminada.
+pub fn service<S, F, R>(
+    config: &Config,
+    source: S,
+    tools: F,
+    shutdown: Shutdown,
+    observer: impl RequestObserver,
+) -> Router
+where
+    S: ContentSource,
+    F: Fn(ClientIp) -> R + Send + Sync + 'static,
+    R: ToolRunner<Active<S>>,
+{
+    let service = Service::new(config, source, tools, shutdown, Arc::new(observer));
+    let service = Arc::new(service);
+    router().fallback(move |request: Request| {
+        let service = Arc::clone(&service);
+        async move { service.handle(request).await }
+    })
+}
+
+type Active<S> = <<S as ContentSource>::Server as ServerHandle>::Active;
+
+/// Rota do MCP, sem a pasta do servidor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    /// `/mcp`: Streamable HTTP.
+    Mcp,
+}
+
+impl Endpoint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mcp => "/mcp",
+        }
+    }
+
+    /// Separa `/<pasta>/mcp`. A pasta não é decodificada: um nome válido nunca
+    /// precisa de `%`.
+    fn locate(path: &str) -> Option<(Option<&str>, Self)> {
+        let (folder, last) = path.rsplit_once('/')?;
+        let endpoint = match last {
+            "mcp" => Self::Mcp,
+            _ => return None,
+        };
+        match folder.strip_prefix('/') {
+            None => folder.is_empty().then_some((None, endpoint)),
+            Some(name) => (!name.contains('/')).then_some((Some(name), endpoint)),
+        }
+    }
+}
+
+struct Service<S, F> {
+    source: S,
+    tools: F,
+    access: Access,
+    protocol: Protocol,
+    bodies: Bodies,
+    calls: Calls,
+    sessions: Arc<Sessions>,
+    observer: Arc<dyn RequestObserver>,
+    shutdown: Shutdown,
+}
+
+/// Requisição com o acesso já conferido e o corpo ainda não lido.
+struct Visit<'a, H> {
+    parts: &'a Parts,
+    /// Nome que veio na URL.
+    name: Option<&'a str>,
+    client: ClientIp,
+    server: H,
+    tracker: Tracker,
+}
+
+impl<S, F, R> Service<S, F>
+where
+    S: ContentSource,
+    F: Fn(ClientIp) -> R + Send + Sync + 'static,
+    R: ToolRunner<Active<S>>,
+{
+    fn new(
+        config: &Config,
+        source: S,
+        tools: F,
+        shutdown: Shutdown,
+        observer: Arc<dyn RequestObserver>,
+    ) -> Self {
+        let calls = Calls::default();
+        let sessions = Sessions::new(config.session_timeout, config.session_max, calls.clone());
+        Self {
+            source,
+            tools,
+            access: Access::new(config),
+            protocol: Protocol::new(config.refresh_mode, config.refresh_interval),
+            bodies: Bodies::new(BODY_TIMEOUT),
+            calls,
+            sessions: Arc::new(sessions),
+            observer,
+            shutdown,
+        }
+    }
+
+    async fn handle(self: Arc<Self>, request: Request) -> Response {
+        let (parts, body) = request.into_parts();
+        let Some((name, endpoint)) = Endpoint::locate(parts.uri.path()) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        // Sempre presente, posto por `server::serve`. Sem ele, não há como saber
+        // se os cabeçalhos do proxy são confiáveis.
+        let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let client = self.access.client_ip(&parts.headers, peer.ip());
+        let mut tracker = Tracker::new(&self.observer, endpoint, &parts.method, client);
+        let cors = match self.access.check_origin(&parts.headers) {
+            Ok(cors) => cors,
+            Err(denied) => {
+                tracker.finish(Ending::Refused(denied.status()));
+                return denied.into_response();
+            }
+        };
+        if let Some(response) = cors.preflight(&parts.method, &parts.headers) {
+            tracker.forget();
+            return response;
+        }
+        let opened = self.source.open(name).await;
+        if let Ok(server) = &opened {
+            tracker.set_server(server.label());
+        }
+        let mut response = match self.access.admit(&parts.headers, opened) {
+            Err(denied) => {
+                tracker.finish(Ending::Refused(denied.status()));
+                denied.into_response()
+            }
+            Ok(server) => {
+                let visit = Visit {
+                    parts: &parts,
+                    name,
+                    client,
+                    server,
+                    tracker,
+                };
+                match endpoint {
+                    Endpoint::Mcp => self.streamable(visit, body).await,
+                }
+            }
+        };
+        cors.apply(response.headers_mut());
+        response
+    }
+}
+
+/// Valor de um cabeçalho. Repetido, conta como vazio, que nunca é aceito: um
+/// intermediário poderia ter visto outra das ocorrências.
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    Some(match values.next() {
+        None => first.as_bytes(),
+        Some(_) => b"",
+    })
+}
+
+/// O cliente aceita `kind/subtype`? Sem `Accept`, qualquer formato serve.
+fn accepts(headers: &HeaderMap, kind: &str, subtype: &str) -> bool {
+    let mut values = headers.get_all(header::ACCEPT).iter().peekable();
+    if values.peek().is_none() {
+        return true;
+    }
+    let mut ranges = values
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','));
+    ranges.any(|range| {
+        let mut fields = range.split(';').map(str::trim);
+        let Some((a, b)) = fields.next().and_then(|media| media.split_once('/')) else {
+            return false;
+        };
+        let matches = a == "*" || (a.eq_ignore_ascii_case(kind) && is_subtype(b, subtype));
+        // `q=0` significa "não aceito".
+        let refused = fields.any(|field| {
+            let weight = field.strip_prefix("q=").or(field.strip_prefix("Q="));
+            weight.is_some_and(|text| text.parse() == Ok(0.0))
+        });
+        matches && !refused
+    })
+}
+
+fn is_subtype(range: &str, subtype: &str) -> bool {
+    range == "*" || range.eq_ignore_ascii_case(subtype)
+}
+
+/// O corpo foi declarado como JSON? Os parâmetros, como `charset`, são
+/// ignorados: JSON é sempre UTF-8.
+fn has_json(headers: &HeaderMap) -> bool {
+    let value = single(headers, header::CONTENT_TYPE.as_str());
+    let media = value.and_then(|value| value.split(|byte| *byte == b';').next());
+    media.is_some_and(|media| media.trim_ascii().eq_ignore_ascii_case(b"application/json"))
+}
+
+impl<H> Visit<'_, H> {
+    fn header(&self, name: &str) -> Option<&[u8]> {
+        single(&self.parts.headers, name)
+    }
+
+    /// Lê o corpo JSON-RPC, comum aos dois transportes. O erro é o código HTTP,
+    /// para [`Self::refuse_body`].
+    async fn read(&self, bodies: &Bodies, body: Body) -> Result<ReadBody, StatusCode> {
+        if !has_json(&self.parts.headers) {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        bodies.read(body).await
+    }
+
+    /// Recusa sem ler o resto do corpo, o que impede reaproveitar a conexão.
+    fn refuse_body(self, status: StatusCode) -> Response {
+        let mut response = self.tracker.refuse(status);
+        let close = HeaderValue::from_static("close");
+        response.headers_mut().insert(header::CONNECTION, close);
+        response
+    }
+
+    /// 405, com os métodos que a rota atende.
+    fn refuse_method(self, allowed: &'static str) -> Response {
+        let mut response = self.tracker.refuse(StatusCode::METHOD_NOT_ALLOWED);
+        let allowed = HeaderValue::from_static(allowed);
+        response.headers_mut().insert(header::ALLOW, allowed);
+        response
+    }
 }

@@ -214,6 +214,19 @@ impl<'a> Incoming<'a> {
     }
 }
 
+/// Versão do cabeçalho `MCP-Protocol-Version` em uma requisição sem corpo, como
+/// o `GET` do canal de avisos. A recusa é a mesma de [`Incoming::route`].
+pub fn declared_version(header: Option<&[u8]>) -> Result<Option<Version>, Rejection> {
+    let Some(header) = header else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(header);
+    match Version::parse(&text) {
+        Some(version) => Ok(Some(version)),
+        None => Err(Failure::unsupported_version(&text).into_rejection(None)),
+    }
+}
+
 /// 004 RF-07 e RF-09.
 fn accept_stateless(
     id: &RequestId,

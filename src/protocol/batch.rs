@@ -100,6 +100,11 @@ impl<A: ActiveServer, T: ToolRunner<A>> BatchReply<A, T> {
         Ok((!part.is_empty()).then_some(part))
     }
 
+    /// A última parte já foi entregue?
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// `None` se a requisição foi cancelada: ela fica sem resposta.
     async fn answer(&mut self, item: Result<Request, Rejection>) -> Option<Reply<A::Parts>> {
         let start = Instant::now();

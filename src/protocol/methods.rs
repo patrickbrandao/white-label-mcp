@@ -299,7 +299,7 @@ impl<A: ActiveServer, T: ToolRunner<A>> Context<'_, A, T> {
         };
         let mut out = self.open(true);
         out.key("contents").raw("[{").field("uri", uri);
-        out.field("mimeType", &resource.mime_type);
+        out.field("mimeType", &*resource.mime_type);
         let (encoding, source) = match resource.body {
             Body::Text(text) => (
                 Encoding::Text,
