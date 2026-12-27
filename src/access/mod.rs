@@ -12,10 +12,14 @@
 //! 4. [`Access::admit`], com o que `ContentSource::open` devolveu. É o que dá o
 //!    servidor MCP para uso.
 //!
+//! O limite de tools por cliente é de [`ToolSlots`], que o executor de tools
+//! consulta em cada chamada.
+//!
 //! `/healthz` e as métricas não passam por aqui (008 RF-09).
 
 mod client_ip;
 mod origin;
+mod slots;
 mod token;
 
 use std::{
@@ -38,6 +42,7 @@ use crate::{
 
 pub use client_ip::{ClientIp, IpSource};
 pub use origin::Cors;
+pub use slots::{Busy, Permit, SlotStats, ToolSlots};
 
 /// Intervalo mínimo entre avisos de proxy que não informa o cliente.
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
