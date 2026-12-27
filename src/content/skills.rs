@@ -1,0 +1,515 @@
+//! Skills: cabeçalhos, limites e digests dos arquivos.
+
+use std::{io::Read, sync::Arc};
+
+use sha2::{Digest as _, Sha256};
+
+use super::{
+    disk::{Dir, DiskError, FoundFile, Stamp, TOO_MANY},
+    markdown,
+    model::{Digest, List, SKILL_FILE, Skill, SkillFile, SkillInfo, is_skill_name},
+    node::{Fields, Format, Node},
+    site::{Folder, Item, signature as summary},
+    source::PART_MAX,
+    tree,
+};
+
+const FOLDER: &str = "skills";
+/// Limites da extensão oficial (007 RF-15).
+const FILES_MAX: usize = 512;
+const BYTES_MAX: u64 = 16 * 1024 * 1024;
+const DESCRIPTION_MAX: usize = 1024;
+/// Tentativas de calcular o digest de um arquivo em mudança.
+const TRIES: usize = 3;
+
+/// Cabeçalhos das skills, com o que evita reler o que não mudou.
+#[derive(Debug)]
+pub struct Skills {
+    pub list: Arc<List<SkillInfo>>,
+    pub(super) pieces: Box<[Piece]>,
+    signature: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct Piece {
+    pub name: Box<str>,
+    seen: Seen,
+    /// Versão do `SKILL.md` de onde veio `info`, que pode ser anterior à atual.
+    valid: Option<Stamp>,
+    info: Option<Arc<SkillInfo>>,
+}
+
+/// Uma pasta de skill como está no disco.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Seen {
+    /// `Ok(None)` se não houver `SKILL.md`.
+    main: Result<Option<Stamp>, &'static str>,
+    /// Resumo de todos os arquivos, ou por que a skill passa dos limites.
+    tree: Result<u64, &'static str>,
+}
+
+/// Arquivos publicados de uma skill, em ordem de caminho.
+fn files(folder: &Folder, dir: &Dir, name: &str) -> Result<Vec<(String, Stamp)>, DiskError> {
+    let mut files = Vec::new();
+    let journal = folder.journal();
+    tree::walk(
+        dir,
+        FILES_MAX,
+        &mut |path, stamp| files.push((path.to_owned(), stamp)),
+        &mut |path, reason| journal.invalid(&format!("{FOLDER}/{name}/{path}"), None, reason),
+    )?;
+    if files.iter().map(|(_, stamp)| stamp.size).sum::<u64>() > BYTES_MAX {
+        return Err(DiskError::Refused("the skill is larger than 16 MiB"));
+    }
+    files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(files)
+}
+
+fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
+    let mut skills = Vec::new();
+    let base = match folder.content(FOLDER) {
+        Ok(base) => base,
+        Err(error) => {
+            return if folder.journal().disk(FOLDER, None, &error) {
+                Err(error)
+            } else {
+                Ok(skills)
+            };
+        }
+    };
+    for name in folder.file_names(FOLDER)? {
+        let label = format!("{FOLDER}/{name}");
+        let dir = match base.find_dir(&name) {
+            Ok(dir) => dir,
+            Err(error) => {
+                if folder.journal().disk(&label, None, &error) {
+                    return Err(error);
+                }
+                // Um arquivo solto, ou algo removido depois da listagem.
+                continue;
+            }
+        };
+        let main = match dir.find_file(SKILL_FILE) {
+            Ok(file) => Ok(Some(file.stamp)),
+            Err(DiskError::Missing) => Ok(None),
+            Err(DiskError::Refused(reason)) => Err(reason),
+            Err(error) => return Err(folder.failed(&label, error)),
+        };
+        let tree = match files(folder, &dir, &name) {
+            Ok(files) => Ok(summary(files)),
+            Err(DiskError::Refused(TOO_MANY)) => Err("the skill has more than 512 files"),
+            Err(DiskError::Refused(reason)) => Err(reason),
+            Err(DiskError::Missing) => continue,
+            Err(error) => return Err(folder.failed(&label, error)),
+        };
+        skills.push((name, Seen { main, tree }));
+    }
+    Ok(skills)
+}
+
+/// Resumo das skills como estão no disco.
+pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
+    Ok(summary(scan(folder)?))
+}
+
+/// Lê os `SKILL.md` que mudaram desde `previous`.
+pub fn load(folder: &Folder, previous: Option<&Skills>) -> Result<Skills, DiskError> {
+    let scan = scan(folder)?;
+    let signature = summary(&scan);
+    let mut pieces = Vec::with_capacity(scan.len());
+    for (name, seen) in scan {
+        let old = previous.map_or(&[][..], |it| &it.pieces);
+        let old = old.iter().find(|piece| *piece.name == *name);
+        let kept = || old.map_or((None, None), |it| (it.valid, it.info.clone()));
+        let (valid, info) = match old {
+            Some(old) if old.seen == seen => kept(),
+            _ => match read(folder, &name, &seen, old)? {
+                Some((info, stamp)) => (Some(stamp), Some(info)),
+                None => kept(),
+            },
+        };
+        pieces.push(Piece {
+            name: name.into(),
+            seen,
+            valid,
+            info,
+        });
+    }
+    let infos = pieces.iter().filter_map(|piece| piece.info.clone());
+    Ok(Skills {
+        list: Arc::new(List::new(infos.collect())),
+        pieces: pieces.into(),
+        signature,
+    })
+}
+
+/// Lê o cabeçalho de uma skill. `None` se ela for inválida, já com o registro.
+fn read(
+    folder: &Folder,
+    name: &str,
+    seen: &Seen,
+    old: Option<&Piece>,
+) -> Result<Option<(Arc<SkillInfo>, Stamp)>, DiskError> {
+    let journal = folder.journal();
+    let label = format!("{FOLDER}/{name}");
+    if let Err(reason) = seen.tree {
+        journal.invalid(&label, seen.main.ok().flatten(), reason);
+        return Ok(None);
+    }
+    let stamp = match seen.main {
+        Ok(Some(stamp)) => Ok(stamp),
+        Ok(None) => {
+            journal.invalid(&label, None, "the folder has no SKILL.md");
+            return Ok(None);
+        }
+        Err(reason) => Err(reason),
+    };
+    if let Some(old) = old
+        && let (Some(valid), Some(info)) = (old.valid, &old.info)
+        && stamp == Ok(valid)
+    {
+        // Só os outros arquivos mudaram.
+        return Ok(Some((Arc::clone(info), valid)));
+    }
+    let item = Item {
+        file: format!("{label}/{SKILL_FILE}"),
+        format: Format::Yaml,
+        stamp,
+    };
+    let read = folder.read_text(&item)?;
+    let info = read.and_then(|(text, stamp)| match parse(name, &text) {
+        Ok(info) => Ok((Arc::new(info), stamp)),
+        Err(reason) => Err((Some(stamp), reason)),
+    });
+    Ok(info
+        .map_err(|(stamp, reason)| journal.invalid(&item.file, stamp, &reason))
+        .ok())
+}
+
+fn parse(folder_name: &str, text: &str) -> Result<SkillInfo, String> {
+    let (header, _) = markdown::split(text)?;
+    let header = header.ok_or("the file must start with a header between --- lines")?;
+    let mut fields = Fields::new(header.clone(), "header")?;
+    let name = fields.text("name")?.unwrap_or_default();
+    if !is_skill_name(&name) {
+        return Err(
+            "name must have 1 to 64 characters: a-z, 0-9 and single hyphens in the middle"
+                .to_owned(),
+        );
+    }
+    if name != folder_name {
+        return Err("name must be equal to the folder name".to_owned());
+    }
+    let description = fields.text("description")?.unwrap_or_default();
+    if !(1..=DESCRIPTION_MAX).contains(&description.chars().count()) {
+        return Err("description must have 1 to 1024 characters".to_owned());
+    }
+    Ok(SkillInfo {
+        name: name.into(),
+        description: description.into(),
+        frontmatter: raw_json(&header)?,
+    })
+}
+
+fn raw_json(node: &Node) -> Result<Box<serde_json::value::RawValue>, String> {
+    serde_json::value::to_raw_value(node).map_err(|_| "the header is not valid JSON".to_owned())
+}
+
+impl Skills {
+    pub fn signature(&self) -> u64 {
+        self.signature
+    }
+
+    /// Versão do `SKILL.md` que está no ar.
+    pub fn valid_stamp(&self, name: &str) -> Option<Stamp> {
+        let piece = self.pieces.iter().find(|piece| *piece.name == *name)?;
+        piece.info.as_ref().and(piece.valid)
+    }
+}
+
+/// Skill com os digests.
+#[derive(Debug)]
+pub struct Digests {
+    pub skill: Arc<Skill>,
+    /// Versão de cada arquivo, na ordem de `skill.files`.
+    pub(super) stamps: Box<[Stamp]>,
+    /// Resumo dos arquivos no disco quando os digests foram calculados.
+    signature: u64,
+}
+
+/// Resultado de [`load_digests`].
+pub enum DigestsResult {
+    Ready(Digests),
+    /// A skill não existe mais ou está fora do ar.
+    Gone,
+    /// O `SKILL.md` do disco não é o que `skills` leu.
+    Outdated,
+}
+
+/// Calcula os digests que faltam. Se o `SKILL.md` atual for inválido, o da
+/// versão no ar vem de `previous`.
+pub fn load_digests(
+    folder: &Folder,
+    name: &str,
+    skills: &Skills,
+    previous: Option<&Digests>,
+) -> Result<DigestsResult, DiskError> {
+    let (Some(info), Some(valid)) = (skills.list.get(name), skills.valid_stamp(name)) else {
+        return Ok(DigestsResult::Gone);
+    };
+    let found = folder
+        .content(FOLDER)
+        .and_then(|base| base.find_dir(name))
+        .and_then(|dir| Ok((files(folder, &dir, name)?, dir)));
+    let (seen, dir) = match found {
+        Ok(found) => found,
+        Err(DiskError::Missing) => return Ok(DigestsResult::Gone),
+        Err(DiskError::Refused(_)) => return Ok(DigestsResult::Outdated),
+        Err(error) => return Err(folder.failed(FOLDER, error)),
+    };
+    let signature = summary(&seen);
+    let known = |path: &str, stamp: Stamp| {
+        let previous = previous.filter(|it| it.stamp(path) == Some(stamp))?;
+        previous.file(path).cloned()
+    };
+    let mut files = Vec::with_capacity(seen.len());
+    let mut stamps = Vec::with_capacity(seen.len());
+    for (path, stamp) in seen {
+        let is_main = path == SKILL_FILE;
+        let wanted = if is_main { valid } else { stamp };
+        if let Some(file) = known(&path, wanted) {
+            files.push(file);
+            stamps.push(wanted);
+            continue;
+        }
+        if is_main && stamp != valid {
+            return Ok(DigestsResult::Outdated);
+        }
+        match dir.find_file(&path).and_then(|found| hash(&found)) {
+            Ok((_, stamp)) if is_main && stamp != valid => return Ok(DigestsResult::Outdated),
+            Ok((digest, stamp)) => {
+                files.push(SkillFile {
+                    path: path.into(),
+                    digest,
+                    size: stamp.size,
+                });
+                stamps.push(stamp);
+            }
+            Err(error) => {
+                let label = format!("{FOLDER}/{name}/{path}");
+                if folder.journal().disk(&label, None, &error) {
+                    return Err(error);
+                }
+                // Sem permissão ou removido depois da listagem: não é publicado.
+            }
+        }
+    }
+    Ok(DigestsResult::Ready(Digests {
+        skill: Arc::new(Skill {
+            info: Arc::clone(info),
+            files: files.into(),
+        }),
+        stamps: stamps.into(),
+        signature,
+    }))
+}
+
+/// Digest e versão de um arquivo, lido em partes.
+fn hash(file: &FoundFile) -> Result<(Digest, Stamp), DiskError> {
+    let mut buffer = vec![0; PART_MAX];
+    for _ in 0..TRIES {
+        let (open, before) = file.open()?;
+        let mut hasher = Sha256::new();
+        // Um byte além do tamanho basta para saber que o arquivo cresceu.
+        let mut limited = (&open).take(before.size + 1);
+        let mut size = 0;
+        loop {
+            let read = limited.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            hasher.update(&buffer[..read]);
+        }
+        let (_, after) = file.open()?;
+        if size == before.size && after == before {
+            return Ok((Digest(hasher.finalize().into()), before));
+        }
+    }
+    let error = std::io::Error::other("the file keeps changing");
+    Err(DiskError::Failed(error))
+}
+
+impl Digests {
+    pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
+        let name = &self.skill.info.name;
+        let files = folder
+            .content(FOLDER)
+            .and_then(|base| base.find_dir(&**name))
+            .and_then(|dir| files(folder, &dir, name));
+        match files {
+            Ok(files) => Ok(summary(files) == self.signature),
+            Err(DiskError::Failed(error)) => Err(DiskError::Failed(error)),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn index(&self, path: &str) -> Option<usize> {
+        let files = &self.skill.files;
+        files.binary_search_by(|file| (*file.path).cmp(path)).ok()
+    }
+
+    fn file(&self, path: &str) -> Option<&SkillFile> {
+        self.index(path).map(|index| &self.skill.files[index])
+    }
+
+    /// Versão do arquivo cujo digest foi publicado.
+    pub fn stamp(&self, path: &str) -> Option<Stamp> {
+        self.index(path).map(|index| self.stamps[index])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::site::testing::TestFolder;
+
+    const MAIN: &str = "skills/review/SKILL.md";
+
+    fn main(description: &str) -> String {
+        format!("---\nname: review\ndescription: {description}\n---\nbody\n")
+    }
+
+    fn load_all(folder: &TestFolder, previous: Option<&Skills>) -> Skills {
+        load(&folder.open(), previous).unwrap()
+    }
+
+    fn digests(folder: &TestFolder, skills: &Skills, previous: Option<&Digests>) -> Digests {
+        match load_digests(&folder.open(), "review", skills, previous).unwrap() {
+            DigestsResult::Ready(digests) => digests,
+            DigestsResult::Gone => panic!("gone"),
+            DigestsResult::Outdated => panic!("outdated"),
+        }
+    }
+
+    fn paths(digests: &Digests) -> Vec<&str> {
+        digests.skill.files.iter().map(|it| &*it.path).collect()
+    }
+
+    #[test]
+    fn header_is_published_unchanged() {
+        let text = "---\nname: review\nlicense: Apache-2.0\ndescription: >\n  Revisa\n  textos\n\
+                    metadata: {z: 1, a: [x, 2.5, null, true], version: '1.10'}\n---\n# Body";
+        let folder = TestFolder::new(&[(MAIN, text), ("skills/loose.md", "x")]);
+        let skills = load_all(&folder, None);
+        let info = skills.list.get("review").unwrap();
+        assert_eq!(&*info.description, "Revisa textos\n");
+        assert_eq!(
+            info.frontmatter.get(),
+            r#"{"name":"review","license":"Apache-2.0","description":"Revisa textos\n","metadata":{"z":1,"a":["x",2.5,null,true],"version":"1.10"}}"#
+        );
+        assert!(folder.log().is_empty(), "{:?}", folder.log());
+    }
+
+    #[test]
+    fn invalid_skills_are_left_out() {
+        for text in [
+            "no header",
+            "---\nname: review\n---\n",
+            "---\ndescription: x\n---\n",
+            "---\nname: other\ndescription: x\n---\n",
+            "---\nname: Review\ndescription: x\n---\n",
+            "---\nname: review\ndescription: ''\n---\n",
+            "---\nname: review\ndescription: 1\n---\n",
+            &main(&"x".repeat(1025)),
+        ] {
+            let ok = "---\nname: ok\ndescription: x\n---\n";
+            let folder = TestFolder::new(&[(MAIN, text), ("skills/ok/SKILL.md", ok)]);
+            let skills = load_all(&folder, None);
+            assert_eq!(skills.list.items().len(), 1, "{text:.60}");
+            assert_eq!(folder.log().len(), 1, "{text:.60}");
+        }
+        assert!(parse("review", &main(&"é".repeat(1024))).is_ok());
+        let folder = TestFolder::new(&[("skills/empty/x", "")]);
+        assert!(load_all(&folder, None).list.items().is_empty());
+        assert!(folder.log()[0].contains("no SKILL.md"));
+    }
+
+    #[test]
+    fn limits_of_the_extension() {
+        let folder = TestFolder::new(&[(MAIN, &main("x"))]);
+        for index in 0..FILES_MAX - 1 {
+            std::fs::write(folder.path().join(format!("skills/review/{index}")), "").unwrap();
+        }
+        assert_eq!(load_all(&folder, None).list.items().len(), 1);
+        folder.write("skills/review/one-more", "");
+        assert!(load_all(&folder, None).list.items().is_empty());
+        assert!(folder.log()[0].contains("512"));
+
+        let folder = TestFolder::new(&[(MAIN, &main("x"))]);
+        let large = std::fs::File::create(folder.path().join("skills/review/large")).unwrap();
+        large.set_len(BYTES_MAX).unwrap();
+        assert!(load_all(&folder, None).list.items().is_empty());
+        assert!(folder.log()[0].contains("16 MiB"));
+    }
+
+    #[test]
+    fn digests_cover_every_file_and_follow_changes() {
+        let folder = TestFolder::new(&[
+            (MAIN, &main("x")),
+            ("skills/review/references/a.md", "abc"),
+            ("skills/review/.hidden", "x"),
+        ]);
+        folder.write("skills/review/data.bin", vec![7; 3 * PART_MAX]);
+        folder.link("/etc/hosts", "skills/review/hosts");
+        let skills = load_all(&folder, None);
+        let first = digests(&folder, &skills, None);
+        assert_eq!(paths(&first), [SKILL_FILE, "data.bin", "references/a.md"]);
+        assert_eq!(
+            first.skill.files[2].digest.to_string(),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(first.skill.files[1].size, 3 * PART_MAX as u64);
+        assert!(first.is_current(&folder.open()).unwrap());
+
+        folder.write("skills/review/references/a.md", "abd");
+        assert!(!first.is_current(&folder.open()).unwrap());
+        assert_ne!(signature(&folder.open()).unwrap(), skills.signature());
+        let skills = load_all(&folder, Some(&skills));
+        let second = digests(&folder, &skills, Some(&first));
+        assert_ne!(second.skill.files[2].digest, first.skill.files[2].digest);
+        assert_eq!(second.skill.files[1], first.skill.files[1]);
+        assert_ne!(
+            second.stamp("references/a.md"),
+            first.stamp("references/a.md")
+        );
+        assert_eq!(second.stamp("none"), None);
+    }
+
+    #[test]
+    fn broken_skill_keeps_the_previous_version() {
+        let folder = TestFolder::new(&[(MAIN, &main("old")), ("skills/review/a", "1")]);
+        let first = load_all(&folder, None);
+        let first_digests = digests(&folder, &first, None);
+        folder.write(MAIN, "broken");
+        // Os cabeçalhos ainda são os antigos.
+        let result = load_digests(&folder.open(), "review", &first, None).unwrap();
+        assert!(matches!(result, DigestsResult::Outdated));
+        let second = load_all(&folder, Some(&first));
+        folder.write("skills/review/a", "2");
+        let third = load_all(&folder, Some(&second));
+        assert_eq!(&*third.list.get("review").unwrap().description, "old");
+        assert_eq!(folder.log().len(), 1);
+        assert_eq!(third.valid_stamp("review"), first.valid_stamp("review"));
+
+        let digests = digests(&folder, &third, Some(&first_digests));
+        assert_eq!(digests.skill.files[0], first_digests.skill.files[0]);
+        assert_ne!(digests.skill.files[1], first_digests.skill.files[1]);
+        assert!(digests.is_current(&folder.open()).unwrap());
+
+        std::fs::remove_dir_all(folder.path().join("skills/review")).unwrap();
+        let result = load_digests(&folder.open(), "review", &third, None).unwrap();
+        assert!(matches!(result, DigestsResult::Gone));
+        assert!(load_all(&folder, Some(&third)).list.items().is_empty());
+    }
+}

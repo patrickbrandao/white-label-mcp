@@ -1,0 +1,549 @@
+//! Acesso ao disco sem sair da pasta permitida.
+//!
+//! Um caminho é percorrido um item por vez, a partir de uma pasta já aberta, e
+//! cada item é aberto sem seguir links. O link é lido aqui, e o destino é
+//! percorrido do mesmo modo: não há intervalo entre conferir e abrir em que uma
+//! troca de arquivo por link leve para fora (TOCTOU). Só arquivos comuns são
+//! abertos; um FIFO ou dispositivo nunca é tocado.
+//!
+//! Tudo aqui bloqueia a thread. Quem chama usa as threads de disco.
+
+use std::{
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, Read},
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::Duration,
+};
+
+use rustix::{
+    fs::{self, AtFlags, FileType, Mode, OFlags},
+    io::Errno,
+};
+
+/// Links seguidos em um caminho, como no Linux.
+const LINKS_MAX: usize = 40;
+/// Níveis de pastas. Cada um mantém um descritor aberto durante a operação.
+const DEPTH_MAX: usize = 32;
+/// Tentativas quando algo muda durante a leitura.
+const TRIES: usize = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Por que um item do disco não pôde ser usado.
+#[derive(Debug)]
+pub enum DiskError {
+    /// Não existe.
+    Missing,
+    /// Existe, mas não deve ou não pode ser lido. Só muda se alguém mexer nele.
+    Refused(&'static str),
+    /// Falha passageira.
+    Failed(io::Error),
+}
+
+impl From<io::Error> for DiskError {
+    fn from(error: io::Error) -> Self {
+        match error.raw_os_error().map(Errno::from_raw_os_error) {
+            Some(errno) => errno.into(),
+            None => Self::Failed(error),
+        }
+    }
+}
+
+impl From<Errno> for DiskError {
+    fn from(errno: Errno) -> Self {
+        match errno {
+            Errno::NOENT | Errno::NOTDIR | Errno::NAMETOOLONG | Errno::ILSEQ | Errno::INVAL => {
+                Self::Missing
+            }
+            Errno::ACCESS | Errno::PERM => Self::Refused("permission denied"),
+            _ => Self::Failed(errno.into()),
+        }
+    }
+}
+
+/// Versão de um arquivo: se nada disto mudou, ele não é relido.
+///
+/// O instante de `changed` percebe a troca por outro arquivo de mesma data e
+/// tamanho. O número do inode fica de fora, porque alguns volumes de rede e do
+/// Docker para macOS e Windows não o mantêm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Stamp {
+    pub size: u64,
+    modified: i64,
+    changed: i64,
+}
+
+impl Stamp {
+    fn new(size: u64, modified: (i128, i128), changed: (i128, i128)) -> Self {
+        let nanos =
+            |(seconds, nanos)| i64::try_from(seconds * 1_000_000_000 + nanos).unwrap_or(i64::MAX);
+        Self {
+            size,
+            modified: nanos(modified),
+            changed: nanos(changed),
+        }
+    }
+
+    fn of_stat(stat: &fs::Stat) -> Self {
+        Self::new(
+            u64::try_from(stat.st_size).unwrap_or_default(),
+            (stat.st_mtime.into(), stat.st_mtime_nsec.into()),
+            (stat.st_ctime.into(), stat.st_ctime_nsec.into()),
+        )
+    }
+
+    fn of_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self::new(
+            metadata.size(),
+            (metadata.mtime().into(), metadata.mtime_nsec().into()),
+            (metadata.ctime().into(), metadata.ctime_nsec().into()),
+        )
+    }
+
+    /// Versão de um arquivo de fora da pasta montada, como o de um segredo.
+    pub fn of_path(path: &Path) -> Option<Self> {
+        path.metadata().ok().map(|it| Self::of_metadata(&it))
+    }
+
+    /// Mudou há menos de `age`? Um arquivo tão novo pode ainda estar sendo
+    /// escrito.
+    pub fn is_newer_than(&self, age: Duration) -> bool {
+        let modified = Duration::from_nanos(u64::try_from(self.modified).unwrap_or_default());
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|now| now.checked_sub(modified).is_some_and(|it| it < age))
+    }
+}
+
+/// Pastas abertas durante uma operação, para o modo `watch`.
+pub type Trace = Arc<Mutex<BTreeSet<PathBuf>>>;
+
+/// Pasta aberta. Clonar é barato.
+#[derive(Clone)]
+pub struct Dir(Arc<OpenDir>);
+
+struct OpenDir {
+    fd: Arc<OwnedFd>,
+    /// Caminho real, sem links.
+    path: PathBuf,
+    /// Pasta acima. `None` na pasta que serve de limite.
+    parent: Option<Dir>,
+    depth: usize,
+    /// Outro caminho pelo qual o limite é conhecido, para links absolutos.
+    alias: Option<Arc<Path>>,
+    trace: Option<Trace>,
+}
+
+/// O que há em um caminho.
+pub enum Found {
+    Dir(Dir),
+    File(FoundFile),
+}
+
+/// Arquivo comum encontrado, ainda fechado.
+pub struct FoundFile {
+    parent: Dir,
+    name: OsString,
+    pub stamp: Stamp,
+}
+
+/// Conteúdo lido de um arquivo.
+pub enum Content {
+    Whole(Vec<u8>, Stamp),
+    /// Passa do limite; nada foi lido.
+    TooLarge(Stamp),
+}
+
+impl Dir {
+    /// Abre a pasta que limita tudo o que for aberto a partir dela.
+    pub fn open(path: &Path, trace: Option<Trace>) -> io::Result<Self> {
+        let real = path.canonicalize()?;
+        let fd = fs::open(&real, DIR_FLAGS, Mode::empty())?;
+        let dir = Self(Arc::new(OpenDir {
+            fd: Arc::new(fd),
+            alias: (real != path && path.is_absolute()).then(|| path.into()),
+            path: real,
+            parent: None,
+            depth: 0,
+            trace,
+        }));
+        dir.record();
+        Ok(dir)
+    }
+
+    /// Caminho real da pasta.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// A mesma pasta como limite: nada acima dela é alcançado, nem por links.
+    pub fn confined(&self) -> Self {
+        Self(Arc::new(OpenDir {
+            fd: Arc::clone(&self.0.fd),
+            path: self.0.path.clone(),
+            parent: None,
+            depth: 0,
+            alias: None,
+            trace: self.0.trace.clone(),
+        }))
+    }
+
+    /// Acha o que houver em `path`, relativo a esta pasta, seguindo links que
+    /// não saiam do limite.
+    pub fn find(&self, path: impl AsRef<Path>) -> Result<Found, DiskError> {
+        let mut attempt = 1;
+        loop {
+            let mut links = 0;
+            match self.walk(path.as_ref(), &mut links) {
+                // Um ConfigMap do Kubernetes troca o link `..data` e apaga a
+                // pasta anterior: o destino pode sumir no meio do caminho.
+                Err(DiskError::Missing) if links > 0 && attempt < TRIES => attempt += 1,
+                result => return result,
+            }
+        }
+    }
+
+    pub fn find_dir(&self, path: impl AsRef<Path>) -> Result<Self, DiskError> {
+        match self.find(path)? {
+            Found::Dir(dir) => Ok(dir),
+            Found::File(_) => Err(DiskError::Missing),
+        }
+    }
+
+    pub fn find_file(&self, path: impl AsRef<Path>) -> Result<FoundFile, DiskError> {
+        match self.find(path)? {
+            Found::File(file) => Ok(file),
+            Found::Dir(_) => Err(DiskError::Refused("not a regular file")),
+        }
+    }
+
+    fn walk(&self, path: &Path, links: &mut usize) -> Result<Found, DiskError> {
+        const OUTSIDE: DiskError = DiskError::Refused("the link leaves the allowed folder");
+        // O próximo item fica no fim.
+        let mut pending = Vec::new();
+        push_parts(&mut pending, path);
+        let mut current = self.clone();
+        while let Some(name) = pending.pop() {
+            if name == ".." {
+                current = current.0.parent.clone().ok_or(OUTSIDE)?;
+                continue;
+            }
+            let stat = fs::statat(&current.0.fd, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Symlink => {
+                    *links += 1;
+                    if *links > LINKS_MAX {
+                        return Err(DiskError::Refused("too many links"));
+                    }
+                    let target = fs::readlinkat(&current.0.fd, &name, Vec::new())?;
+                    let target = Path::new(OsStr::from_bytes(target.as_bytes()));
+                    if target.is_absolute() {
+                        while let Some(parent) = current.0.parent.clone() {
+                            current = parent;
+                        }
+                        let alias = current.0.alias.as_deref();
+                        let inside = [Some(current.path()), alias]
+                            .into_iter()
+                            .flatten()
+                            .find_map(|base| target.strip_prefix(base).ok())
+                            .ok_or(OUTSIDE)?;
+                        push_parts(&mut pending, inside);
+                    } else {
+                        push_parts(&mut pending, target);
+                    }
+                }
+                FileType::Directory => current = current.child(&name)?,
+                _ if !pending.is_empty() => return Err(DiskError::Missing),
+                FileType::RegularFile => {
+                    return Ok(Found::File(FoundFile {
+                        stamp: Stamp::of_stat(&stat),
+                        parent: current,
+                        name,
+                    }));
+                }
+                _ => return Err(DiskError::Refused("not a regular file")),
+            }
+        }
+        Ok(Found::Dir(current))
+    }
+
+    fn child(&self, name: &OsStr) -> Result<Self, DiskError> {
+        if self.0.depth == DEPTH_MAX {
+            return Err(DiskError::Refused("too many nested folders"));
+        }
+        let fd = fs::openat(&self.0.fd, name, DIR_FLAGS, Mode::empty()).map_err(changed)?;
+        let dir = Self(Arc::new(OpenDir {
+            fd: Arc::new(fd),
+            path: self.0.path.join(name),
+            parent: Some(self.clone()),
+            depth: self.0.depth + 1,
+            alias: None,
+            trace: self.0.trace.clone(),
+        }));
+        dir.record();
+        Ok(dir)
+    }
+
+    fn record(&self) {
+        if let Some(trace) = &self.0.trace {
+            let mut dirs = trace.lock().unwrap_or_else(PoisonError::into_inner);
+            dirs.insert(self.0.path.clone());
+        }
+    }
+
+    /// Nomes dos itens, em ordem, sem os iniciados por ponto (003 RF-03). Falha
+    /// se passarem de `max`, antes de guardar os demais.
+    pub fn names(&self, max: usize) -> Result<Vec<OsString>, DiskError> {
+        let mut names = Vec::new();
+        for entry in fs::Dir::read_from(&self.0.fd)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name.starts_with(b".") {
+                continue;
+            }
+            if names.len() == max {
+                return Err(DiskError::Refused(TOO_MANY));
+            }
+            names.push(OsStr::from_bytes(name).to_owned());
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+}
+
+/// Motivo da recusa de uma pasta com itens demais.
+pub const TOO_MANY: &str = "too many files";
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+// `NONBLOCK`: se o arquivo virar um FIFO depois de conferido, abri-lo não
+// espera por um escritor.
+const FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::NOCTTY)
+    .union(OFlags::CLOEXEC);
+
+fn push_parts(pending: &mut Vec<OsString>, path: &Path) {
+    let parts = path.components().rev().filter_map(|part| match part {
+        Component::Normal(name) => Some(name.to_owned()),
+        Component::ParentDir => Some("..".into()),
+        _ => None,
+    });
+    pending.extend(parts);
+}
+
+/// O item deixou de ser o que era quando foi conferido.
+fn changed(errno: Errno) -> DiskError {
+    match errno {
+        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => DiskError::Failed(errno.into()),
+        _ => errno.into(),
+    }
+}
+
+impl FoundFile {
+    /// Abre o arquivo e confere, no descritor, se é comum.
+    pub fn open(&self) -> Result<(File, Stamp), DiskError> {
+        let fd = fs::openat(&self.parent.0.fd, &self.name, FILE_FLAGS, Mode::empty());
+        let file = File::from(fd.map_err(changed)?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(DiskError::Refused("not a regular file"));
+        }
+        Ok((file, Stamp::of_metadata(&metadata)))
+    }
+
+    /// Lê o arquivo inteiro, se couber em `max` bytes.
+    pub fn read(&self, max: u64) -> Result<Content, DiskError> {
+        let mut attempt = 1;
+        loop {
+            let (file, stamp) = self.open()?;
+            if stamp.size > max {
+                return Ok(Content::TooLarge(stamp));
+            }
+            let mut bytes = Vec::with_capacity(usize::try_from(stamp.size).unwrap_or_default());
+            (&file).take(max + 1).read_to_end(&mut bytes)?;
+            let after = Stamp::of_metadata(&file.metadata()?);
+            let stable = after == stamp && bytes.len() as u64 == stamp.size;
+            if stable || attempt == TRIES {
+                // Em mudança constante, vale a versão anterior à leitura: a
+                // próxima checagem a verá como diferente.
+                return Ok(if bytes.len() as u64 > max {
+                    Content::TooLarge(stamp)
+                } else {
+                    Content::Whole(bytes, stamp)
+                });
+            }
+            attempt += 1;
+            thread::sleep(RETRY_DELAY);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::fs::symlink, sync::mpsc, time::Instant};
+
+    use rustix::fs::{CWD, FileType};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn tree(files: &[(&str, &str)]) -> (TempDir, Dir) {
+        let root = TempDir::new().unwrap();
+        for (path, text) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let dir = Dir::open(root.path(), None).unwrap();
+        (root, dir)
+    }
+
+    fn text(dir: &Dir, path: &str) -> Result<String, DiskError> {
+        match dir.find_file(path)?.read(1024)? {
+            Content::Whole(bytes, _) => Ok(String::from_utf8(bytes).unwrap()),
+            Content::TooLarge(_) => panic!("too large"),
+        }
+    }
+
+    fn is_refused<T>(result: Result<T, DiskError>) -> bool {
+        matches!(result, Err(DiskError::Refused(_)))
+    }
+
+    #[test]
+    fn links_are_followed_only_inside_the_limit() {
+        let (outside, _) = tree(&[("secret", "s")]);
+        let (root, dir) = tree(&[("a/file", "x"), ("b/other", "y")]);
+        let link = |target: &Path, name: &str| symlink(target, root.path().join(name)).unwrap();
+        link(Path::new("a/file"), "relative");
+        link(Path::new("../b/other"), "a/up");
+        link(&root.path().join("a/file"), "absolute");
+        link(&dir.path().join("a"), "folder");
+        link(&outside.path().join("secret"), "out");
+        link(outside.path(), "outdir");
+        link(Path::new("../../../../../../../../etc/passwd"), "climb");
+        link(Path::new("loop"), "loop");
+        link(Path::new("nothing"), "dangling");
+
+        assert_eq!(text(&dir, "relative").unwrap(), "x");
+        assert_eq!(text(&dir, "a/up").unwrap(), "y");
+        assert_eq!(text(&dir, "absolute").unwrap(), "x");
+        assert_eq!(text(&dir, "folder/file").unwrap(), "x");
+        for path in ["out", "outdir/secret", "climb", "loop", "../x"] {
+            assert!(is_refused(text(&dir, path)), "{path}");
+        }
+        for path in ["dangling", "none", "a/file/x"] {
+            assert!(
+                matches!(text(&dir, path), Err(DiskError::Missing)),
+                "{path}"
+            );
+        }
+        // Com `a` como limite, `b` fica fora de alcance.
+        let confined = dir.find_dir("a").unwrap().confined();
+        assert_eq!(text(&confined, "file").unwrap(), "x");
+        assert!(is_refused(text(&confined, "up")));
+    }
+
+    #[test]
+    fn swapping_a_file_for_a_link_never_leads_outside() {
+        let (outside, _) = tree(&[("secret", "secret")]);
+        let (root, dir) = tree(&[("file", "public")]);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let swapper = {
+            let (path, target) = (root.path().to_owned(), outside.path().join("secret"));
+            thread::spawn(move || {
+                while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    symlink(&target, path.join("new")).unwrap();
+                    std::fs::rename(path.join("new"), path.join("file")).unwrap();
+                    std::fs::write(path.join("new"), "public").unwrap();
+                    std::fs::rename(path.join("new"), path.join("file")).unwrap();
+                }
+            })
+        };
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(300) {
+            if let Ok(text) = text(&dir, "file") {
+                assert_eq!(text, "public");
+            }
+        }
+        stop.send(()).unwrap();
+        swapper.join().unwrap();
+    }
+
+    #[test]
+    fn special_files_are_refused_without_blocking() {
+        let (root, dir) = tree(&[]);
+        let fifo = root.path().join("fifo");
+        // `mkfifoat` não existe em todas as plataformas do rustix.
+        #[cfg(target_os = "linux")]
+        fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR, 0).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (CWD, FileType::Fifo);
+            let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(status.unwrap().success());
+        }
+        assert!(is_refused(dir.find("fifo")));
+        // Mesmo que a troca ocorra depois de conferido.
+        let file = FoundFile {
+            parent: dir.clone(),
+            name: "fifo".into(),
+            stamp: Stamp::new(0, (0, 0), (0, 0)),
+        };
+        assert!(is_refused(file.open()));
+    }
+
+    #[test]
+    fn names_are_sorted_limited_and_without_hidden_items() {
+        let (_root, dir) = tree(&[("b", ""), ("a/x", ""), (".hidden", ""), ("c", "")]);
+        assert_eq!(dir.names(3).unwrap(), ["a", "b", "c"]);
+        assert!(is_refused(dir.names(2)));
+    }
+
+    #[test]
+    fn large_files_are_not_read_and_a_swap_changes_the_stamp() {
+        let (root, dir) = tree(&[("file", "12345")]);
+        let file = dir.find_file("file").unwrap();
+        assert!(matches!(file.read(4).unwrap(), Content::TooLarge(_)));
+        assert!(matches!(file.read(5).unwrap(), Content::Whole(..)));
+
+        // Outro arquivo, com o mesmo tamanho e a mesma data de modificação.
+        let modified = root.path().join("file").metadata().unwrap().modified();
+        thread::sleep(Duration::from_millis(20));
+        let new = File::create(root.path().join("new")).unwrap();
+        std::io::Write::write_all(&mut &new, b"54321").unwrap();
+        new.set_modified(modified.unwrap()).unwrap();
+        std::fs::rename(root.path().join("new"), root.path().join("file")).unwrap();
+        assert_ne!(dir.find_file("file").unwrap().stamp, file.stamp);
+    }
+
+    #[test]
+    fn trace_has_every_folder_visited_by_its_real_path() {
+        let (root, _) = tree(&[("real/deep/file", "x")]);
+        symlink("real", root.path().join("link")).unwrap();
+        let trace = Trace::default();
+        let dir = Dir::open(root.path(), Some(Arc::clone(&trace))).unwrap();
+        text(&dir, "link/deep/file").unwrap();
+        let base = dir.path();
+        let expected = [base.to_owned(), base.join("real"), base.join("real/deep")];
+        assert_eq!(*trace.lock().unwrap(), BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn deep_folders_are_refused() {
+        let path = vec!["d"; DEPTH_MAX + 1].join("/");
+        let (_root, dir) = tree(&[(&format!("{path}/f"), "")]);
+        assert!(is_refused(dir.find(&path)));
+        assert!(dir.find(&path[2..]).is_ok());
+    }
+}

@@ -1,0 +1,578 @@
+//! Pasta montada: escolha do modo, descoberta dos servidores MCP e abertura da
+//! pasta de cada um.
+
+use std::{
+    ffi::OsString,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use super::{
+    disk::{Content, Dir, DiskError, Found, Stamp, Trace},
+    model::Limits,
+    node::{self, Format, Node},
+    report::{Journal, Reports},
+};
+use crate::{
+    config::{Config, Mode},
+    observability::log,
+};
+
+/// Nome do servidor único, sem `name` em `server.json/yaml`.
+const DEFAULT_NAME: &str = "white-label-mcp";
+/// Nomes que são rotas do modo único ou do processo (003 RF-10).
+const RESERVED_NAMES: [&str; 5] = ["mcp", "sse", "messages", "healthz", "metrics"];
+/// Itens de um servidor MCP que decidem o modo (003 RF-07).
+const MODE_FILES: [&str; 3] = ["INSTRUCTIONS.md", "tools.json", "tools.yaml"];
+const MODE_DIRS: [&str; 4] = ["tools", "skills", "prompts", "resources"];
+/// Menor teto de itens por pasta, para caches muito pequenos.
+const ITEMS_MIN: usize = 1024;
+
+/// O que vale para todos os servidores MCP do container.
+pub struct Site {
+    root: PathBuf,
+    pub multi: bool,
+    pub max_file: u64,
+    /// Itens de uma lista. Acima disso ela não caberia no cache.
+    pub max_items: usize,
+    pub limits: Limits,
+    pub skill_tools: bool,
+    /// Há token global? Só para o aviso de acesso aberto.
+    pub global_token: bool,
+    pub reports: Reports,
+    /// Variável de ambiente do processo.
+    pub variable: fn(&str) -> Option<OsString>,
+}
+
+impl Site {
+    /// Escolhe o modo pelos nomes que existem na pasta montada, sem ler nenhum
+    /// arquivo, e o registra no log.
+    pub fn new(config: &Config) -> io::Result<Self> {
+        let context = |error: io::Error| {
+            let path = config.root.display();
+            io::Error::new(
+                error.kind(),
+                format!("WLM_ROOT: cannot read {path}: {error}"),
+            )
+        };
+        let root = config.root.canonicalize().map_err(context)?;
+        let dir = Dir::open(&root, None).map_err(context)?;
+        let (multi, reason) = match config.mode {
+            Mode::Single => (false, "WLM_MODE"),
+            Mode::Multi => (true, "WLM_MODE"),
+            Mode::Auto => detect_mode(&dir),
+        };
+        log::info("mode")
+            .field("mode", if multi { "multi" } else { "single" })
+            .field("reason", reason)
+            .emit();
+        let site = Self {
+            root,
+            multi,
+            max_file: config.cache_max_file,
+            max_items: usize::try_from(config.cache_max_bytes / 512)
+                .unwrap_or(usize::MAX)
+                .max(ITEMS_MIN),
+            limits: Limits {
+                tool_timeout: config.tool_timeout,
+                tool_max_output: config.tool_max_output,
+            },
+            skill_tools: config.skill_tools,
+            global_token: config.token.is_some(),
+            reports: Reports::default(),
+            variable: |name| std::env::var_os(name),
+        };
+        if multi {
+            // Só para os avisos: as pastas são procuradas quando pedidas.
+            let _ = site.server_names(&dir);
+        }
+        Ok(site)
+    }
+
+    /// Abre a pasta de um servidor MCP. O nome é vazio no modo único. `label` é
+    /// o campo `server` do log.
+    pub fn open(
+        self: &Arc<Self>,
+        name: &str,
+        label: &Arc<str>,
+        trace: Option<Trace>,
+    ) -> Result<Folder, DiskError> {
+        let root = Dir::open(&self.root, trace)?;
+        let dir = if self.multi {
+            root.find_dir(name)?
+        } else {
+            root.clone()
+        };
+        Ok(Folder {
+            site: Arc::clone(self),
+            root,
+            dir,
+            name: name.into(),
+            label: Arc::clone(label),
+        })
+    }
+
+    /// Nomes das pastas que são servidores MCP, no modo vários. Avisa das que
+    /// têm nome inválido (003 RF-10).
+    pub fn server_names(&self, root: &Dir) -> Result<Vec<String>, DiskError> {
+        let journal = Journal::new(&self.reports, "");
+        let mut servers = Vec::new();
+        for name in root.names(self.max_items)? {
+            if !matches!(root.find(&name), Ok(Found::Dir(_))) {
+                continue;
+            }
+            match name.to_str() {
+                Some(name) if is_server_name(name) => servers.push(name.to_owned()),
+                _ => journal.warn(
+                    "server_ignored",
+                    &name.to_string_lossy(),
+                    None,
+                    "the folder name is invalid or reserved",
+                ),
+            }
+        }
+        Ok(servers)
+    }
+}
+
+/// Nome de pasta aceito no modo vários (003 RF-10).
+pub fn is_server_name(text: &str) -> bool {
+    (1..=63).contains(&text.len())
+        && text.as_bytes()[0].is_ascii_alphanumeric()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && !RESERVED_NAMES.contains(&text)
+}
+
+fn detect_mode(root: &Dir) -> (bool, &'static str) {
+    if has_server_items(root) {
+        return (false, "the root folder has server files");
+    }
+    let names = root.names(usize::MAX).unwrap_or_default();
+    let has_server = names
+        .iter()
+        .filter(|name| name.to_str().is_some_and(is_server_name))
+        .any(|name| root.find_dir(name).is_ok_and(|dir| has_server_items(&dir)));
+    if has_server {
+        (true, "a subfolder has server files")
+    } else {
+        (false, "no folder has server files")
+    }
+}
+
+fn has_server_items(dir: &Dir) -> bool {
+    MODE_FILES
+        .iter()
+        .any(|name| matches!(dir.find(name), Ok(Found::File(_))))
+        || MODE_DIRS.iter().any(|name| dir.find_dir(name).is_ok())
+}
+
+/// Pasta aberta de um servidor MCP, durante uma operação.
+pub struct Folder {
+    pub site: Arc<Site>,
+    root: Dir,
+    dir: Dir,
+    name: Box<str>,
+    label: Arc<str>,
+}
+
+/// Arquivo achado em uma varredura, ainda não lido.
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// Caminho relativo à pasta do servidor MCP.
+    pub file: String,
+    pub format: Format,
+    /// Versão do arquivo, ou por que ele não pode ser lido.
+    pub stamp: Result<Stamp, &'static str>,
+}
+
+impl Item {
+    pub fn version(&self) -> Option<Stamp> {
+        self.stamp.ok()
+    }
+}
+
+impl Folder {
+    /// Nome do servidor MCP quando o arquivo dele não o define.
+    pub fn default_name(&self) -> &str {
+        if self.site.multi {
+            &self.name
+        } else {
+            DEFAULT_NAME
+        }
+    }
+
+    /// Pasta real do servidor MCP.
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn journal(&self) -> Journal<'_> {
+        Journal::new(&self.site.reports, &self.label)
+    }
+
+    pub fn root(&self) -> &Dir {
+        &self.root
+    }
+
+    /// Subpasta de conteúdo cujos caminhos vêm do cliente (`resources` e
+    /// `skills`). Nada fora dela é alcançado por meio dela, nem por links.
+    pub fn content(&self, name: &str) -> Result<Dir, DiskError> {
+        Ok(self.dir.confined().find_dir(name)?.confined())
+    }
+
+    /// Acha um arquivo de definição. `None` se não existir.
+    pub fn item(&self, file: &str, format: Format) -> Result<Option<Item>, DiskError> {
+        let stamp = match self.dir.find_file(file) {
+            Ok(found) => Ok(found.stamp),
+            Err(DiskError::Missing) => return Ok(None),
+            Err(DiskError::Refused(reason)) => Err(reason),
+            Err(error) => return Err(self.failed(file, error)),
+        };
+        let file = file.to_owned();
+        Ok(Some(Item {
+            file,
+            format,
+            stamp,
+        }))
+    }
+
+    /// Acha `<stem>.json` ou `<stem>.yaml`. O JSON vale mesmo que seja inválido
+    /// (003 RF-01).
+    pub fn definition(&self, stem: &str) -> Result<Option<Item>, DiskError> {
+        self.warn_yml(&format!("{stem}.yml"))?;
+        let json = self.item(&format!("{stem}.json"), Format::Json)?;
+        let yaml = self.item(&format!("{stem}.yaml"), Format::Yaml)?;
+        if let (Some(_), Some(yaml)) = (&json, &yaml) {
+            let reason = "there is a JSON file with the same name";
+            self.journal()
+                .warn("yaml_ignored", &yaml.file, yaml.version(), reason);
+        }
+        Ok(json.or(yaml))
+    }
+
+    fn warn_yml(&self, file: &str) -> Result<(), DiskError> {
+        if let Some(item) = self.item(file, Format::Yaml)? {
+            let reason = "the extension must be .yaml";
+            self.journal()
+                .warn("yml_ignored", file, item.version(), reason);
+        }
+        Ok(())
+    }
+
+    /// Acha as definições de uma pasta, um item por nome, em ordem.
+    pub fn definitions(&self, folder: &str) -> Result<Vec<(String, Item)>, DiskError> {
+        let mut stems: Vec<String> = Vec::new();
+        for name in self.file_names(folder)? {
+            let stem = [".json", ".yaml", ".yml"]
+                .iter()
+                .find_map(|suffix| name.strip_suffix(suffix));
+            if let Some(stem) = stem {
+                stems.push(stem.to_owned());
+            }
+        }
+        stems.sort_unstable();
+        stems.dedup();
+        let mut items = Vec::new();
+        for stem in stems {
+            if let Some(item) = self.definition(&format!("{folder}/{stem}"))? {
+                items.push((stem, item));
+            }
+        }
+        Ok(items)
+    }
+
+    /// Nomes em uma pasta de definições. Vazio se ela não existir.
+    pub fn file_names(&self, folder: &str) -> Result<Vec<String>, DiskError> {
+        let names = self
+            .dir
+            .find_dir(folder)
+            .and_then(|dir| dir.names(self.site.max_items));
+        let names = match names {
+            Ok(names) => names,
+            Err(DiskError::Failed(error)) => {
+                return Err(self.failed(folder, DiskError::Failed(error)));
+            }
+            Err(error) => {
+                self.journal().disk(folder, None, &error);
+                return Ok(Vec::new());
+            }
+        };
+        let texts = names.into_iter().filter_map(|name| {
+            let text = name.to_str().map(str::to_owned);
+            if text.is_none() {
+                let file = format!("{folder}/{}", name.to_string_lossy());
+                self.journal().invalid(&file, None, "the name is not UTF-8");
+            }
+            text
+        });
+        Ok(texts.collect())
+    }
+
+    /// Lê um arquivo de definição como texto. O erro interno é o motivo para o
+    /// item ficar fora do ar, com a versão lida.
+    pub fn read_text(&self, item: &Item) -> Result<TextResult, DiskError> {
+        let invalid = |stamp, reason: String| Ok(Err((stamp, reason)));
+        if let Err(reason) = item.stamp {
+            return invalid(None, reason.to_owned());
+        }
+        let content = self
+            .dir
+            .find_file(&item.file)
+            .and_then(|file| file.read(self.site.max_file));
+        match content {
+            Ok(Content::Whole(bytes, stamp)) => match String::from_utf8(bytes) {
+                Ok(mut text) => {
+                    if text.starts_with('\u{feff}') {
+                        text.remove(0);
+                    }
+                    Ok(Ok((text, stamp)))
+                }
+                Err(_) => invalid(Some(stamp), "the file is not UTF-8 text".to_owned()),
+            },
+            Ok(Content::TooLarge(stamp)) => invalid(
+                Some(stamp),
+                "the file is larger than WLM_CACHE_MAX_FILE".to_owned(),
+            ),
+            Err(DiskError::Refused(reason)) => invalid(None, reason.to_owned()),
+            Err(error) => Err(self.failed(&item.file, error)),
+        }
+    }
+
+    /// Lê e interpreta um arquivo JSON ou YAML.
+    pub fn read_node(&self, item: &Item) -> Result<NodeResult, DiskError> {
+        Ok(self.read_text(item)?.and_then(|(text, stamp)| {
+            let node = node::parse(item.format, &text);
+            node.map(|node| (node, stamp))
+                .map_err(|reason| (Some(stamp), reason))
+        }))
+    }
+
+    /// Registra a falha passageira e a devolve.
+    pub fn failed(&self, file: &str, error: DiskError) -> DiskError {
+        self.journal().disk(file, None, &error);
+        error
+    }
+}
+
+/// Motivo de um item estar fora do ar e a versão do arquivo.
+pub type Invalid = (Option<Stamp>, String);
+type TextResult = Result<(String, Stamp), Invalid>;
+type NodeResult = Result<(Node, Stamp), Invalid>;
+
+/// Resumo de tudo o que uma varredura viu. Muda se algum arquivo mudar.
+pub fn signature(seen: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    seen.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// [`signature`] de itens achados.
+pub fn items_signature<'a>(items: impl IntoIterator<Item = &'a Item>) -> u64 {
+    let seen: Vec<_> = items.into_iter().map(|it| (&it.file, it.stamp)).collect();
+    signature(seen)
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! Pasta de conteúdo temporária, para os testes de `content` e `cache`.
+
+    use std::{fs, os::unix::fs::symlink, time::Duration};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    pub struct TestFolder {
+        root: TempDir,
+        pub site: Arc<Site>,
+        name: &'static str,
+    }
+
+    pub fn config(root: &Path, variables: &[(&str, &str)]) -> Config {
+        Config::from_lookup(|name| {
+            if name == "WLM_ROOT" {
+                return Some(root.into());
+            }
+            let found = variables.iter().find(|(variable, _)| *variable == name);
+            found.map(|(_, value)| value.into())
+        })
+        .unwrap()
+    }
+
+    pub fn write(root: &Path, path: &str, bytes: impl AsRef<[u8]>) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let partial = path.with_file_name(".partial");
+        fs::write(&partial, bytes).unwrap();
+        fs::rename(partial, path).unwrap();
+    }
+
+    impl TestFolder {
+        pub fn new(files: &[(&str, &str)]) -> Self {
+            Self::with(files, &[("WLM_MODE", "single")])
+        }
+
+        pub fn with(files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
+            let root = TempDir::new().unwrap();
+            for (path, text) in files {
+                write(root.path(), path, text);
+            }
+            let site = Arc::new(Site::new(&config(root.path(), variables)).unwrap());
+            Self {
+                root,
+                site,
+                name: "",
+            }
+        }
+
+        pub fn named(mut self, name: &'static str) -> Self {
+            self.name = name;
+            self
+        }
+
+        pub fn path(&self) -> &Path {
+            self.root.path()
+        }
+
+        pub fn open(&self) -> Folder {
+            self.site
+                .open(self.name, &"test".into(), None)
+                .ok()
+                .unwrap()
+        }
+
+        pub fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
+            // Mesmo em sistemas com relógio de baixa resolução, outra versão.
+            std::thread::sleep(Duration::from_millis(5));
+            write(self.path(), path, bytes);
+        }
+
+        pub fn link(&self, target: impl AsRef<Path>, path: &str) {
+            let path = self.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(target, path).unwrap();
+        }
+
+        /// Avisos registrados desde a última chamada.
+        pub fn log(&self) -> Vec<String> {
+            std::mem::take(&mut self.site.reports.emitted.lock().unwrap())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::*, *};
+
+    fn mode(files: &[(&str, &str)]) -> bool {
+        TestFolder::with(files, &[]).site.multi
+    }
+
+    #[test]
+    fn mode_is_chosen_by_the_names_in_the_folder() {
+        // Ramo 1: cada item na raiz, mesmo com servidores em subpastas.
+        for item in [
+            "INSTRUCTIONS.md",
+            "tools.json",
+            "tools.yaml",
+            "tools/x",
+            "skills/x",
+            "prompts/x",
+            "resources/x",
+        ] {
+            assert!(!mode(&[(item, ""), ("acme/INSTRUCTIONS.md", "")]), "{item}");
+        }
+        // Ramo 2.
+        for item in ["acme/INSTRUCTIONS.md", "acme/tools.json", "acme/prompts/x"] {
+            assert!(mode(&[(item, "")]), "{item}");
+        }
+        assert!(mode(&[("server.yaml", ""), ("acme/tools/x", "")]));
+        // Ramo 3.
+        assert!(!mode(&[]));
+        assert!(!mode(&[("acme/readme.txt", ""), ("notes", "")]));
+        // Nem ocultos, nem nomes inválidos, nem arquivo no lugar de pasta.
+        assert!(!mode(&[(".acme/tools.json", ""), ("mcp/tools.json", "")]));
+        assert!(!mode(&[("acme/tools", "")]));
+    }
+
+    #[test]
+    fn variable_decides_the_mode() {
+        let files = [("tools.json", ""), ("acme/tools.json", "")];
+        assert!(
+            TestFolder::with(&files, &[("WLM_MODE", "multi")])
+                .site
+                .multi
+        );
+        assert!(
+            !TestFolder::with(&files[1..], &[("WLM_MODE", "single")])
+                .site
+                .multi
+        );
+        let missing = config(Path::new("/nonexistent/wlm"), &[]);
+        let error = Site::new(&missing).err().unwrap().to_string();
+        assert!(error.contains("/nonexistent/wlm"), "{error}");
+    }
+
+    #[test]
+    fn server_names_follow_the_spec() {
+        for name in ["a", "Acme_1.2-x", "0", &"a".repeat(63)] {
+            assert!(is_server_name(name), "{name}");
+        }
+        let long = "a".repeat(64);
+        for name in ["", ".a", "-a", "a b", "á", "a/b", &long]
+            .iter()
+            .chain(&RESERVED_NAMES)
+        {
+            assert!(!is_server_name(name), "{name}");
+        }
+        let files = [("ok/x", ""), ("bad name/x", ""), ("sse/x", ""), ("f", "")];
+        let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]);
+        let log = folder.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log.iter().all(|line| line.starts_with("server_ignored")));
+        let root = Dir::open(folder.path(), None).unwrap();
+        assert_eq!(folder.site.server_names(&root).unwrap(), ["ok"]);
+        assert!(folder.log().is_empty());
+    }
+
+    #[test]
+    fn json_wins_and_yml_is_ignored_with_one_warning() {
+        let folder = TestFolder::new(&[("a.json", "{"), ("a.yaml", "x: 1"), ("a.yml", "")]);
+        for _ in 0..2 {
+            let item = folder.open().definition("a").unwrap().unwrap();
+            assert_eq!(item.file, "a.json");
+            assert!(folder.open().read_node(&item).unwrap().is_err());
+        }
+        let log = folder.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].starts_with("yml_ignored a.yml"));
+        assert!(log[1].starts_with("yaml_ignored a.yaml"));
+
+        let folder = TestFolder::new(&[("a.yml", "")]);
+        assert!(folder.open().definition("a").unwrap().is_none());
+    }
+
+    #[test]
+    fn definition_files_are_checked_before_use() {
+        let folder = TestFolder::with(
+            &[("large", &"x".repeat(1025)), ("bom", "\u{feff}x")],
+            &[("WLM_MODE", "single"), ("WLM_CACHE_MAX_FILE", "1KiB")],
+        );
+        folder.write("binary", [0xff, 0xfe]);
+        folder.link("/etc/hosts", "outside");
+        let read = |file: &str| {
+            let open = folder.open();
+            let item = open.item(file, Format::Yaml).unwrap().unwrap();
+            open.read_text(&item).unwrap()
+        };
+        assert!(read("large").unwrap_err().1.contains("WLM_CACHE_MAX_FILE"));
+        assert!(read("binary").unwrap_err().1.contains("UTF-8"));
+        assert!(read("outside").unwrap_err().1.contains("link"));
+        assert_eq!(read("bom").unwrap().0, "x");
+        assert!(folder.open().item("none", Format::Yaml).unwrap().is_none());
+    }
+}

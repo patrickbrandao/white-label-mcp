@@ -1,0 +1,319 @@
+//! Instruções e prompts, em Markdown.
+
+use std::sync::Arc;
+
+use super::{
+    disk::{DiskError, Stamp},
+    markdown,
+    model::{List, Prompt, PromptArgument, PromptInfo, Template, is_item_name},
+    node::{Fields, Format, Node},
+    site::{Folder, Item, items_signature},
+};
+
+const INSTRUCTIONS: &str = "INSTRUCTIONS.md";
+const FOLDER: &str = "prompts";
+const SUFFIX: &str = ".md";
+
+/// Texto de `INSTRUCTIONS.md`.
+#[derive(Debug)]
+pub struct Instructions {
+    pub text: Option<Arc<str>>,
+    signature: u64,
+}
+
+pub fn load_instructions(
+    folder: &Folder,
+    previous: Option<&Instructions>,
+) -> Result<Instructions, DiskError> {
+    let item = instructions_item(folder)?;
+    let text = match &item {
+        None => None,
+        Some(item) => match folder.read_text(item)? {
+            Ok((text, _)) => Some(text.into()),
+            Err((stamp, reason)) => {
+                folder.journal().invalid(&item.file, stamp, &reason);
+                previous.and_then(|it| it.text.clone())
+            }
+        },
+    };
+    let signature = items_signature(&item);
+    Ok(Instructions { text, signature })
+}
+
+impl Instructions {
+    pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
+        Ok(items_signature(&instructions_item(folder)?) == self.signature)
+    }
+}
+
+fn instructions_item(folder: &Folder) -> Result<Option<Item>, DiskError> {
+    folder.item(INSTRUCTIONS, Format::Yaml)
+}
+
+/// Lista de prompts, sem os corpos, com o que evita reler o que não mudou.
+#[derive(Debug)]
+pub struct Prompts {
+    pub list: Arc<List<PromptInfo>>,
+    pub(super) pieces: Box<[Piece]>,
+    signature: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct Piece {
+    name: Box<str>,
+    stamp: Option<Stamp>,
+    info: Option<Arc<PromptInfo>>,
+}
+
+fn scan(folder: &Folder) -> Result<Vec<(String, Item)>, DiskError> {
+    let mut items = Vec::new();
+    for file in folder.file_names(FOLDER)? {
+        let Some(name) = file.strip_suffix(SUFFIX) else {
+            continue;
+        };
+        if let Some(item) = folder.item(&format!("{FOLDER}/{file}"), Format::Yaml)? {
+            items.push((name.to_owned(), item));
+        }
+    }
+    Ok(items)
+}
+
+fn scan_signature(items: &[(String, Item)]) -> u64 {
+    items_signature(items.iter().map(|(_, item)| item))
+}
+
+/// Resumo dos arquivos de prompts como estão no disco.
+pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
+    Ok(scan_signature(&scan(folder)?))
+}
+
+/// Lê o que mudou desde `previous`. O corpo é validado e descartado.
+pub fn load(folder: &Folder, previous: Option<&Prompts>) -> Result<Prompts, DiskError> {
+    let items = scan(folder)?;
+    let mut pieces = Vec::with_capacity(items.len());
+    for (name, item) in &items {
+        let old = previous.map_or(&[][..], |it| &it.pieces);
+        let old = old.iter().find(|piece| *piece.name == **name);
+        let kept = old.and_then(|it| it.info.clone());
+        let (stamp, info) = match old {
+            Some(old) if old.stamp.is_some() && old.stamp == item.version() => (old.stamp, kept),
+            _ => match read(folder, name, item)? {
+                Ok((prompt, stamp)) => (Some(stamp), Some(Arc::clone(prompt.info()))),
+                Err(stamp) => (stamp, kept),
+            },
+        };
+        let name = name.as_str().into();
+        pieces.push(Piece { name, stamp, info });
+    }
+    let infos = pieces.iter().filter_map(|piece| piece.info.clone());
+    Ok(Prompts {
+        list: Arc::new(List::new(infos.collect())),
+        signature: scan_signature(&items),
+        pieces: pieces.into(),
+    })
+}
+
+impl Prompts {
+    pub fn signature(&self) -> u64 {
+        self.signature
+    }
+}
+
+/// Prompt com o corpo.
+#[derive(Debug)]
+pub struct Body {
+    pub prompt: Arc<Prompt>,
+    signature: u64,
+}
+
+/// Lê um prompt. `None` se ele não existir ou for inválido, sem versão anterior.
+pub fn load_body(
+    folder: &Folder,
+    name: &str,
+    previous: Option<&Body>,
+) -> Result<Option<Body>, DiskError> {
+    let Some(item) = body_item(folder, name)? else {
+        return Ok(None);
+    };
+    let prompt = match read(folder, name, &item)? {
+        Ok((prompt, _)) => Some(Arc::new(prompt)),
+        Err(_) => previous.map(|it| Arc::clone(&it.prompt)),
+    };
+    Ok(prompt.map(|prompt| Body {
+        prompt,
+        signature: items_signature([&item]),
+    }))
+}
+
+impl Body {
+    pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
+        let item = body_item(folder, &self.prompt.info().name)?;
+        Ok(items_signature(&item) == self.signature)
+    }
+}
+
+fn body_item(folder: &Folder, name: &str) -> Result<Option<Item>, DiskError> {
+    if !is_item_name(name) {
+        return Ok(None);
+    }
+    folder.item(&format!("{FOLDER}/{name}{SUFFIX}"), Format::Yaml)
+}
+
+/// Lê e valida um arquivo. O erro interno, já no log, traz a versão dele.
+fn read(
+    folder: &Folder,
+    name: &str,
+    item: &Item,
+) -> Result<Result<(Prompt, Stamp), Option<Stamp>>, DiskError> {
+    let read = folder.read_text(item)?;
+    let prompt = read.and_then(|(text, stamp)| match parse(name, &text) {
+        Ok(prompt) => Ok((prompt, stamp)),
+        Err(reason) => Err((Some(stamp), reason)),
+    });
+    Ok(prompt.map_err(|(stamp, reason)| {
+        folder.journal().invalid(&item.file, stamp, &reason);
+        stamp
+    }))
+}
+
+fn parse(name: &str, text: &str) -> Result<Prompt, String> {
+    let (header, body) = markdown::split(text)?;
+    let mut info = PromptInfo {
+        name: name.into(),
+        description: None,
+        arguments: Box::default(),
+    };
+    if let Some(header) = header.filter(|it| *it != Node::Null) {
+        let mut fields = Fields::new(header, "header")?;
+        info.description = fields.text("description")?.map(Into::into);
+        info.arguments = match fields.take("arguments") {
+            None => Box::default(),
+            Some(Node::List(items)) => items
+                .into_iter()
+                .enumerate()
+                .map(|(index, node)| argument(node, index))
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(fields.error("arguments must be a list")),
+        };
+        fields.finish()?;
+    }
+    // As quebras de linha das pontas são do formato do arquivo, não do texto.
+    let body = body.trim_matches(['\r', '\n']);
+    Prompt::new(Arc::new(info), Template::new(body))
+}
+
+fn argument(node: Node, index: usize) -> Result<PromptArgument, String> {
+    let mut fields = Fields::new(node, format!("arguments[{index}]"))?;
+    let name = fields.text("name")?;
+    let argument = PromptArgument {
+        name: name.ok_or_else(|| fields.error("name is required"))?.into(),
+        description: fields.text("description")?.map(Into::into),
+        required: fields.boolean("required")?.unwrap_or_default(),
+    };
+    fields.finish()?;
+    Ok(argument)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::site::testing::TestFolder;
+
+    const REVIEW: &str = "---\ndescription: Revisa um texto\narguments:\n  - name: texto\n    \
+                          description: Texto a revisar\n    required: true\n---\n\
+                          Revise o texto a seguir: {{texto}}\n";
+
+    fn names(prompts: &Prompts) -> Vec<&str> {
+        prompts.list.items().iter().map(|it| &*it.name).collect()
+    }
+
+    fn body(folder: &TestFolder, name: &str, previous: Option<&Body>) -> Option<Body> {
+        load_body(&folder.open(), name, previous).unwrap()
+    }
+
+    #[test]
+    fn prompt_of_the_spec_is_read() {
+        let folder = TestFolder::new(&[
+            ("prompts/review.md", REVIEW),
+            ("prompts/plain.md", "\nOnly {{ text }}\n\n"),
+            ("prompts/notes.txt", "x"),
+        ]);
+        let prompts = load(&folder.open(), None).unwrap();
+        assert_eq!(names(&prompts), ["plain", "review"]);
+        let info = prompts.list.get("review").unwrap();
+        assert_eq!(info.description.as_deref(), Some("Revisa um texto"));
+        assert!(info.arguments[0].required);
+
+        let review = body(&folder, "review", None).unwrap();
+        let text = review.prompt.render(|_| Some("abc")).unwrap();
+        assert_eq!(text, "Revise o texto a seguir: abc");
+        let plain = body(&folder, "plain", None).unwrap();
+        assert_eq!(plain.prompt.body().as_str(), "Only {{ text }}");
+        for name in ["none", "../INSTRUCTIONS", ".hidden", "notes.txt", ""] {
+            assert!(body(&folder, name, None).is_none(), "{name}");
+        }
+        assert!(folder.log().is_empty());
+    }
+
+    #[test]
+    fn invalid_prompt_leaves_only_itself_out() {
+        for text in [
+            "---\narguments: [{name: a}]\n---\n{{b}}",
+            "---\narguments: [{name: 'a b'}]\n---\n",
+            "---\narguments: [{description: a}]\n---\n",
+            "---\narguments: {a: b}\n---\n",
+            "---\narguments: [{name: a, other: b}]\n---\n",
+            "---\nother: a\n---\n",
+            "---\n- a\n---\n",
+            "---\ndescription: a\n",
+            "{{undeclared}}",
+        ] {
+            let files = [("prompts/bad.md", text), ("prompts/ok.md", "x")];
+            let folder = TestFolder::new(&files);
+            assert_eq!(names(&load(&folder.open(), None).unwrap()), ["ok"]);
+            assert!(body(&folder, "bad", None).is_none());
+            assert_eq!(folder.log().len(), 1, "{text}");
+        }
+        let folder = TestFolder::new(&[("prompts/a b.md", "x")]);
+        assert!(names(&load(&folder.open(), None).unwrap()).is_empty());
+        assert!(folder.log()[0].contains("invalid prompt name"));
+    }
+
+    #[test]
+    fn previous_version_is_kept_until_the_file_is_fixed() {
+        let folder = TestFolder::new(&[("prompts/a.md", "one"), ("prompts/b.md", "x")]);
+        let first = load(&folder.open(), None).unwrap();
+        let first_body = body(&folder, "a", None).unwrap();
+        assert!(first_body.is_current(&folder.open()).unwrap());
+        folder.write("prompts/a.md", "{{broken}}");
+        assert!(!first_body.is_current(&folder.open()).unwrap());
+        assert_ne!(signature(&folder.open()).unwrap(), first.signature());
+
+        let second = load(&folder.open(), Some(&first)).unwrap();
+        let third = load(&folder.open(), Some(&second)).unwrap();
+        assert_eq!(names(&third), ["a", "b"]);
+        let second_body = body(&folder, "a", Some(&first_body)).unwrap();
+        assert_eq!(second_body.prompt.body().as_str(), "one");
+        assert_eq!(folder.log().len(), 1);
+
+        folder.write("prompts/a.md", "two");
+        let body = body(&folder, "a", Some(&second_body)).unwrap();
+        assert_eq!(body.prompt.body().as_str(), "two");
+    }
+
+    #[test]
+    fn instructions_are_optional_and_kept_if_broken() {
+        let folder = TestFolder::new(&[]);
+        let load = |previous| load_instructions(&folder.open(), previous).unwrap();
+        let none = load(None);
+        assert_eq!(none.text, None);
+        folder.write("INSTRUCTIONS.md", "Use com calma.\n");
+        assert!(!none.is_current(&folder.open()).unwrap());
+        let some = load(Some(&none));
+        assert_eq!(some.text.as_deref(), Some("Use com calma.\n"));
+        folder.write("INSTRUCTIONS.md", [0xff]);
+        assert_eq!(load(Some(&some)).text, some.text);
+        assert_eq!(load(None).text, None);
+        assert_eq!(folder.log().len(), 1);
+    }
+}

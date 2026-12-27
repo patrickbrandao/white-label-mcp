@@ -1,0 +1,483 @@
+//! `server.json` ou `server.yaml`: identidade, acesso e limites.
+
+use std::{collections::BTreeSet, path::Path, time::Duration};
+
+use super::{
+    disk::{DiskError, Stamp},
+    model::{Identity, Limits},
+    node::{Fields, Node},
+    site::{Folder, Item, items_signature, signature},
+};
+use crate::config::{Token, value};
+
+const FILE: &str = "server";
+/// Um arquivo alterado há menos que isto pode estar sendo escrito sem troca
+/// atômica. Lido pela metade, ele poderia ficar sem o token e abrir o acesso.
+const SETTLE: Duration = Duration::from_millis(50);
+const SETTLE_TRIES: usize = 20;
+
+/// O que o arquivo do servidor define, já com os valores padrão.
+#[derive(Clone, Debug)]
+pub struct Server {
+    pub identity: Identity,
+    pub limits: Limits,
+    pub token: Option<Token>,
+    /// Variável citada em `token.env`.
+    pub token_variable: Option<Box<str>>,
+    pub skill_tools: bool,
+}
+
+/// Resultado de uma carga. O que falhou também fica guardado, para não reler o
+/// arquivo a cada requisição recusada.
+#[derive(Debug)]
+pub struct Loaded {
+    /// `None`: servidor MCP indisponível (003 RF-17 e 008 RF-05).
+    pub server: Option<Server>,
+    /// Arquivo do segredo, que também é acompanhado.
+    pub token_file: Option<Box<Path>>,
+    signature: u64,
+}
+
+/// De onde vem o token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Secret {
+    File(Box<Path>),
+    Variable(Box<str>),
+    Value(String),
+}
+
+struct Declaration {
+    identity: Identity,
+    limits: Limits,
+    secret: Option<Secret>,
+    skill_tools: bool,
+}
+
+/// Lê o arquivo do servidor. `previous` continua valendo se o novo for
+/// inválido (005 RF-16), mas não se o segredo faltar (008 RF-05).
+pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskError> {
+    let item = settled(folder)?;
+    let (declaration, stamp) = match read(folder, item.as_ref())? {
+        Ok(read) => read,
+        Err((stamp, reason)) => {
+            let file = item.as_ref().map_or(FILE, |it| &it.file);
+            folder.journal().invalid(file, stamp, &reason);
+            let token_file = previous.and_then(|it| it.token_file.clone());
+            return Ok(Loaded {
+                server: previous.and_then(|it| it.server.clone()),
+                signature: file_signature(item.as_ref(), token_file.as_deref()),
+                token_file,
+            });
+        }
+    };
+    let file = item.as_ref().map_or(FILE, |it| &it.file);
+    let token_file = match &declaration.secret {
+        Some(Secret::File(path)) => Some(path.clone()),
+        _ => None,
+    };
+    // Antes de ler o segredo: se ele mudar no meio, a próxima checagem percebe.
+    let signature = file_signature(item.as_ref(), token_file.as_deref());
+    let token_variable = match &declaration.secret {
+        Some(Secret::Variable(name)) => Some(name.clone()),
+        _ => None,
+    };
+    let server = match declaration.secret.as_ref().map(|it| resolve(it, folder)) {
+        Some(Err(reason)) => {
+            folder.journal().invalid(file, stamp, &reason);
+            None
+        }
+        token => Some(Server {
+            identity: declaration.identity,
+            limits: declaration.limits,
+            token: token.and_then(Result::ok),
+            token_variable,
+            skill_tools: declaration.skill_tools,
+        }),
+    };
+    if server.is_some() && matches!(declaration.secret, Some(Secret::Value(_))) {
+        let reason = "token.value keeps the token in the content folder; prefer file or env";
+        folder.journal().warn("token_in_file", file, stamp, reason);
+    }
+    if server.as_ref().is_some_and(|it| it.token.is_none()) && !folder.site.global_token {
+        let reason = "there is no global token and no server token: anyone can use this server";
+        folder.journal().warn("access_open", file, stamp, reason);
+    }
+    Ok(Loaded {
+        server,
+        token_file,
+        signature,
+    })
+}
+
+impl Loaded {
+    pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
+        let item = folder.definition(FILE)?;
+        let signature = file_signature(item.as_ref(), self.token_file.as_deref());
+        Ok(signature == self.signature)
+    }
+
+    pub fn signature(&self) -> u64 {
+        self.signature
+    }
+}
+
+fn file_signature(item: Option<&Item>, token_file: Option<&Path>) -> u64 {
+    signature((items_signature(item), token_file.map(Stamp::of_path)))
+}
+
+/// Acha o arquivo e espera um pouco se ele acabou de mudar.
+fn settled(folder: &Folder) -> Result<Option<Item>, DiskError> {
+    let mut item = folder.definition(FILE)?;
+    for _ in 0..SETTLE_TRIES {
+        let stamp = item.as_ref().and_then(Item::version);
+        if !stamp.is_some_and(|it| it.is_newer_than(SETTLE)) {
+            break;
+        }
+        std::thread::sleep(SETTLE / 5);
+        item = folder.definition(FILE)?;
+    }
+    Ok(item)
+}
+
+type ReadResult = Result<(Declaration, Option<Stamp>), (Option<Stamp>, String)>;
+
+/// Sem o arquivo, valem os padrões.
+fn read(folder: &Folder, item: Option<&Item>) -> Result<ReadResult, DiskError> {
+    let Some(item) = item else {
+        let empty = Node::Map(Vec::new());
+        let declaration = parse(empty, folder).map_err(|reason| (None, reason));
+        return Ok(declaration.map(|it| (it, None)));
+    };
+    let read = folder.read_node(item)?;
+    Ok(read.and_then(|(node, stamp)| match parse(node, folder) {
+        Ok(declaration) => Ok((declaration, Some(stamp))),
+        Err(reason) => Err((Some(stamp), reason)),
+    }))
+}
+
+fn parse(node: Node, folder: &Folder) -> Result<Declaration, String> {
+    let mut fields = Fields::new(node, "")?;
+    let not_empty = |text: &str| {
+        if text.trim().is_empty() || text.contains(char::is_control) {
+            Err("must have visible text in one line".to_owned())
+        } else {
+            Ok(text.into())
+        }
+    };
+    let name: Option<Box<str>> = fields.parsed("name", not_empty)?;
+    let name = name.unwrap_or_else(|| folder.default_name().into());
+    let identity = Identity {
+        title: fields
+            .parsed("title", not_empty)?
+            .unwrap_or_else(|| name.clone()),
+        version: fields
+            .parsed("version", not_empty)?
+            .unwrap_or_else(|| "0.0.0".into()),
+        name,
+    };
+    let secret = fields.take("token").map(parse_secret).transpose()?;
+    let mut limits = folder.site.limits;
+    if let Some(node) = fields.take("limits") {
+        let mut fields = Fields::new(node, "limits")?;
+        if let Some(timeout) = fields.parsed("toolTimeout", value::duration)? {
+            limits.tool_timeout = timeout;
+        }
+        let size = |text: &str| value::size(text, value::TOOL_OUTPUT_MAX);
+        if let Some(output) = fields.parsed("toolMaxOutput", size)? {
+            limits.tool_max_output = output;
+        }
+        fields.finish()?;
+    }
+    let skill_tools = fields
+        .boolean("skillTools")?
+        .unwrap_or(folder.site.skill_tools);
+    fields.finish()?;
+    Ok(Declaration {
+        identity,
+        limits,
+        secret,
+        skill_tools,
+    })
+}
+
+/// Os motivos não citam nenhum texto do arquivo: o token pode estar no lugar
+/// errado, até como nome de campo.
+fn parse_secret(node: Node) -> Result<Secret, String> {
+    const SHAPE: &str = "token must have exactly one of: file, env, value";
+    let Node::Map(fields) = node else {
+        return Err(SHAPE.to_owned());
+    };
+    let [(kind, Node::Text(text))] = fields.as_slice() else {
+        return Err(format!("{SHAPE}, with a text"));
+    };
+    match kind.as_str() {
+        "file" if Path::new(text).is_absolute() => Ok(Secret::File(Path::new(text).into())),
+        "file" => Err("token.file must be an absolute path".to_owned()),
+        "env" if is_variable_name(text) => Ok(Secret::Variable(text.as_str().into())),
+        "env" => Err("token.env must be the name of an environment variable".to_owned()),
+        "value" => Ok(Secret::Value(text.clone())),
+        _ => Err(SHAPE.to_owned()),
+    }
+}
+
+/// Nome de variável de ambiente, em `token.env` e em `env` de uma tool.
+pub fn is_variable_name(text: &str) -> bool {
+    !text.is_empty() && !text.contains(['=', '\0'])
+}
+
+fn resolve(secret: &Secret, folder: &Folder) -> Result<Token, String> {
+    let (field, token) = match secret {
+        Secret::File(path) => ("token.file", Token::from_file(path)),
+        Secret::Value(text) => ("token.value", Token::new(text)),
+        Secret::Variable(name) => {
+            let value = (folder.site.variable)(name).filter(|value| !value.is_empty());
+            let token = match value.as_ref().map(|it| it.to_str()) {
+                None => Err("the variable is missing or empty".to_owned()),
+                Some(None) => Err("the variable is not UTF-8 text".to_owned()),
+                Some(Some(text)) => Token::new(text),
+            };
+            ("token.env", token)
+        }
+    };
+    token.map_err(|reason| format!("{field}: {reason}"))
+}
+
+/// Variáveis citadas em `token.env` por todos os servidores MCP do container
+/// (006 RF-13), em ordem.
+#[derive(Debug)]
+pub struct Secrets {
+    pub variables: std::sync::Arc<[Box<str>]>,
+    signature: u64,
+}
+
+/// `Ok(None)`: algum arquivo não pôde ser interpretado, e a variável que ele
+/// cita é desconhecida.
+pub fn load_secrets(folder: &Folder) -> Result<Option<Secrets>, DiskError> {
+    let mut variables = BTreeSet::new();
+    let mut seen = Vec::new();
+    let mut complete = true;
+    for_each_server(folder, |server| {
+        let item = server.definition(FILE)?;
+        match read(server, item.as_ref())? {
+            Ok((declaration, _)) => {
+                if let Some(Secret::Variable(name)) = declaration.secret {
+                    variables.insert(name);
+                }
+            }
+            Err((stamp, reason)) => {
+                let file = item.as_ref().map_or(FILE, |it| &it.file);
+                server.journal().invalid(file, stamp, &reason);
+                complete = false;
+            }
+        }
+        seen.push(server_signature(server, item.as_ref()));
+        Ok(())
+    })?;
+    Ok(complete.then(|| Secrets {
+        variables: variables.into_iter().collect(),
+        signature: signature(seen),
+    }))
+}
+
+impl Secrets {
+    pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
+        let mut seen = Vec::new();
+        for_each_server(folder, |server| {
+            let item = server.definition(FILE)?;
+            seen.push(server_signature(server, item.as_ref()));
+            Ok(())
+        })?;
+        Ok(signature(seen) == self.signature)
+    }
+}
+
+fn server_signature(server: &Folder, item: Option<&Item>) -> u64 {
+    signature((server.default_name(), items_signature(item)))
+}
+
+/// Uma pasta aberta por vez, para não esgotar os descritores.
+fn for_each_server(
+    folder: &Folder,
+    mut visit: impl FnMut(&Folder) -> Result<(), DiskError>,
+) -> Result<(), DiskError> {
+    let site = &folder.site;
+    if !site.multi {
+        return visit(folder);
+    }
+    for name in site.server_names(folder.root())? {
+        match site.open(&name, &name.as_str().into(), None) {
+            Ok(folder) => visit(&folder)?,
+            // Removida depois da listagem.
+            Err(DiskError::Missing) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::site::testing::TestFolder;
+
+    fn load_one(text: &str) -> (Option<Server>, Vec<String>) {
+        let folder = TestFolder::new(&[("server.yaml", text)]);
+        let loaded = load(&folder.open(), None).unwrap();
+        (loaded.server, folder.log())
+    }
+
+    #[test]
+    fn every_field_replaces_its_default() {
+        let folder = TestFolder::new(&[]);
+        let server = load(&folder.open(), None).unwrap().server.unwrap();
+        assert_eq!(&*server.identity.name, "white-label-mcp");
+        assert_eq!(&*server.identity.title, "white-label-mcp");
+        assert_eq!(&*server.identity.version, "0.0.0");
+        assert_eq!(server.limits, folder.site.limits);
+        assert!(server.skill_tools && server.token.is_none());
+
+        let (server, _) = load_one(
+            "name: acme\ntitle: Acme\nversion: 1.2.0\nskillTools: false\n\
+             limits: {toolTimeout: 5s, toolMaxOutput: 1MiB}\n",
+        );
+        let server = server.unwrap();
+        assert_eq!(&*server.identity.title, "Acme");
+        assert_eq!(&*server.identity.version, "1.2.0");
+        assert_eq!(server.limits.tool_timeout, Duration::from_secs(5));
+        assert_eq!(server.limits.tool_max_output, 1 << 20);
+        assert!(!server.skill_tools);
+
+        let folder = TestFolder::with(&[("acme/tools/x", "")], &[]).named("acme");
+        let server = load(&folder.open(), None).unwrap().server.unwrap();
+        assert_eq!(&*server.identity.name, "acme");
+    }
+
+    #[test]
+    fn invalid_file_makes_the_server_unavailable_without_leaking() {
+        for text in [
+            "",
+            "# all: commented\n",
+            "- a",
+            "name: 1",
+            "name: ''",
+            "tokens: {value: s3cret}",
+            "token:",
+            "token: s3cret",
+            "token: {}",
+            "token: {s3cret: }",
+            "token: {s3cret: x}",
+            "token: {value: }",
+            "token: {value: s3cret, env: X}",
+            "token: {value: 's3cret with space'}",
+            "token: {file: s3cret}",
+            "token: {file: /nonexistent/s3cret}",
+            "token: {env: WLM_TEST_S3CRET_MISSING}",
+            "token: {env: 'a=b'}",
+            "limits: {toolTimeout: 1d}",
+            "limits: {toolMaxOutput: 65MiB}",
+            "limits: {other: 1}",
+            "skillTools: yes",
+            "other: 1",
+        ] {
+            let (server, log) = load_one(text);
+            assert!(server.is_none(), "{text}");
+            assert_eq!(log.len(), 1, "{text}: {log:?}");
+            assert!(log[0].starts_with("content_invalid server.yaml"), "{log:?}");
+            assert!(!log[0].contains("s3cret"), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn token_comes_from_file_variable_or_value() {
+        let secret = TestFolder::new(&[("token", "from-file\n")]);
+        let path = secret.path().canonicalize().unwrap().join("token");
+        let (server, log) = load_one(&format!("token: {{file: {}}}", path.display()));
+        assert_eq!(server.unwrap().token.unwrap().expose(), "from-file");
+        assert!(log.is_empty(), "{log:?}");
+
+        let (server, log) = load_one("token: {env: PATH}");
+        // O valor de PATH pode ter espaços; aqui só importa de onde ele vem.
+        if let Some(server) = server {
+            assert_eq!(server.token_variable.as_deref(), Some("PATH"));
+            assert!(log.is_empty(), "{log:?}");
+        }
+
+        let (server, log) = load_one("token: {value: s3cret}");
+        assert_eq!(server.unwrap().token.unwrap().expose(), "s3cret");
+        assert_eq!(log.len(), 1);
+        assert!(log[0].starts_with("token_in_file server.yaml"), "{log:?}");
+        assert!(!log[0].contains("s3cret"));
+    }
+
+    #[test]
+    fn open_access_is_reported_once_per_version() {
+        let folder = TestFolder::new(&[("server.yaml", "name: a")]);
+        load(&folder.open(), None).unwrap();
+        load(&folder.open(), None).unwrap();
+        let log = folder.log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].starts_with("access_open server.yaml"));
+        folder.write("server.yaml", "name: b");
+        load(&folder.open(), None).unwrap();
+        assert_eq!(folder.log().len(), 1);
+
+        let variables = [("WLM_MODE", "single"), ("WLM_TOKEN", "x")];
+        let folder = TestFolder::with(&[("server.yaml", "name: a")], &variables);
+        load(&folder.open(), None).unwrap();
+        assert!(folder.log().is_empty());
+    }
+
+    #[test]
+    fn previous_version_survives_a_broken_file_but_not_a_missing_secret() {
+        let folder = TestFolder::new(&[("server.yaml", "name: a")]);
+        let first = load(&folder.open(), None).unwrap();
+        assert!(first.is_current(&folder.open()).unwrap());
+        folder.write("server.yaml", "name: [");
+        assert!(!first.is_current(&folder.open()).unwrap());
+        let second = load(&folder.open(), Some(&first)).unwrap();
+        assert_eq!(&*second.server.as_ref().unwrap().identity.name, "a");
+        assert!(second.is_current(&folder.open()).unwrap());
+        assert!(load(&folder.open(), None).unwrap().server.is_none());
+
+        folder.write("server.yaml", "token: {file: /nonexistent/x}");
+        assert!(
+            load(&folder.open(), Some(&second))
+                .unwrap()
+                .server
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn secret_file_is_followed() {
+        let folder = TestFolder::new(&[(".secret", "one")]);
+        let path = folder.path().join(".secret");
+        let text = format!("token: {{file: {}}}", path.display());
+        folder.write("server.yaml", text);
+        let loaded = load(&folder.open(), None).unwrap();
+        assert!(loaded.is_current(&folder.open()).unwrap());
+        folder.write(".secret", "two");
+        assert!(!loaded.is_current(&folder.open()).unwrap());
+    }
+
+    #[test]
+    fn secret_variables_come_from_every_server() {
+        let files = [
+            ("a/server.yaml", "token: {env: TOKEN_A}"),
+            ("b/server.json", r#"{"token": {"env": "TOKEN_B"}}"#),
+            ("b/server.yaml", "token: {env: IGNORED}"),
+            ("c/tools/x", ""),
+        ];
+        let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]).named("c");
+        let secrets = load_secrets(&folder.open()).unwrap().unwrap();
+        assert_eq!(*secrets.variables, ["TOKEN_A".into(), "TOKEN_B".into()]);
+        assert!(secrets.is_current(&folder.open()).unwrap());
+        folder.write("d/server.yaml", "token: {");
+        assert!(!secrets.is_current(&folder.open()).unwrap());
+        assert!(load_secrets(&folder.open()).unwrap().is_none());
+
+        let folder = TestFolder::new(&[("server.yaml", "token: {env: TOKEN_A}")]);
+        let secrets = load_secrets(&folder.open()).unwrap().unwrap();
+        assert_eq!(*secrets.variables, ["TOKEN_A".into()]);
+    }
+}

@@ -106,6 +106,7 @@ impl ChangeHub {
         Subscription {
             hub: self.clone(),
             channel,
+            on_close: None,
         }
     }
 
@@ -138,6 +139,17 @@ impl ChangeHub {
         !lock(&self.0).open.is_empty()
     }
 
+    /// Listas que algum canal acompanha, sem os resources.
+    pub fn wanted(&self) -> Interest {
+        let mut wanted = Interest::default();
+        for channel in &lock(&self.0).open {
+            wanted.tools |= channel.interest.tools;
+            wanted.prompts |= channel.interest.prompts;
+            wanted.resources |= channel.interest.resources;
+        }
+        wanted
+    }
+
     /// Resources acompanhados por algum canal, que precisam ser checados mesmo
     /// fora do cache.
     pub fn watched(&self) -> BTreeSet<ResourceUri> {
@@ -151,9 +163,18 @@ impl ChangeHub {
 pub struct Subscription {
     hub: ChangeHub,
     channel: Arc<Channel>,
+    /// Descartado por último, com o canal já fora do [`ChangeHub`].
+    on_close: Option<Box<dyn Send + Sync>>,
 }
 
 impl Subscription {
+    /// Guarda um valor que será descartado depois de o canal se fechar, para
+    /// quem implementa a interface saber desse momento.
+    pub fn on_close(mut self, guard: impl Send + Sync + 'static) -> Self {
+        self.on_close = Some(Box::new(guard));
+        self
+    }
+
     /// Espera o próximo aviso. `None`: o servidor MCP deixou de existir, e o
     /// canal deve ser encerrado.
     ///
@@ -258,6 +279,24 @@ mod tests {
         assert_eq!(channel.next().await, Some(Change::Tools));
         assert_eq!(channel.next().await, None);
         assert_eq!(hub.subscribe(Interest::lists()).next().await, None);
+    }
+
+    #[test]
+    fn guard_is_dropped_after_the_channel_closes() {
+        struct Check(ChangeHub, std::sync::mpsc::Sender<bool>);
+        impl Drop for Check {
+            fn drop(&mut self) {
+                self.1.send(self.0.has_subscribers()).unwrap();
+            }
+        }
+        let hub = ChangeHub::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let channel = hub.subscribe(Interest::lists());
+        let channel = channel.on_close(Check(hub.clone(), sender));
+        assert!(hub.wanted().prompts && receiver.try_recv().is_err());
+        drop(channel);
+        assert!(!receiver.recv().unwrap());
+        assert!(!hub.wanted().prompts);
     }
 
     #[test]

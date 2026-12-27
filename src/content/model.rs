@@ -9,6 +9,7 @@
 //! regras de 003, 006 e 007 são de quem lê os arquivos.
 
 use std::{
+    cmp::Ordering,
     collections::BTreeSet,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
@@ -555,6 +556,71 @@ impl Param {
             allow_leading_dash: false,
         }
     }
+
+    /// Confere um valor com o tipo e as restrições (006 RF-07 e RF-08). O motivo
+    /// da recusa não traz o valor, para poder ir ao log.
+    pub fn check(&self, value: &Value) -> Result<(), String> {
+        match (self.kind, value) {
+            (ParamType::One(scalar), value) => self.check_one(scalar, value),
+            (ParamType::List(scalar), Value::Array(items)) => {
+                items.iter().enumerate().try_for_each(|(index, item)| {
+                    let result = self.check_one(scalar, item);
+                    result.map_err(|reason| format!("item {}: {reason}", index + 1))
+                })
+            }
+            (ParamType::List(_), _) => Err("must be an array".to_owned()),
+        }
+    }
+
+    fn check_one(&self, scalar: Scalar, value: &Value) -> Result<(), String> {
+        match (scalar, value) {
+            (Scalar::Boolean, Value::Bool(_)) => Ok(()),
+            (Scalar::Number, Value::Number(number)) => self.check_range(number),
+            (Scalar::Integer, Value::Number(number)) if is_integer(number) => {
+                self.check_range(number)
+            }
+            (Scalar::String, Value::String(text)) => {
+                if text.contains('\0') {
+                    Err("must not have null characters".to_owned())
+                } else if text.starts_with('-') && !self.allow_leading_dash {
+                    Err("must not start with a dash".to_owned())
+                } else if self.pattern.as_ref().is_some_and(|it| !it.is_match(text)) {
+                    Err("does not match the pattern".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(format!("must be of type {}", scalar.name())),
+        }
+    }
+
+    fn check_range(&self, value: &Number) -> Result<(), String> {
+        if let Some(minimum) = &self.minimum
+            && compare(value, minimum) == Ordering::Less
+        {
+            Err(format!("must be at least {minimum}"))
+        } else if let Some(maximum) = &self.maximum
+            && compare(value, maximum) == Ordering::Greater
+        {
+            Err(format!("must be at most {maximum}"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Número sem parte decimal. No JSON Schema, `3.0` também é inteiro.
+pub fn is_integer(number: &Number) -> bool {
+    number.is_i64() || number.is_u64() || number.as_f64().is_some_and(|it| it.fract() == 0.0)
+}
+
+/// Compara sem perder precisão quando os dois são inteiros.
+pub fn compare(a: &Number, b: &Number) -> Ordering {
+    match (a.as_i128(), b.as_i128()) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        // Um `Number` nunca é NaN.
+        _ => (a.as_f64().partial_cmp(&b.as_f64())).unwrap_or(Ordering::Equal),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,21 +653,41 @@ impl Scalar {
 /// Expressão regular de um parâmetro, já compilada. Como no JSON Schema, casa
 /// com qualquer trecho do texto se não tiver `^` e `$`.
 #[derive(Clone, Debug)]
-pub struct Pattern(regex_lite::Regex);
+pub struct Pattern {
+    regex: regex_lite::Regex,
+    size: usize,
+}
 
 impl Pattern {
+    /// Tamanhos tentados para a expressão compilada, em bytes. O último é o
+    /// maior aceito: `(a{1000}){1000}` tem 15 letras e ocuparia megabytes.
+    const SIZES: [usize; 5] = [2 << 10, 8 << 10, 32 << 10, 128 << 10, 512 << 10];
+
     /// O erro é o motivo, para o log.
     pub fn new(text: &str) -> Result<Self, String> {
-        let regex = regex_lite::Regex::new(text);
-        regex.map(Self).map_err(|error| error.to_string())
+        let mut problem = String::new();
+        for size in Self::SIZES {
+            let regex = regex_lite::RegexBuilder::new(text).size_limit(size).build();
+            match regex {
+                Ok(regex) => return Ok(Self { regex, size }),
+                Err(error) => problem = error.to_string(),
+            }
+        }
+        Err(problem)
     }
 
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.regex.as_str()
     }
 
     pub fn is_match(&self, text: &str) -> bool {
-        self.0.is_match(text)
+        self.regex.is_match(text)
+    }
+
+    /// Limite superior da RAM da expressão compilada. A biblioteca não informa
+    /// o valor exato.
+    pub fn size(&self) -> usize {
+        self.size
     }
 }
 
@@ -842,6 +928,44 @@ mod tests {
         assert!(Pattern::new("^a+$").unwrap().is_match("aa"));
         assert!(!Pattern::new("^a+$").unwrap().is_match("ab"));
         assert!(!Pattern::new("(").unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn pattern_has_a_size_limit() {
+        let small = Pattern::new("^[A-Za-z0-9.:-]+$").unwrap();
+        assert!(small.size() <= 8 << 10);
+        assert!(Pattern::new("((a{100}){100}){100}").is_err());
+    }
+
+    #[test]
+    fn param_checks_type_and_constraints() {
+        let mut text = Param::new("p", ParamType::One(Scalar::String));
+        text.pattern = Some(Pattern::new("^[a-z-]+$").unwrap());
+        assert_eq!(text.check(&json!("abc")), Ok(()));
+        for value in [
+            json!("ABC"),
+            json!("-a"),
+            json!("a\0"),
+            json!(1),
+            json!(null),
+        ] {
+            assert!(text.check(&value).is_err(), "{value}");
+        }
+        text.allow_leading_dash = true;
+        assert_eq!(text.check(&json!("-a")), Ok(()));
+
+        let mut ports = Param::new("p", ParamType::List(Scalar::Integer));
+        ports.minimum = Some(1.into());
+        ports.maximum = Some(u64::MAX.into());
+        assert_eq!(ports.check(&json!([1, 2.0, u64::MAX])), Ok(()));
+        assert_eq!(ports.check(&json!([])), Ok(()));
+        for value in [json!([0]), json!([1.5]), json!(["1"]), json!(1)] {
+            assert!(ports.check(&value).is_err(), "{value}");
+        }
+        assert!(ports.check(&json!([3, 0])).unwrap_err().contains("item 2"));
+        let switch = Param::new("p", ParamType::One(Scalar::Boolean));
+        assert_eq!(switch.check(&json!(true)), Ok(()));
+        assert!(switch.check(&json!("true")).is_err());
     }
 
     #[test]

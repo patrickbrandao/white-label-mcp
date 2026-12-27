@@ -6,10 +6,32 @@
 //! - [`source`]: a interface que `protocol` e `transport` consomem e `cache`
 //!   implementa. Comece por ela;
 //! - [`changes`]: canal de avisos de mudança;
-//! - [`memory`]: implementação em memória, só para testes e fuzzing.
+//! - [`memory`]: implementação em memória, só para testes e fuzzing;
+//! - [`site`]: a pasta montada: modo, servidores MCP e arquivos de definição;
+//! - [`server`], [`tools`], [`prompts`], [`resources`] e [`skills`]: leitura e
+//!   validação de cada tipo de conteúdo;
+//! - [`disk`], [`tree`], [`node`], [`markdown`] e [`report`]: acesso ao disco,
+//!   formatos e avisos, comuns a todos.
+//!
+//! # Como `cache` lê o conteúdo
+//! Cada `load` recebe a versão anterior, se houver, e devolve outra completa:
+//! reaproveita o que não mudou e mantém no ar a versão válida do que quebrou.
+//! `is_current` e `signature` conferem o disco sem ler os arquivos. Tudo isso
+//! bloqueia a thread.
 
 pub mod changes;
+pub mod disk;
+pub mod markdown;
 pub mod memory;
 pub mod model;
+pub mod node;
+pub mod prompts;
+pub mod report;
+pub mod resources;
+pub mod server;
+pub mod site;
+pub mod skills;
 pub mod source;
+pub mod tools;
+pub mod tree;
 pub mod uri;
