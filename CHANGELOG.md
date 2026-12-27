@@ -11,4 +11,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Verificação em dois níveis: `scripts/verify.sh quick` e `full`.
 - Configuração por variáveis de ambiente, com validação e limites.
 - Base dos testes de integração e execução da suíte oficial de conformidade 0.2.0.
+- Imagem Docker mínima, para amd64 e arm64, com raiz somente leitura e sem privilégios.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
