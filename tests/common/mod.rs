@@ -322,9 +322,16 @@ impl Server {
         Pid::from_child(&self.process.child)
     }
 
-    /// RAM do processo, em KiB.
+    /// RAM do processo, em KiB. No Linux, por `/proc`: o `ps` do busybox não
+    /// aceita as opções dos outros, e há imagens sem nenhum.
     pub fn resident_memory(&self) -> u64 {
         let pid = self.pid().as_raw_nonzero().to_string();
+        if cfg!(target_os = "linux") {
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            let line = status.lines().find_map(|it| it.strip_prefix("VmRSS:"));
+            let size = line.and_then(|it| it.trim().strip_suffix(" kB"));
+            return size.unwrap_or_else(|| panic!("{status}")).parse().unwrap();
+        }
         let result = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output();
         let text = String::from_utf8(result.unwrap().stdout).unwrap();
         text.trim().parse().unwrap()

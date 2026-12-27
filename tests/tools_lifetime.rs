@@ -31,6 +31,7 @@ mcp_tests! {
     ]
     once: [
         nearest_time_limit_prevails,
+        ended_orphans_do_not_wait_for_the_sweep,
         stop_waits_for_a_tool_that_finishes,
         stop_kills_what_remains,
         stop_kills_tools_without_a_connection,
@@ -202,6 +203,57 @@ async fn nearest_time_limit_prevails() {
         let case = format!("{variable}, {server_limit:?}, {tool_limit:?}");
         assert_eq!(is_error, expires, "{case}: {text}");
         assert_eq!(text == "done\n", !expires, "{case}: {text}");
+    }
+}
+
+/// RF-15: até serem recolhidos, os processos terminados contam no limite do
+/// container, e bastam algumas centenas para nenhuma tool começar. Só no Linux:
+/// nos demais sistemas, os órfãos não vão para o servidor.
+async fn ended_orphans_do_not_wait_for_the_sweep() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    // A primeira varredura ocorre 1 s depois da primeira tool.
+    const LIMIT: Duration = Duration::from_millis(700);
+    let orphan = "(sh -c 'echo $$ > .partial; mv .partial .orphan' &)";
+    for (case, text) in [
+        (
+            "deixado por uma tool que terminou",
+            "sleep 60 > /dev/null 2>&1 & echo $! > .partial; mv .partial .orphan".to_owned(),
+        ),
+        (
+            "durante a tool",
+            format!("{orphan} > /dev/null 2>&1; sleep 60"),
+        ),
+        // Um filho segura a saída, e o líder, já terminado, espera por ela.
+        (
+            "com o líder terminado",
+            format!("sleep 60 & sleep 0.1; {orphan} > /dev/null 2>&1"),
+        ),
+    ] {
+        // Uma máquina ocupada pode atrasar algumas tentativas, e a varredura não
+        // salva nenhuma: o servidor é sempre novo.
+        let mut times = Vec::new();
+        while times.last().is_none_or(|time| *time >= LIMIT) {
+            assert!(times.len() < 5, "{case}: {times:?}");
+            let server = Mode::Single.builder(tools::content()).start().await;
+            let started = Instant::now();
+            let call = send(server.mcp().call("tools/call", script(&text)));
+            let file = server.content().path().join(".orphan");
+            let pid = loop {
+                if let Ok(text) = std::fs::read_to_string(&file) {
+                    break common::Pid::from_raw(text.trim().parse().unwrap()).unwrap();
+                }
+                assert!(started.elapsed() < common::LIMIT, "{case}");
+                sleep(Duration::from_millis(5)).await;
+            };
+            while common::process_exists(pid) {
+                assert!(started.elapsed() < common::LIMIT, "{case}");
+                sleep(Duration::from_millis(5)).await;
+            }
+            times.push(started.elapsed());
+            call.abort();
+        }
     }
 }
 

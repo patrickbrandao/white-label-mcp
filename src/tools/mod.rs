@@ -40,7 +40,7 @@ use std::{
     io,
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -96,6 +96,8 @@ impl<S> Clone for Tools<S> {
 struct Shared<S> {
     slots: S,
     spawns: Arc<Semaphore>,
+    /// Cria [`watch_exits`], na primeira tool.
+    watch: Once,
     counters: Arc<Counters>,
     /// Variáveis do container. Trocada nos testes.
     environment: fn() -> Vec<(OsString, OsString)>,
@@ -131,6 +133,7 @@ impl<S: Slots> Tools<S> {
         Self(Arc::new(Shared {
             slots,
             spawns: Arc::new(Semaphore::new(SPAWNS)),
+            watch: Once::new(),
             counters: Arc::default(),
             environment,
         }))
@@ -321,6 +324,10 @@ impl<S: Slots> Shared<S> {
         };
         let spawn = Arc::clone(&self.spawns).acquire_owned().await;
         let spawn = spawn.map_err(|error| Failure::Internal(io::Error::other(error)))?;
+        // Só o Linux entrega os órfãos ao servidor.
+        if cfg!(target_os = "linux") {
+            self.watch.call_once(|| drop(tokio::spawn(watch_exits())));
+        }
         let running = SUPERVISOR.begin(held).ok_or(Failure::Closing)?;
         // Se esta future for descartada, o processo criado também é, e com isso
         // encerrado.
@@ -340,6 +347,17 @@ impl<S: Slots> Shared<S> {
         read.map_err(Failure::Internal)?;
         wait(&running).await.map_err(Failure::Internal)?;
         running.finish().map_err(Failure::Internal)
+    }
+}
+
+/// Avisa o supervisor a cada filho terminado. Sem isto, os órfãos só seriam
+/// recolhidos no fim de uma tool ou na varredura.
+async fn watch_exits() {
+    let Ok(mut child) = signal(SignalKind::child()) else {
+        return;
+    };
+    while child.recv().await.is_some() {
+        SUPERVISOR.notice_exit();
     }
 }
 

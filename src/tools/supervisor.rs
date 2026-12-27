@@ -10,8 +10,11 @@
 //! reaproveitado: um sinal ao grupo nunca atinge outra tool.
 //!
 //! Órfãos chegam aqui porque o servidor é o PID 1 do container ou, fora dele, um
-//! "subreaper". Uma varredura de `/proc`, no máximo uma por segundo e só enquanto
-//! houver tools, recolhe os que terminaram e encerra os que sobraram.
+//! "subreaper". Até ser recolhido, um processo terminado conta no limite de
+//! processos do container, que todas as tools dividem. Por isso eles são
+//! recolhidos em todo retrato de `/proc`, e o fim de um filho pede um retrato
+//! dentro de [`REAP_DELAY`]: ver [`Supervisor::notice_exit`]. Uma varredura, no
+//! máximo uma por segundo e só enquanto houver tools, encerra os que sobraram.
 //!
 //! # De quem é um órfão
 //! Todo processo herda a marca da tool que o criou (ver `mark`). Um órfão segue a
@@ -24,7 +27,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io,
+    fmt::Display,
+    fs, io,
     process::{Child, Command},
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     thread,
@@ -47,6 +51,9 @@ use crate::observability::log;
 pub const GRACE: Duration = Duration::from_secs(2);
 /// Intervalo entre varreduras.
 const SWEEP: Duration = Duration::from_secs(1);
+/// Espera entre o fim de um filho e o recolhimento. Reúne os que terminam juntos
+/// e dá tempo para o líder de uma tool ser recolhido por quem cuida dela.
+const REAP_DELAY: Duration = Duration::from_millis(10);
 /// Consultas a um grupo que está sendo encerrado: a primeira e a maior espera.
 const FIRST_LOOK: Duration = Duration::from_millis(10);
 const LAST_LOOK: Duration = Duration::from_millis(200);
@@ -60,6 +67,7 @@ pub static SUPERVISOR: Supervisor = Supervisor {
         calls: BTreeMap::new(),
         orphans: None,
         sweep_at: None,
+        reap_at: None,
         is_sweeping: false,
         is_closing: false,
         is_started: false,
@@ -87,6 +95,8 @@ struct State {
     /// criado.
     orphans: Option<HashMap<Member, u64>>,
     sweep_at: Option<Instant>,
+    /// Um filho terminou, e pode ser um órfão.
+    reap_at: Option<Instant>,
     /// Uma varredura começou e ainda não teve efeito.
     is_sweeping: bool,
     is_closing: bool,
@@ -106,14 +116,14 @@ enum Leader {
     Starting,
     Running(Pid),
     /// Terminou e foi recolhido. O número já pode ser de outro processo.
-    Reaped,
+    Reaped(Pid),
 }
 
 impl Leader {
     fn pid(self) -> Option<Pid> {
         match self {
             Self::Running(pid) => Some(pid),
-            Self::Starting | Self::Reaped => None,
+            Self::Starting | Self::Reaped(_) => None,
         }
     }
 }
@@ -211,6 +221,15 @@ impl Supervisor {
         }
     }
 
+    /// Avisa que algum filho terminou. Quem chama não precisa saber qual.
+    pub fn notice_exit(&self) {
+        let mut state = self.lock();
+        if state.reap_at.is_none() {
+            state.reap_at = Some(Instant::now() + REAP_DELAY);
+            self.changed.notify_one();
+        }
+    }
+
     /// Tira a tool do registro. O que ela segurava deve ser descartado sem a
     /// trava.
     fn remove(&self, state: &mut State, id: u64) -> Option<Held> {
@@ -251,15 +270,27 @@ impl Supervisor {
     }
 
     fn supervise(&self) {
+        // Processos que já receberam a preferência na falta de memória.
+        let mut preferred = HashSet::new();
         loop {
             let (looks, is_sweep) = self.wait_for_work();
+            // Quase sempre quem terminou foi um líder, já recolhido.
+            if looks.is_empty() && !is_sweep && !has_exited_child() {
+                continue;
+            }
             let table = processes();
+            if is_sweep {
+                prefer_children(table.as_deref().unwrap_or_default(), &mut preferred);
+            }
             let ended: Vec<_> = looks
                 .into_iter()
                 .map(|it| it.act(table.as_deref()))
                 .collect();
 
             let mut state = self.lock();
+            // Antes de devolver as vagas, para que elas limitem também os
+            // processos terminados, e de esquecer os líderes do retrato.
+            self.tend(&mut state, table.as_deref().unwrap_or_default(), is_sweep);
             let mut released = Vec::new();
             for (id, seen) in ended {
                 match seen {
@@ -273,7 +304,8 @@ impl Supervisor {
                 }
             }
             if is_sweep {
-                self.sweep(&mut state, table.as_deref().unwrap_or_default());
+                state.is_sweeping = false;
+                self.settled.notify_all();
             }
             drop(state);
             // Liberar uma vaga pode acordar outra tool.
@@ -282,12 +314,12 @@ impl Supervisor {
     }
 
     /// Espera até haver o que fazer: os grupos a consultar e se é hora de uma
-    /// varredura.
+    /// varredura. Sem nenhum dos dois, é hora de recolher órfãos.
     fn wait_for_work(&self) -> (Vec<Look>, bool) {
         let mut state = self.lock();
         loop {
             let now = Instant::now();
-            let mut next = state.sweep_at;
+            let mut next = state.sweep_at.into_iter().chain(state.reap_at).min();
             let mut looks = Vec::new();
             for (id, call) in &mut state.calls {
                 let Some(ending) = &mut call.ending else {
@@ -326,7 +358,11 @@ impl Supervisor {
                     state.sweep_at = Some(now + SWEEP);
                 }
             }
-            if is_sweep || !looks.is_empty() {
+            let is_reap = state.reap_at.is_some_and(|at| at <= now);
+            if is_reap {
+                state.reap_at = None;
+            }
+            if is_reap || is_sweep || !looks.is_empty() {
                 return (looks, is_sweep);
             }
             state = match next {
@@ -339,13 +375,19 @@ impl Supervisor {
         }
     }
 
-    /// Cuida dos filhos diretos que não são líderes de uma tool.
-    fn sweep(&self, state: &mut State, table: &[Process]) {
+    /// Cuida dos filhos diretos que não são líderes de uma tool: recolhe os que
+    /// terminaram e, em uma varredura, encerra os que não são de nenhuma.
+    fn tend(&self, state: &mut State, table: &[Process], is_sweep: bool) {
         let own = getpid().as_raw_pid();
+        // Um líder recolhido depois do retrato ainda aparece nele, e o número
+        // pode já ser de outro.
         let leaders: HashSet<Pid> = state
             .calls
             .values()
-            .filter_map(|it| it.leader.pid())
+            .filter_map(|it| match it.leader {
+                Leader::Starting => None,
+                Leader::Running(pid) | Leader::Reaped(pid) => Some(pid),
+            })
             .collect();
         let known = state.orphans.take().unwrap_or_default();
         let mut orphans = HashMap::new();
@@ -359,12 +401,14 @@ impl Supervisor {
             // Pode ser o líder de uma tool que ainda está sendo criada.
             let mut older = state.calls.range(..barrier);
             let is_settled = older.all(|(_, call)| call.leader != Leader::Starting);
+            let owner = process.tool.and_then(|it| state.calls.get(&it));
             if process.is_alive {
-                let is_owned = process.tool.is_some_and(|it| state.calls.contains_key(&it));
-                if is_settled && !is_owned {
+                if is_sweep && is_settled && owner.is_none() {
                     doomed.insert(member);
                 }
-            } else if is_settled {
+            } else if is_settled || owner.is_some_and(|it| it.leader != Leader::Starting) {
+                // Pela marca, é de uma tool cujo líder é outro: não depende das
+                // que estão sendo criadas, que com muitas chamadas nunca faltam.
                 let _ = reap(member.pid);
                 continue;
             }
@@ -378,8 +422,6 @@ impl Supervisor {
             self.schedule_sweep(state, delay);
             state.orphans = Some(orphans);
         }
-        state.is_sweeping = false;
-        self.settled.notify_all();
     }
 }
 
@@ -501,7 +543,7 @@ impl Running {
         let status = self.leader.and_then(finish_group);
         let mut state = self.supervisor.lock();
         if let Some(call) = state.calls.get_mut(&self.id) {
-            call.leader = Leader::Reaped;
+            call.leader = self.leader.map_or(call.leader, Leader::Reaped);
             call.ending = Some(Ending::new(Duration::ZERO));
             self.supervisor.changed.notify_one();
         }
@@ -553,12 +595,37 @@ fn spawn_alone(id: u64, command: &mut Command) -> io::Result<Child> {
 /// RF-22). Os filhos o herdam. Se não der, a tool roda assim mesmo.
 #[cfg(target_os = "linux")]
 fn prefer_for_oom(child: &Child) {
-    let _ = std::fs::write(format!("/proc/{}/oom_score_adj", child.id()), "1000");
+    prefer(child.id());
+}
+
+fn prefer(pid: impl Display) {
+    let _ = fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
+}
+
+/// Alcança os filhos que o programa criou antes de [`prefer_for_oom`] e os
+/// descendentes deles. `preferred` são os já alcançados, para que cada processo
+/// custe uma só escrita.
+fn prefer_children(table: &[Process], preferred: &mut HashSet<Member>) {
+    let own = getpid().as_raw_pid();
+    let children = table.iter().filter(|it| it.parent == own);
+    let children = children.map(|it| it.member).collect();
+    let alive = relatives(table, None, &children);
+    let alive: HashSet<_> = alive.into_iter().map(|it| it.member).collect();
+    for member in alive.difference(preferred) {
+        prefer(member.pid.as_raw_pid());
+    }
+    *preferred = alive;
 }
 
 fn has_exited(leader: Pid) -> bool {
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     !matches!(waitid(WaitId::Pid(leader), options), Ok(None))
+}
+
+/// Se há um filho terminado à espera de ser recolhido. Não diz qual.
+fn has_exited_child() -> bool {
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    matches!(waitid(WaitId::All, options), Ok(Some(_)))
 }
 
 /// Encerra o que restar no grupo e só então recolhe o líder.

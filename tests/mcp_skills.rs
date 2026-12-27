@@ -14,7 +14,7 @@ use std::{
 };
 
 use common::{
-    Content, FOLDER, Mode, Server, eventually,
+    Content, FOLDER, Metrics, Mode, Server, eventually,
     mcp::{Client, INVALID_PARAMS, values},
 };
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ mcp_tests! {
     both_modes: [
         digests_match_the_content,
         digest_follows_a_change,
+        only_files_that_were_read_stay_in_the_cache,
         clients_without_the_extension_use_the_tools,
         skill_tools_can_be_turned_off,
         paths_outside_the_skill_do_not_exist,
@@ -100,6 +101,34 @@ async fn digest_follows_a_change(mode: Mode) {
     .await;
     let text = client.text("skill://demo/data.bin").await.unwrap();
     assert_eq!(text, "changed");
+}
+
+/// RF-13: do cálculo dos digests, só eles ficam na RAM.
+async fn only_files_that_were_read_stay_in_the_cache(mode: Mode) {
+    const SIZE: u64 = 300 * 1024;
+    let text = "x".repeat(SIZE.try_into().unwrap());
+    let content = content().file("skills/demo/large.txt", &text);
+    let builder = mode.builder(content);
+    let server = builder
+        .env("WLM_METRICS_LISTEN", "127.0.0.1:0")
+        .start()
+        .await;
+    let metrics = Metrics::new(&server).await;
+    let cached = async || metrics.read(["wlm_cache_bytes"]).await[0];
+
+    let mut client = Client::Modern(server.mcp());
+    let list = client.request("skills/list", json!({})).await.unwrap();
+    assert!(list.to_string().contains(&digest(text.as_bytes())));
+    skill(&mut client).await;
+    client.list("resources").await;
+    client.call_tool("list_skills", json!({})).await.unwrap();
+    let listed = cached().await;
+    assert!(0 < listed && listed < SIZE / 2, "{listed}");
+
+    let read = client.text("skill://demo/large.txt").await.unwrap();
+    assert!(read == text);
+    let read = cached().await;
+    assert!(read >= listed + SIZE, "{listed}, depois {read}");
 }
 
 /// RF-16, em todas as versões.

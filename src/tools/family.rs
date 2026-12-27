@@ -23,7 +23,7 @@ pub struct Process {
     /// Falso para o que já terminou e espera ser recolhido.
     pub is_alive: bool,
     /// Tool que o criou. Só para os filhos deste processo, entre os quais estão
-    /// os que perderam o pai.
+    /// os que perderam o pai, mesmo já terminados.
     pub tool: Option<u64>,
 }
 
@@ -48,7 +48,7 @@ pub fn processes() -> Option<Vec<Process>> {
         if read.is_ok()
             && let Some(mut process) = parse(&stat)
         {
-            if process.parent == own.as_raw_pid() && process.is_alive {
+            if process.parent == own.as_raw_pid() {
                 let limits = fs::read_to_string(path.join("limits"));
                 process.tool = limits.ok().and_then(|it| mark::parse(&it, own));
             }

@@ -633,6 +633,28 @@ async fn tools_are_the_first_to_go_without_memory() {
     assert_eq!(rig.run(json!({})).await, ToolOutput::success("1000\n"));
 }
 
+/// RF-22: um filho criado antes de o servidor gravar o valor nasce sem ele. Aqui,
+/// ele o apaga.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn children_born_too_early_are_also_the_first_to_go() {
+    // Cada processo é alcançado uma vez. Se a varredura passar antes de ele
+    // apagar o valor, vale o seguinte.
+    let script = r#"attempt() {
+            read -r pid rest < /proc/self/stat
+            echo 0 > /proc/$pid/oom_score_adj
+            [ "$(cat /proc/$pid/oom_score_adj)" = 0 ] || exit 2
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+                [ "$(cat /proc/$pid/oom_score_adj)" = 1000 ] && exit 0
+                sleep 0.1
+            done
+            exit 1
+        }
+        for i in 1 2 3 4; do (attempt) && echo found && exit; done"#;
+    let rig = Rig::script(script, "timeout: 30s");
+    assert_eq!(rig.run(json!({})).await, ToolOutput::success("found\n"));
+}
+
 /// Os órfãos que terminam são recolhidos, mesmo durante uma tool longa.
 #[cfg(target_os = "linux")]
 #[tokio::test]
