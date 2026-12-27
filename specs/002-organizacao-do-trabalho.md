@@ -37,6 +37,8 @@ Claude Code. As regras comuns ficam em [AGENTS.md](../AGENTS.md) e cada papel te
 
 O conteúdo de cada nível está em [010](010-qualidade-e-observabilidade.md).
 
+Teste que esgota recursos roda só em container com limites de memória (sem swap extra), CPU e processos, para sozinho em uma quantidade definida e não usa recurso que escape desses limites, como IPC System V sem `sysctls`. Container privilegiado ou com acesso à máquina é proibido. Um teste assim já afetou outro projeto na mesma máquina.
+
 ## Fila de tarefas
 `tasks/` fica fora do Git e só existe no checkout principal. Só o coordenador escreve na fila; ele passa a cada agente o texto completo da tarefa.
 

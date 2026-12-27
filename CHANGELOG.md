@@ -23,4 +23,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Métricas Prometheus opcionais, em endereço separado.
 - Imagem completa, com Python e Node.
 - Proteção dos tokens contra leitura pelas tools.
+- Tetos no compose para `/tmp`, `/run`, `/dev/shm` e IPC System V, para uma tool não esgotar a memória.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
