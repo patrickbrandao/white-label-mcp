@@ -24,10 +24,10 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - `revisor`: suíte de conformidade e testes do HTTP+SSE.
 - **Antes de abrir as frentes:** definir em `src/` a interface entre protocolo e conteúdo.
 - **Critério de saída:**
-  - [ ] Conformidade aprovada nos cenários aplicáveis de ciclo de vida, transporte, prompts e resources, e testes próprios de 2025-03-26 aprovados.
-  - [ ] Ciclo HTTP+SSE completo nos testes próprios.
-  - [ ] Os dois modos funcionam, com autodetecção.
-  - [ ] Critérios de aceite de 005 atendidos.
+  - [x] Conformidade aprovada nos cenários aplicáveis de ciclo de vida, transporte, prompts e resources, e testes próprios de 2025-03-26 aprovados. O cenário `server-stateless` depende também de tools em execução e fecha na fase 3.
+  - [x] Ciclo HTTP+SSE completo nos testes próprios.
+  - [x] Os dois modos funcionam, com autodetecção.
+  - [x] Critérios de aceite de 005 atendidos.
 
 ## Fase 3 — Tools, skills e acesso
 - **Objetivo:** produto completo em funções.
