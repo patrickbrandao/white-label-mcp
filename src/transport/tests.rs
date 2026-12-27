@@ -105,6 +105,9 @@ impl<A: ActiveServer> ToolRunner<A> for Runner {
             _ => {}
         }
         state.finished.fetch_add(1, SeqCst);
+        if call.tool.name() == "large" {
+            return Ok(ToolOutput::success("x".repeat(128 * 1024)));
+        }
         Ok(ToolOutput::success(format!("for {}", self.client.ip)))
     }
 }
@@ -128,7 +131,7 @@ impl RequestObserver for Log {
         self.0.lock().unwrap().push(format!(
             "{} {} {} {} {} {} {} {:?}",
             record.http_method,
-            record.endpoint.as_str(),
+            text(record.endpoint.map(Endpoint::as_str)),
             text(record.server),
             text(record.version.map(Version::as_str)),
             text(record.method),
@@ -164,7 +167,7 @@ struct Harness {
 fn demo() -> MemoryServer {
     let server = MemoryServer::new("demo");
     server.set_instructions(Some("Use with care"));
-    for name in ["echo", "stuck", "panics"] {
+    for name in ["echo", "stuck", "panics", "large"] {
         let command = Command {
             program: "echo".into(),
             arguments: Box::new([]),
@@ -541,6 +544,11 @@ async fn each_mode_has_its_routes() {
             assert_eq!(harness.send(request).await.status(), expected, "{path}");
         }
     }
+    // 010 RF-14: até uma rota que não existe tem registro.
+    single.log.take();
+    let request = request_to(Method::PUT, "/token?a=token");
+    assert_eq!(single.send(request).await.status(), 404);
+    single.log.assert(&["PUT - - - - - - Refused(404)"]);
 }
 
 #[tokio::test]
@@ -781,6 +789,51 @@ async fn slow_body_is_refused_after_the_deadline() {
     assert_eq!(reply.status(), 408);
     assert_eq!(reply.header("connection"), Some("close"));
     assert_eq!(started.elapsed().as_secs(), 30);
+}
+
+#[tokio::test(start_paused = true)]
+async fn body_without_progress_is_refused_early() {
+    let harness = Harness::new();
+    for sent in [1, 100_000] {
+        let (sender, receiver) = mpsc::channel(1);
+        sender.send(vec![b' '; sent]).await.unwrap();
+        let started = Instant::now();
+        let reply = harness.send(post(&[], Body::new(Trickle(receiver)))).await;
+        assert_eq!(reply.status(), 408);
+        assert_eq!(started.elapsed().as_secs(), 5);
+    }
+    assert_eq!(harness.service.bodies.free(), 8 * BODY_MAX);
+}
+
+/// Juntos, os corpos passam muito do teto, e todos chegam pela metade ao mesmo
+/// tempo. Ainda assim, um deles sempre pode terminar.
+#[tokio::test(start_paused = true)]
+async fn partial_bodies_do_not_wait_for_each_other() {
+    let harness = Harness::new();
+    let session = harness.open("2025-11-25").await;
+    let mut body = message(json!(1), "ping", json!({}))
+        .to_string()
+        .into_bytes();
+    body.resize(BODY_MAX, b' ');
+    let started = Instant::now();
+    let sent = (0..24).map(|_| {
+        let (sender, receiver) = mpsc::channel(1);
+        let body = body.clone();
+        tokio::spawn(async move {
+            for chunk in body.chunks(16 * 1024) {
+                // Todos avançam no mesmo passo.
+                sleep(Duration::from_millis(1)).await;
+                sender.send(chunk.to_vec()).await.unwrap();
+            }
+        });
+        let request = raw("2025-11-25", &session, Body::new(Trickle(receiver)));
+        tokio::spawn(Arc::clone(&harness.service).handle(request))
+    });
+    for reply in Vec::from_iter(sent) {
+        assert_eq!(reply.await.unwrap().status(), 200);
+    }
+    assert!(started.elapsed() < LIMIT, "{:?}", started.elapsed());
+    assert_eq!(harness.service.bodies.free(), 8 * BODY_MAX);
 }
 
 /// Teto global: os corpos grandes esperam a vez, e os pequenos, não.
@@ -1511,6 +1564,128 @@ async fn sse_limits_the_pending_requests() {
     assert_eq!(reply.status(), 202);
     assert_eq!(connection.channel.message().await["id"], 99);
     assert_eq!(harness.server.uses(), 0);
+}
+
+/// RF-29: teto de bytes das requisições, por conexão e no processo.
+#[tokio::test]
+async fn sse_limits_the_bytes_of_pending_requests() {
+    let harness = Harness::new();
+    let ping = |size: usize| {
+        let mut body = message(json!(1), "ping", json!({}))
+            .to_string()
+            .into_bytes();
+        body.resize(size, b' ');
+        body
+    };
+    let mut open = Vec::new();
+    let mut accepted = 0;
+    for _ in 0..5 {
+        let mut connection = Connection::ready(&harness).await;
+        assert!(connection.channel.is_quiet().await);
+        // Uma requisição pequena sempre cabe em uma conexão livre.
+        connection.start(&harness, 0, "ping", json!({})).await;
+        loop {
+            let reply = harness.send(connection.post(ping(200 * 1024))).await;
+            if reply.status() != 202 {
+                assert_eq!(reply.status(), 503);
+                assert_eq!(reply.header("retry-after"), Some("5"));
+                break;
+            }
+            accepted += 1;
+        }
+        open.push(connection);
+    }
+    // 5 por conexão, até faltar espaço no processo.
+    assert_eq!(accepted, 20);
+    // Nada disso ocupa o teto dos corpos do outro transporte.
+    assert_eq!(harness.service.bodies.free(), 8 * BODY_MAX);
+    for connection in &mut open[..4] {
+        for _ in 0..6 {
+            connection.channel.message().await;
+        }
+        assert!(connection.channel.is_quiet().await);
+    }
+    // O maior corpo aceito cabe em uma conexão sem outro pendente.
+    let reply = harness.send(open[0].post(ping(BODY_MAX))).await;
+    assert_eq!(reply.status(), 202);
+    drop(open);
+    assert_eq!(harness.service.connections.free(), [4 * BODY_MAX; 2]);
+}
+
+/// RF-29: a tool só começa quando a resposta dela tem lugar.
+#[tokio::test]
+async fn sse_tools_wait_for_the_client_to_read() {
+    let harness = Harness::new();
+    let mut connection = Connection::ready(&harness).await;
+    assert!(connection.channel.is_quiet().await);
+    let large = json!({"name": "large"});
+    for id in 0..32 {
+        connection
+            .start(&harness, id, "tools/call", large.clone())
+            .await;
+    }
+    sleep(Duration::from_millis(50)).await;
+    // 1 MiB, com 128 KiB cada.
+    let finished = harness.tools.finished();
+    assert!((6..=8).contains(&finished), "{finished}");
+    // Outro cliente não é afetado.
+    let mut other = Connection::ready(&harness).await;
+    let found = other.call(&harness, "tools/call", large).await;
+    assert_eq!(found["result"]["isError"], false);
+
+    let mut ids = Vec::new();
+    for _ in 0..32 {
+        let found = connection.channel.message().await;
+        assert_eq!(found["result"]["isError"], false);
+        ids.push(found["id"].as_i64().unwrap());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, Vec::from_iter(0..32));
+    drop((connection, other));
+    assert_eq!(harness.service.connections.free(), [4 * BODY_MAX; 2]);
+}
+
+/// Se os outros clientes ocupam tudo, a espera tem prazo e termina em erro.
+#[tokio::test(start_paused = true)]
+async fn sse_tool_without_space_is_answered_with_an_error() {
+    let harness = Harness::new();
+    let mut stalled = Vec::new();
+    for _ in 0..40 {
+        let mut connection = Connection::ready(&harness).await;
+        assert!(connection.channel.is_quiet().await);
+        connection
+            .start(&harness, 1, "tools/call", json!({"name": "large"}))
+            .await;
+        stalled.push(connection);
+    }
+    let mut connection = Connection::ready(&harness).await;
+    sleep(Duration::from_secs(1)).await;
+    let finished = harness.tools.finished();
+    harness.log.take();
+    let echo = json!({"name": "echo"});
+    connection
+        .start(&harness, 1, "tools/call", echo.clone())
+        .await;
+    connection.start(&harness, 2, "ping", json!({})).await;
+    // O resto da conexão continua.
+    assert_eq!(connection.channel.message().await["id"], 2);
+    // Só comentários, até o prazo vencer.
+    for _ in 0..2 {
+        assert_eq!(connection.channel.chunk().await.unwrap().unwrap(), ":\n\n");
+    }
+    sleep(Duration::from_secs(5)).await;
+    let found = connection.channel.message().await;
+    assert_eq!(
+        (&found["id"], &found["error"]["code"]),
+        (&json!(1), &json!(-32603))
+    );
+    assert_eq!(harness.tools.finished(), finished);
+    let expected = "POST /messages demo 2024-11-05 tools/call - echo Answered(Error(-32603))";
+    assert!(harness.log.take().iter().any(|line| line == expected));
+
+    drop(stalled);
+    let found = connection.call(&harness, "tools/call", echo).await;
+    assert_eq!(found["result"]["isError"], false);
 }
 
 #[tokio::test(start_paused = true)]

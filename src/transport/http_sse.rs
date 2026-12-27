@@ -3,8 +3,9 @@
 //!
 //! O corpo da resposta de `/sse` atende as requisições, uma de cada vez, e só
 //! começa a seguinte depois de entregar a anterior. Assim, um cliente que não lê
-//! acumula no máximo [`PENDING_MAX`] requisições, nunca respostas. As tools são a
-//! exceção: demoram, por isso cada uma tem a própria tarefa.
+//! acumula requisições, nunca respostas. As tools são a exceção: demoram, por
+//! isso cada uma tem a própria tarefa, que só começa quando há espaço para a
+//! resposta. Tudo o que se acumula tem um teto de bytes; ver [`Backlog`].
 
 use std::{
     collections::HashMap,
@@ -24,7 +25,8 @@ use tokio::{
 
 use super::{
     Active, Service, Visit, accepts,
-    body::Room,
+    backlog::{Backlog, ProcessBacklog, Space},
+    body::{Room, SMALL},
     observer::Ending,
     session::SessionId,
     stream::{self, Outlet},
@@ -37,7 +39,8 @@ use crate::{
         source::{ActiveServer, ContentSource, LoadFailed, PartReader, ServerHandle},
     },
     protocol::{
-        Accepted, Answer, Calls, Feed, Incoming, Outcome, Reply, Status, ToolRunner, Version,
+        Accepted, Answer, Calls, Feed, Incoming, Outcome, Rejection, Reply, Status, ToolRunner,
+        Version,
     },
 };
 
@@ -52,6 +55,7 @@ const UNKNOWN_SESSION: &str = "Session not found";
 pub(super) struct Connections<P> {
     open: Mutex<HashMap<SessionId, Arc<Connection<P>>>>,
     calls: Calls,
+    backlog: ProcessBacklog,
 }
 
 struct Connection<P> {
@@ -59,15 +63,23 @@ struct Connection<P> {
     server: Option<Box<str>>,
     /// Versão negociada; vazia até o `initialize`.
     version: OnceLock<Version>,
-    /// Nunca passa de [`PENDING_MAX`], por causa de `pending`.
+    /// Nunca passa de [`PENDING_MAX`], por causa de `slots`.
     queue: mpsc::UnboundedSender<Item<P>>,
-    pending: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
+    backlog: Backlog,
 }
 
 /// O que o corpo de `/sse` tem a fazer.
 struct Item<P> {
     work: Work<P>,
-    _pending: OwnedSemaphorePermit,
+    _pending: Pending,
+}
+
+/// O que uma requisição ocupa até o fim do envio da resposta.
+struct Pending {
+    _slot: OwnedSemaphorePermit,
+    /// Da requisição ou, em uma tool já atendida, da resposta.
+    space: Option<Space>,
 }
 
 enum Work<P> {
@@ -83,7 +95,6 @@ struct Done<P> {
     reply: Reply<P>,
     /// Versão negociada, em um `initialize`.
     version: Option<Version>,
-    room: Room,
 }
 
 impl<P> Connections<P> {
@@ -91,6 +102,7 @@ impl<P> Connections<P> {
         Self {
             open: Mutex::default(),
             calls,
+            backlog: ProcessBacklog::default(),
         }
     }
 
@@ -106,6 +118,12 @@ impl<P> Connections<P> {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.table().len()
+    }
+
+    /// Espaço livre no processo para requisições e para respostas.
+    #[cfg(test)]
+    pub fn free(&self) -> [usize; 2] {
+        self.backlog.free()
     }
 }
 
@@ -129,12 +147,14 @@ impl<P> Drop for Registration<P> {
 /// panic, a conexão é fechada: o cliente não pode esperar para sempre.
 struct Delivery<P> {
     connection: Arc<Connection<P>>,
-    pending: Option<OwnedSemaphorePermit>,
+    pending: Option<Pending>,
 }
 
 impl<P> Delivery<P> {
-    fn send(&mut self, work: Work<P>) {
-        if let Some(pending) = self.pending.take() {
+    /// `space` é o da resposta, e toma o lugar do que a requisição ocupava.
+    fn send(&mut self, work: Work<P>, space: Option<Space>) {
+        if let Some(mut pending) = self.pending.take() {
+            pending.space = space;
             // Se a conexão já fechou, não há a quem entregar.
             let _ = self.connection.push(work, pending);
         }
@@ -143,13 +163,13 @@ impl<P> Delivery<P> {
 
 impl<P> Drop for Delivery<P> {
     fn drop(&mut self) {
-        self.send(Work::Broken);
+        self.send(Work::Broken, None);
     }
 }
 
 impl<P> Connection<P> {
     /// `false` se a conexão já fechou.
-    fn push(&self, work: Work<P>, pending: OwnedSemaphorePermit) -> bool {
+    fn push(&self, work: Work<P>, pending: Pending) -> bool {
         let item = Item {
             work,
             _pending: pending,
@@ -158,7 +178,21 @@ impl<P> Connection<P> {
     }
 
     fn is_idle(&self) -> bool {
-        self.pending.available_permits() == PENDING_MAX
+        self.slots.available_permits() == PENDING_MAX
+    }
+
+    /// Lugar para uma requisição cujo corpo tem `bytes`. A única de uma conexão,
+    /// se pequena, não depende das outras conexões: nenhum cliente parado impede
+    /// os demais de continuar, uma requisição de cada vez.
+    fn admit(&self, process: &ProcessBacklog, bytes: usize) -> Option<Pending> {
+        let is_exempt = self.is_idle() && bytes <= SMALL;
+        let slot = Arc::clone(&self.slots).try_acquire_owned().ok()?;
+        let space = if is_exempt {
+            None
+        } else {
+            Some(self.backlog.request(process, bytes)?)
+        };
+        Some(Pending { _slot: slot, space })
     }
 }
 
@@ -166,13 +200,42 @@ impl<A: ActiveServer, R: ToolRunner<A>> Job<A, R> {
     async fn done(self, call: crate::protocol::Call) -> Option<Done<A::Parts>> {
         let version = self.request.is_initialize().then(|| self.request.version());
         match self.run(Some(call)).await? {
-            (Answer::Reply(reply), room) => Some(Done {
+            (Answer::Reply(reply), _) => Some(Done {
                 version: version.filter(|_| reply.outcome() == Outcome::Success),
                 reply,
-                room,
             }),
             // Só existe em 2026-07-28, que este transporte não atende.
             (Answer::Listen(_), _) => None,
+        }
+    }
+
+    /// Uma tool, que só começa quando há espaço para a resposta.
+    async fn done_with_space(
+        mut self,
+        call: crate::protocol::Call,
+        connection: &Connection<A::Parts>,
+        process: &ProcessBacklog,
+    ) -> Option<(Done<A::Parts>, Option<Space>)> {
+        // A espera também aparece no log, se for cancelada.
+        self.tracker.set_request(&self.request);
+        let limit = usize::try_from(self.server.limits().tool_max_output).unwrap_or(usize::MAX);
+        let Some(mut space) = call.run(connection.backlog.answer(process, limit)).await? else {
+            let rejection = Rejection::busy(self.request.id().clone());
+            let outcome = Outcome::Error(rejection.code());
+            self.tracker.finish(Ending::Answered(outcome));
+            return Some((Done::from(rejection), None));
+        };
+        let done = self.done(call).await?;
+        space.resize(done.reply.size());
+        Some((done, Some(space)))
+    }
+}
+
+impl<P> From<Rejection> for Done<P> {
+    fn from(rejection: Rejection) -> Self {
+        Self {
+            reply: rejection.into(),
+            version: None,
         }
     }
 }
@@ -199,7 +262,8 @@ where
             server: visit.name.map(Into::into),
             version: OnceLock::new(),
             queue,
-            pending: Arc::new(Semaphore::new(PENDING_MAX)),
+            slots: Arc::new(Semaphore::new(PENDING_MAX)),
+            backlog: Backlog::default(),
         });
         self.connections.table().insert(id, Arc::clone(&connection));
         let registration = Registration {
@@ -273,7 +337,9 @@ where
             let status = StatusCode::NOT_FOUND;
             return visit.tracker.refuse_with(status, UNKNOWN_SESSION);
         };
-        let (body, room) = match visit.read(&self.bodies, body).await {
+        // O espaço que o corpo ocupou na leitura é devolvido no fim deste POST;
+        // daqui em diante vale o teto deste transporte.
+        let (body, _room) = match visit.read(&self.bodies, body).await {
             Ok(read) => read,
             Err(status) => return visit.refuse_body(status),
         };
@@ -301,7 +367,7 @@ where
             }
             Err(rejection) => Err(rejection),
         };
-        let Ok(pending) = Arc::clone(&connection.pending).try_acquire_owned() else {
+        let Some(pending) = connection.admit(&self.connections.backlog, body.len()) else {
             return visit.tracker.refuse(StatusCode::SERVICE_UNAVAILABLE);
         };
         let request = match request {
@@ -310,12 +376,8 @@ where
                 visit.set_refused(&body);
                 let outcome = Outcome::Error(rejection.code());
                 visit.tracker.finish(Ending::Answered(outcome));
-                let done = Done {
-                    reply: Reply::from(rejection),
-                    version: None,
-                    room,
-                };
-                connection.push(Work::Done(Some(Box::new(done))), pending);
+                let done = Box::new(Done::from(rejection));
+                connection.push(Work::Done(Some(done)), pending);
                 return StatusCode::ACCEPTED.into_response();
             }
         };
@@ -334,16 +396,19 @@ where
             server: visit.server.enter(),
             tools: (self.tools)(visit.client),
             tracker: visit.tracker,
-            room,
+            room: Room::default(),
         };
         if is_tool {
             let mut delivery = Delivery {
                 connection,
                 pending: Some(pending),
             };
+            let connections = Arc::clone(&self.connections);
             tokio::spawn(async move {
-                let done = job.done(call).await;
-                delivery.send(Work::Done(done.map(Box::new)));
+                let connection = Arc::clone(&delivery.connection);
+                let answered = job.done_with_space(call, &connection, &connections.backlog);
+                let (done, space) = answered.await.unzip();
+                delivery.send(Work::Done(done.map(Box::new)), space.flatten());
             });
         } else {
             connection.push(Work::Request(Box::pin(job.done(call))), pending);
@@ -358,6 +423,8 @@ async fn answer<P: PartReader>(
     connection: &Connection<P>,
     outlet: &Outlet,
 ) -> Result<(), LoadFailed> {
+    // Desde já: a leitura do disco demora mais que a chegada de outra requisição.
+    let _delivery = connection.backlog.deliver().await;
     let done = match item.work {
         Work::Request(request) => request.await,
         Work::Done(done) => done.map(|done| *done),
@@ -370,7 +437,6 @@ async fn answer<P: PartReader>(
         // Vale a primeira negociação.
         let _ = connection.version.set(version);
     }
-    let _room = done.room;
     let mut reply = match done.reply.whole() {
         Ok(message) => {
             outlet.event(message).await;

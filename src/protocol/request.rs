@@ -54,6 +54,10 @@ pub(super) enum Call {
     Listen(Interest),
 }
 
+/// Maior soma dos tamanhos das URIs de uma assinatura (004 RF-11). Elas ficam na
+/// RAM enquanto o canal estiver aberto.
+const URIS_MAX_BYTES: usize = 64 * 1024;
+
 /// Chave do último item da página anterior.
 type Cursor = Option<Box<str>>;
 
@@ -168,7 +172,7 @@ impl Request {
                 uri: read::<Located<'_>>(params)?.uri.into(),
             },
             "subscriptions/listen" if stateless => {
-                Call::Listen(read::<Listen<'_>>(params)?.notifications.into_interest())
+                Call::Listen(read::<Listen<'_>>(params)?.notifications.into_interest()?)
             }
             _ => return Err(Failure::method_not_found(version)),
         };
@@ -247,18 +251,24 @@ struct Filter<'a> {
 }
 
 impl Filter<'_> {
-    /// URIs que nunca poderiam ser publicadas ficam de fora, sem erro.
-    fn into_interest(self) -> Interest {
+    /// URIs que nunca poderiam ser publicadas ficam de fora, sem erro, mas contam
+    /// no limite.
+    fn into_interest(self) -> Result<Interest, Failure> {
         let uris = self.resource_subscriptions.unwrap_or_default().0;
+        if uris.iter().map(|uri| uri.len()).sum::<usize>() > URIS_MAX_BYTES {
+            return Err(Failure::invalid_params(
+                "Invalid params: resourceSubscriptions has more than 64 KiB of URIs",
+            ));
+        }
         let mut uris = Vec::from_iter(uris.iter().filter_map(|uri| ResourceUri::parse(uri)));
         uris.sort_unstable();
         uris.dedup();
         uris.shrink_to_fit();
-        Interest {
+        Ok(Interest {
             tools: self.tools_list_changed == Some(true),
             prompts: self.prompts_list_changed == Some(true),
             resources: self.resources_list_changed == Some(true),
             uris,
-        }
+        })
     }
 }

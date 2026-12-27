@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::{
-    http::{Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -19,6 +19,9 @@ use crate::{
 /// Maior parte de um texto do cliente guardada para o log: 256 caracteres de até
 /// 4 bytes.
 const TEXT_MAX: usize = 1024;
+/// Segundos até tentar de novo, em um 503 por falta de espaço. Quase todo espaço
+/// é liberado antes; o de um cliente parado, em até 30 s.
+const RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
 
 /// Recebe cada requisição que termina.
 ///
@@ -31,7 +34,9 @@ pub trait RequestObserver: Send + Sync + 'static {
 /// Uma requisição terminada. Não traz token, sessão, parâmetros nem conteúdo.
 #[derive(Clone, Copy, Debug)]
 pub struct Record<'a> {
-    pub endpoint: Endpoint,
+    /// `None` em uma rota que não existe. O caminho fica de fora: alguém pode ter
+    /// posto um token nele.
+    pub endpoint: Option<Endpoint>,
     pub http_method: &'a Method,
     /// Campo `server` dos logs. `None` se o servidor MCP não foi aberto.
     pub server: Option<&'a str>,
@@ -77,7 +82,7 @@ impl RequestObserver for Unobserved {
 pub(super) struct Tracker {
     observer: Arc<dyn RequestObserver>,
     started: Instant,
-    endpoint: Endpoint,
+    endpoint: Option<Endpoint>,
     http_method: Method,
     client: ClientIp,
     server: Option<Box<str>>,
@@ -92,7 +97,7 @@ pub(super) struct Tracker {
 impl Tracker {
     pub fn new(
         observer: &Arc<dyn RequestObserver>,
-        endpoint: Endpoint,
+        endpoint: Option<Endpoint>,
         http_method: &Method,
         client: ClientIp,
     ) -> Self {
@@ -137,7 +142,13 @@ impl Tracker {
     /// Recusa sem corpo.
     pub fn refuse(self, status: StatusCode) -> Response {
         self.finish(Ending::Refused(status));
-        status.into_response()
+        let mut response = status.into_response();
+        // Daqui, 503 é sempre falta de espaço.
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            let headers = response.headers_mut();
+            headers.insert(header::RETRY_AFTER, RETRY_AFTER);
+        }
+        response
     }
 
     /// Recusa do transporte com o motivo em JSON-RPC, sem `id`.

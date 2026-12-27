@@ -22,6 +22,7 @@
 //! IP do cliente, `Origin`, servidor MCP e token; só então o corpo é lido e
 //! entregue ao protocolo. Ver [`Access`].
 
+mod backlog;
 mod body;
 mod http_sse;
 pub mod observer;
@@ -189,16 +190,18 @@ where
 
     async fn handle(self: Arc<Self>, request: Request) -> Response {
         let (parts, body) = request.into_parts();
-        let Some((name, endpoint)) = Endpoint::locate(parts.uri.path()) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
         // Sempre presente, posto por `server::serve`. Sem ele, não há como saber
         // se os cabeçalhos do proxy são confiáveis.
         let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
         let client = self.access.client_ip(&parts.headers, peer.ip());
+        let located = Endpoint::locate(parts.uri.path());
+        let endpoint = located.map(|(_, endpoint)| endpoint);
         let mut tracker = Tracker::new(&self.observer, endpoint, &parts.method, client);
+        let Some((name, endpoint)) = located else {
+            return tracker.refuse(StatusCode::NOT_FOUND);
+        };
         let cors = match self.access.check_origin(&parts.headers) {
             Ok(cors) => cors,
             Err(denied) => {

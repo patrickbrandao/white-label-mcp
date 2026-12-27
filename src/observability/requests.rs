@@ -23,10 +23,11 @@ fn describe(mut event: Event, record: &Record<'_>) -> Event {
     if let Some(server) = record.server {
         event = event.server(server);
     }
-    event = event
-        .field("endpoint", record.endpoint.as_str())
-        // O HTTP aceita qualquer palavra como método.
-        .client_text("http_method", record.http_method.as_str());
+    if let Some(endpoint) = record.endpoint {
+        event = event.field("endpoint", endpoint.as_str());
+    }
+    // O HTTP aceita qualquer palavra como método.
+    event = event.client_text("http_method", record.http_method.as_str());
     if let Some(method) = record.method {
         event = event.field("method", method);
     } else if let Some(method) = record.raw_method {
@@ -71,7 +72,7 @@ mod tests {
 
     fn record(http_method: &Method) -> Record<'_> {
         Record {
-            endpoint: Endpoint::Mcp,
+            endpoint: Some(Endpoint::Mcp),
             http_method,
             server: None,
             client: ClientIp {
@@ -118,9 +119,13 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_left_out() {
-        let event = render(&record(&Method::GET));
+        let event = render(&Record {
+            endpoint: None,
+            ..record(&Method::GET)
+        });
         assert_eq!(event["server"], Value::Null);
         for name in [
+            "endpoint",
             "method",
             "raw_method",
             "item",

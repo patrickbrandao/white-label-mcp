@@ -1492,11 +1492,22 @@ async fn subscriptions_are_limited_and_validated() {
     let server = server();
     let uris =
         |count: usize| Vec::from_iter((0..count).map(|index| format!("wlm://resources/{index}")));
-    let filter = json!({"notifications": {"resourceSubscriptions": uris(256)}});
-    let body = body(MODERN, "subscriptions/listen", filter);
-    assert!(accept(MODERN, &body).is_ok());
+    // 256 URIs que somam 64 KiB, mais `extra`.
+    let long = |extra: usize| {
+        let mut uris = uris(256);
+        uris.iter_mut()
+            .for_each(|uri| *uri = format!("{uri:a<256}"));
+        uris[0].push_str(&"a".repeat(extra));
+        uris
+    };
+    for uris in [uris(256), long(0)] {
+        let filter = json!({"notifications": {"resourceSubscriptions": uris}});
+        let body = body(MODERN, "subscriptions/listen", filter);
+        assert!(accept(MODERN, &body).is_ok());
+    }
     for params in [
         json!({"notifications": {"resourceSubscriptions": uris(257)}}),
+        json!({"notifications": {"resourceSubscriptions": long(1)}}),
         json!({"notifications": {"resourceSubscriptions": "x"}}),
         json!({"notifications": {"toolsListChanged": 1}}),
         json!({"notifications": 1}),

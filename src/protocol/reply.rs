@@ -89,6 +89,16 @@ impl Memory {
         Self::Blob { bytes, position: 0 }
     }
 
+    /// Bytes que ficam na RAM até o fim do envio. Um prompt só cita o que a
+    /// requisição trouxe.
+    fn size(&self) -> usize {
+        match self {
+            Self::Text { text, .. } => text.as_str().len(),
+            Self::Blob { bytes, .. } => bytes.len(),
+            Self::Prompt(_) => 0,
+        }
+    }
+
     /// Escreve até [`PART_MAX`] bytes do conteúdo. `false` quando acabou.
     fn fill(&mut self, out: &mut Vec<u8>) -> bool {
         match self {
@@ -209,6 +219,16 @@ impl<P> Reply<P> {
 
     pub fn outcome(&self) -> Outcome {
         self.outcome
+    }
+
+    /// Bytes que a resposta ocupa enquanto espera o envio. O conteúdo
+    /// compartilhado com o cache também conta: ele pode já ter saído de lá.
+    pub fn size(&self) -> usize {
+        let rest = self.rest.as_ref().map_or(0, |rest| match &rest.source {
+            Source::Memory(memory) => memory.size(),
+            Source::Parts { .. } => 0,
+        });
+        self.head.capacity() + rest
     }
 
     /// A resposta inteira, se ela não vier em partes. Permite informar o

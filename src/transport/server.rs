@@ -58,7 +58,7 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(200);
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 /// Resposta a uma conexão acima do teto.
 const OVERLOADED: &[u8] =
-    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n";
 
 /// Limites do laço de conexões.
 #[derive(Clone, Copy, Debug)]
@@ -748,6 +748,7 @@ mod tests {
         let mut refused = TcpStream::connect(address).await.unwrap();
         let answer = read_to_close(&mut refused).await;
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        assert!(answer.contains("\r\nRetry-After: 5\r\n"), "{answer}");
 
         open.pop();
         let started = Instant::now();

@@ -153,6 +153,12 @@ impl Rejection {
         Failure::invalid_request(message).into_rejection(None)
     }
 
+    /// Requisição que esperou demais por espaço na RAM.
+    pub fn busy(id: RequestId) -> Self {
+        let message = "Server busy, try again later";
+        Failure::new(Status::Answered, INTERNAL_ERROR, message).into_rejection(Some(id))
+    }
+
     pub fn status(&self) -> Status {
         self.failure.status
     }
