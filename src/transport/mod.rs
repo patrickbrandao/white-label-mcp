@@ -23,6 +23,7 @@
 //! entregue ao protocolo. Ver [`Access`].
 
 mod body;
+mod http_sse;
 pub mod observer;
 pub mod server;
 mod session;
@@ -37,13 +38,14 @@ use axum::{
     Router,
     body::Body,
     extract::{ConnectInfo, Request},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request},
     response::{IntoResponse, Response},
     routing::get,
 };
 
 use self::{
     body::{Bodies, ReadBody},
+    http_sse::Connections,
     observer::{Ending, RequestObserver, Tracker},
     server::Shutdown,
     session::Sessions,
@@ -51,9 +53,9 @@ use self::{
 use crate::{
     access::{Access, ClientIp},
     config::Config,
-    content::source::{ContentSource, ServerHandle},
+    content::source::{ActiveServer, ContentSource, OpenError, ServerHandle},
     observability::health,
-    protocol::{Calls, Protocol, ToolRunner},
+    protocol::{Calls, Incoming, Protocol, Rejection, ToolRunner},
 };
 
 /// Intervalo entre comentários em um canal aberto (004 RF-11 e RF-16).
@@ -94,27 +96,36 @@ where
 }
 
 type Active<S> = <<S as ContentSource>::Server as ServerHandle>::Active;
+type Parts<S> = <Active<S> as ActiveServer>::Parts;
 
 /// Rota do MCP, sem a pasta do servidor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Endpoint {
     /// `/mcp`: Streamable HTTP.
     Mcp,
+    /// `/sse`: conexão do HTTP+SSE.
+    Sse,
+    /// `/messages`: mensagens do HTTP+SSE.
+    Messages,
 }
 
 impl Endpoint {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mcp => "/mcp",
+            Self::Sse => "/sse",
+            Self::Messages => "/messages",
         }
     }
 
-    /// Separa `/<pasta>/mcp`. A pasta não é decodificada: um nome válido nunca
+    /// Separa `/<pasta>/mcp` e as demais. A pasta não é decodificada: um nome válido nunca
     /// precisa de `%`.
     fn locate(path: &str) -> Option<(Option<&str>, Self)> {
         let (folder, last) = path.rsplit_once('/')?;
         let endpoint = match last {
             "mcp" => Self::Mcp,
+            "sse" => Self::Sse,
+            "messages" => Self::Messages,
             _ => return None,
         };
         match folder.strip_prefix('/') {
@@ -124,7 +135,7 @@ impl Endpoint {
     }
 }
 
-struct Service<S, F> {
+struct Service<S: ContentSource, F> {
     source: S,
     tools: F,
     access: Access,
@@ -132,13 +143,14 @@ struct Service<S, F> {
     bodies: Bodies,
     calls: Calls,
     sessions: Arc<Sessions>,
+    connections: Arc<Connections<Parts<S>>>,
     observer: Arc<dyn RequestObserver>,
     shutdown: Shutdown,
 }
 
 /// Requisição com o acesso já conferido e o corpo ainda não lido.
 struct Visit<'a, H> {
-    parts: &'a Parts,
+    parts: &'a request::Parts,
     /// Nome que veio na URL.
     name: Option<&'a str>,
     client: ClientIp,
@@ -167,6 +179,7 @@ where
             access: Access::new(config),
             protocol: Protocol::new(config.refresh_mode, config.refresh_interval),
             bodies: Bodies::new(BODY_TIMEOUT),
+            connections: Arc::new(Connections::new(calls.clone())),
             calls,
             sessions: Arc::new(sessions),
             observer,
@@ -198,8 +211,11 @@ where
             return response;
         }
         let opened = self.source.open(name).await;
-        if let Ok(server) = &opened {
-            tracker.set_server(server.label());
+        match (&opened, name) {
+            (Ok(server), _) => tracker.set_server(server.label()),
+            // A pasta existe, portanto o nome já foi conferido.
+            (Err(OpenError::Unavailable), Some(name)) => tracker.set_server(name),
+            (Err(_), _) => {}
         }
         let mut response = match self.access.admit(&parts.headers, opened) {
             Err(denied) => {
@@ -216,6 +232,8 @@ where
                 };
                 match endpoint {
                     Endpoint::Mcp => self.streamable(visit, body).await,
+                    Endpoint::Sse => self.connect(visit),
+                    Endpoint::Messages => self.receive(visit, body).await,
                 }
             }
         };
@@ -291,6 +309,22 @@ impl<H> Visit<'_, H> {
         let close = HeaderValue::from_static("close");
         response.headers_mut().insert(header::CONNECTION, close);
         response
+    }
+
+    /// Recusa do protocolo a um corpo que pôde ser lido.
+    fn reject(mut self, body: &[u8], rejection: Rejection) -> Response {
+        self.set_refused(body);
+        self.tracker.reject(rejection)
+    }
+
+    /// Guarda para o log o método de uma mensagem recusada.
+    fn set_refused(&mut self, body: &[u8]) {
+        // Lido de novo só aqui, para não copiar o método em toda requisição.
+        if let Ok(incoming) = Incoming::parse(body)
+            && let Some(method) = incoming.method()
+        {
+            self.tracker.set_raw_method(method);
+        }
     }
 
     /// 405, com os métodos que a rota atende.

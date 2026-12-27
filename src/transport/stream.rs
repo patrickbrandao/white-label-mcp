@@ -25,6 +25,10 @@ const JSON: HeaderValue = HeaderValue::from_static("application/json");
 /// Linha de comentário que mantém a conexão aberta em proxies e clientes.
 pub(super) const COMMENT: Bytes = Bytes::from_static(b":\n\n");
 
+/// Começo e fim de um evento `message` enviado em partes.
+pub(super) const EVENT_START: Bytes = Bytes::from_static(b"event: message\ndata: ");
+pub(super) const EVENT_END: Bytes = Bytes::from_static(b"\n\n");
+
 /// Saída de um corpo produzido aos poucos, para uso em [`generate`].
 pub(super) struct Outlet(Slot);
 

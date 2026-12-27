@@ -24,7 +24,7 @@ use crate::{
     },
     protocol::{
         Accepted, Answer, Batch, BatchReply, Call, Feed, Incoming, Mirror, Outcome, Protocol,
-        Rejection, Request, Route, ToolRunner, Version, declared_version,
+        Request, Route, ToolRunner, Version, declared_version,
     },
 };
 
@@ -340,18 +340,5 @@ where
         SessionId::parse(text)
             .and_then(|id| Some((id, self.sessions.enter(id, visit.name)?)))
             .ok_or((StatusCode::NOT_FOUND, UNKNOWN_SESSION))
-    }
-}
-
-impl<H> Visit<'_, H> {
-    /// Recusa do protocolo a um corpo que pôde ser lido.
-    pub(super) fn reject(mut self, body: &[u8], rejection: Rejection) -> Response {
-        // Lido de novo só aqui, para não copiar o método em toda requisição.
-        if let Ok(incoming) = Incoming::parse(body)
-            && let Some(method) = incoming.method()
-        {
-            self.tracker.set_raw_method(method);
-        }
-        self.tracker.reject(rejection)
     }
 }

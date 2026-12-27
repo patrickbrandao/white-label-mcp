@@ -267,6 +267,52 @@ impl Harness {
     }
 }
 
+/// Conexão HTTP+SSE.
+struct Connection {
+    channel: Reply,
+    /// Endereço recebido no evento `endpoint`.
+    messages: String,
+}
+
+impl Connection {
+    async fn open(harness: &Harness, path: &str) -> Self {
+        let mut channel = harness.send(get(path)).await;
+        channel.assert_event_stream();
+        let first = channel.chunk().await.unwrap().unwrap();
+        let messages = first.strip_prefix("event: endpoint\ndata: ").unwrap();
+        let messages = messages.strip_suffix("\n\n").unwrap().to_owned();
+        Self { channel, messages }
+    }
+
+    /// Aberta e com a versão 2024-11-05 negociada.
+    async fn ready(harness: &Harness) -> Self {
+        let mut connection = Self::open(harness, "/sse").await;
+        let params = json!({"protocolVersion": "2024-11-05"});
+        let found = connection.call(harness, "initialize", params).await;
+        assert_eq!(found["result"]["protocolVersion"], "2024-11-05");
+        harness.log.take();
+        connection
+    }
+
+    fn post(&self, body: impl Into<Body>) -> Request {
+        let headers = [("content-type", "application/json")];
+        request(Method::POST, &self.messages, &headers, body.into())
+    }
+
+    /// Envia a requisição e confere que ela foi aceita sem resposta no POST.
+    async fn start(&self, harness: &Harness, id: i32, method: &str, params: Value) {
+        let body = message(json!(id), method, params).to_string();
+        let reply = harness.send(self.post(body)).await;
+        assert_eq!(reply.status(), 202);
+        assert_eq!(reply.text().await.0, "");
+    }
+
+    async fn call(&mut self, harness: &Harness, method: &str, params: Value) -> Value {
+        self.start(harness, 7, method, params).await;
+        self.channel.message().await
+    }
+}
+
 struct Reply(Response);
 
 impl Reply {
@@ -302,10 +348,15 @@ impl Reply {
         serde_json::from_str(&self.text().await.0).unwrap()
     }
 
-    /// Próxima mensagem de um canal, que deve chegar inteira.
+    /// Próxima mensagem de um canal.
     async fn message(&mut self) -> Value {
         let text = timeout(LIMIT, self.chunk()).await.expect("sem evento");
         let text = text.expect("o canal foi fechado").unwrap();
+        let mut text = text;
+        // Uma resposta longa vem em partes, sem outro evento no meio.
+        while !text.ends_with("\n\n") {
+            text += &self.chunk().await.expect("evento incompleto").unwrap();
+        }
         let data = text.strip_prefix("event: message\ndata: ");
         let data = data.and_then(|data| data.strip_suffix("\n\n"));
         serde_json::from_str(data.unwrap_or_else(|| panic!("{text}"))).unwrap()
@@ -405,6 +456,11 @@ fn without_body(method: Method, session: &str) -> Request {
     request(method, "/mcp", &headers, Body::empty())
 }
 
+fn get(path: &str) -> Request {
+    let headers = [("accept", "text/event-stream")];
+    request(Method::GET, path, &headers, Body::empty())
+}
+
 fn cancelled(id: i32) -> String {
     let params = json!({"requestId": id});
     json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}).to_string()
@@ -452,6 +508,8 @@ fn paths_are_split_without_decoding() {
         ("/mcp/mcp", mcp(Some("mcp"))),
         ("/a%2fb/mcp", mcp(Some("a%2fb"))),
         ("//mcp", mcp(Some(""))),
+        ("/sse", Some((None, Endpoint::Sse))),
+        ("/a/messages", Some((Some("a"), Endpoint::Messages))),
         ("/a/b/mcp", None),
         ("/mcp/", None),
         ("/", None),
@@ -624,6 +682,24 @@ async fn access_is_checked_before_the_body() {
     let preflight = request(Method::OPTIONS, "/mcp", &headers, Body::empty());
     assert_eq!(harness.send(preflight).await.status(), 204);
     harness.log.assert(&[]);
+}
+
+#[tokio::test]
+async fn unavailable_server_is_named_in_the_log() {
+    let source = MemorySource::multi([("a", demo())]);
+    let server = MemoryServer::new("b");
+    server.set_availability(Availability::Unavailable);
+    let multi = MemorySource::multi([("b", server)]);
+    for (source, path, expected) in [
+        (source, "/%0a/mcp", "POST /mcp - - - - - Refused(404)"),
+        (multi, "/b/mcp", "POST /mcp b - - - - Refused(503)"),
+    ] {
+        let harness = Harness::build(demo(), source, &[]);
+        let mut request = initialize("2025-11-25");
+        *request.uri_mut() = path.parse().unwrap();
+        harness.send(request).await;
+        harness.log.assert(&[expected]);
+    }
 }
 
 #[tokio::test]
@@ -1194,4 +1270,294 @@ async fn long_answers_are_sent_in_parts() {
     assert!(last.is_err());
     drop(reply);
     assert_eq!(harness.server.uses(), 0);
+}
+
+// --- HTTP+SSE ----------------------------------------------------------------
+
+#[tokio::test]
+async fn sse_goes_through_the_whole_cycle() {
+    let harness = Harness::new();
+    let mut connection = Connection::open(&harness, "/sse").await;
+    assert_eq!(harness.server.uses(), 0);
+    let params = json!({"protocolVersion": "2024-11-05"});
+    let found = connection.call(&harness, "initialize", params).await;
+    assert_eq!(found["result"]["instructions"], "Use with care");
+    let notice = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let reply = harness.send(connection.post(notice.to_string())).await;
+    assert_eq!(reply.status(), 202);
+
+    let params = json!({"name": "greet", "arguments": {"who": "you"}});
+    let found = connection.call(&harness, "prompts/get", params).await;
+    assert_eq!(found["result"]["messages"][0]["content"]["text"], "Hi, you");
+    let found = connection
+        .call(&harness, "tools/call", json!({"name": "echo"}))
+        .await;
+    assert_eq!(found["result"]["content"][0]["text"], "for 45.80.10.20");
+    let params = json!({"uri": "wlm://resources/big.txt"});
+    let found = connection.call(&harness, "resources/read", params).await;
+    let text = found["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(text.len(), 5 * PART_MAX);
+    // O erro com `id` também vai pela conexão.
+    let found = connection.call(&harness, "x/y", json!({})).await;
+    assert_eq!(
+        (&found["id"], &found["error"]["code"]),
+        (&json!(7), &json!(-32601))
+    );
+
+    harness.server.put_prompt(prompt("other"));
+    let notice = connection.channel.message().await;
+    assert_eq!(notice["method"], "notifications/prompts/list_changed");
+    assert_eq!(harness.server.uses(), 0);
+    harness.log.assert(&[
+        "GET /sse demo - - - - Accepted",
+        "POST /messages demo 2024-11-05 initialize - - Answered(Success)",
+        "POST /messages demo 2024-11-05 - - - Accepted",
+        "POST /messages demo 2024-11-05 prompts/get - greet Answered(Success)",
+        "POST /messages demo 2024-11-05 tools/call - echo Answered(Success)",
+        "POST /messages demo 2024-11-05 resources/read - wlm://resources/big.txt Answered(Success)",
+        "POST /messages demo 2024-11-05 - x/y - Answered(Error(-32601))",
+    ]);
+}
+
+#[tokio::test]
+async fn sse_uses_the_negotiated_version() {
+    let harness = Harness::new();
+    let mut connection = Connection::open(&harness, "/sse").await;
+    let params = json!({"protocolVersion": "2025-03-26"});
+    let found = connection.call(&harness, "initialize", params).await;
+    assert_eq!(found["result"]["protocolVersion"], "2025-03-26");
+    harness.log.take();
+    connection.call(&harness, "ping", json!({})).await;
+    harness
+        .log
+        .assert(&["POST /messages demo 2025-03-26 ping - - Answered(Success)"]);
+    // Nem assim há lotes neste transporte.
+    let batch = json!([message(json!(1), "ping", json!({}))]).to_string();
+    let reply = harness.send(connection.post(batch)).await;
+    assert_eq!(reply.status(), 400);
+}
+
+#[tokio::test]
+async fn sse_message_needs_a_known_connection() {
+    let source = MemorySource::multi([("a", demo()), ("b", demo())]);
+    let harness = Harness::build(demo(), source, &[]);
+    let connection = Connection::open(&harness, "/a/sse").await;
+    let (path, id) = connection.messages.split_once("?sessionId=").unwrap();
+    assert_eq!((path, id.len()), ("/a/messages", 32));
+    let ping = || message(json!(1), "ping", json!({})).to_string();
+    let unknown = "0".repeat(32);
+    for (path, expected) in [
+        ("/a/messages".to_owned(), 400),
+        ("/a/messages?session=1".to_owned(), 400),
+        ("/a/messages?sessionId=".to_owned(), 404),
+        (format!("/a/messages?sessionId={unknown}"), 404),
+        (format!("/b/messages?sessionId={id}"), 404),
+        (format!("/a/messages?x=1&sessionId={id}"), 202),
+    ] {
+        let mut request = connection.post(ping());
+        *request.uri_mut() = path.parse().unwrap();
+        assert_eq!(harness.send(request).await.status(), expected, "{path}");
+    }
+    // O identificador de um transporte não vale no outro.
+    let mut request = call("2025-11-25", id, "ping", json!({}));
+    *request.uri_mut() = "/a/mcp".parse().unwrap();
+    assert_eq!(harness.send(request).await.status(), 404);
+
+    let malformed = harness.send(connection.post("{")).await;
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(malformed.json().await["error"]["code"], -32700);
+    for (method, path, allowed) in [
+        (Method::POST, "/a/sse", "GET"),
+        (Method::GET, "/a/messages", "POST"),
+    ] {
+        let reply = harness.send(request_to(method, path)).await;
+        assert_eq!(reply.status(), 405);
+        assert_eq!(reply.header("allow"), Some(allowed));
+    }
+}
+
+fn request_to(method: Method, path: &str) -> Request {
+    request(method, path, &[], Body::empty())
+}
+
+/// 004, critério de aceite: o identificador não substitui o token.
+#[tokio::test]
+async fn sse_identifier_does_not_replace_the_token() {
+    let harness = Harness::with(&[("WLM_TOKEN", "global")]);
+    assert_eq!(harness.send(get("/sse")).await.status(), 401);
+    let bearer = HeaderValue::from_static("Bearer global");
+    let mut open = get("/sse");
+    open.headers_mut()
+        .insert(header::AUTHORIZATION, bearer.clone());
+    let mut channel = harness.send(open).await;
+    let first = channel.chunk().await.unwrap().unwrap();
+    let messages = first.trim_end().rsplit_once(' ').unwrap().1.to_owned();
+    let connection = Connection { channel, messages };
+    let ping = message(json!(1), "ping", json!({})).to_string();
+    let mut request = connection.post(ping.clone());
+    assert_eq!(harness.send(connection.post(ping)).await.status(), 401);
+    request.headers_mut().insert(header::AUTHORIZATION, bearer);
+    assert_eq!(harness.send(request).await.status(), 202);
+}
+
+/// RF-24.
+#[tokio::test]
+async fn closing_the_sse_connection_ends_its_calls() {
+    let harness = Harness::new();
+    let connection = Connection::ready(&harness).await;
+    let other = Connection::ready(&harness).await;
+    let stuck = json!({"name": "stuck"});
+    connection
+        .start(&harness, 1, "tools/call", stuck.clone())
+        .await;
+    // Na fila, à espera de quem leia a conexão.
+    connection.start(&harness, 2, "ping", json!({})).await;
+    other.start(&harness, 1, "tools/call", stuck).await;
+    harness.tools.wait_running(2).await;
+
+    let ping = connection.post(message(json!(3), "ping", json!({})).to_string());
+    drop(connection);
+    harness.tools.wait_running(1).await;
+    assert_eq!(harness.send(ping).await.status(), 404);
+    assert_eq!(harness.service.connections.len(), 1);
+    drop(other);
+    harness.tools.wait_running(0).await;
+    eventually("o servidor em uso", || harness.server.uses() == 0).await;
+    assert_eq!(harness.service.connections.len(), 0);
+    assert!(!harness.server.has_subscribers());
+}
+
+/// A conexão pode fechar enquanto o corpo da mensagem ainda chega.
+#[tokio::test]
+async fn sse_call_does_not_start_after_the_connection_closes() {
+    let harness = Harness::new();
+    let connection = Connection::ready(&harness).await;
+    let (sender, receiver) = mpsc::channel(1);
+    let post = harness.send(connection.post(Body::new(Trickle(receiver))));
+    let close = async {
+        sender.send(b" ".to_vec()).await.unwrap();
+        while sender.capacity() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        drop(connection);
+        let body = message(json!(1), "tools/call", json!({"name": "echo"}));
+        sender.send(body.to_string().into_bytes()).await.unwrap();
+        drop(sender);
+    };
+    let (reply, ()) = tokio::join!(post, close);
+    assert_eq!(reply.status(), 404);
+    assert_eq!(harness.tools.finished(), 0);
+}
+
+#[tokio::test]
+async fn sse_calls_can_be_cancelled() {
+    let harness = Harness::new();
+    let mut connection = Connection::ready(&harness).await;
+    connection
+        .start(&harness, 1, "tools/call", json!({"name": "stuck"}))
+        .await;
+    connection.start(&harness, 2, "ping", json!({})).await;
+    harness.tools.wait_running(1).await;
+    for id in [1, 2] {
+        let reply = harness.send(connection.post(cancelled(id))).await;
+        assert_eq!(reply.status(), 202);
+    }
+    harness.tools.wait_running(0).await;
+    // Nenhuma das duas é respondida.
+    let found = connection.call(&harness, "ping", json!({})).await;
+    assert_eq!(found["id"], 7);
+    assert!(connection.channel.is_quiet().await);
+}
+
+/// Uma tool demorada não segura as demais respostas.
+#[tokio::test]
+async fn sse_answers_other_requests_during_a_tool() {
+    let harness = Harness::new();
+    let mut connection = Connection::ready(&harness).await;
+    connection
+        .start(&harness, 1, "tools/call", json!({"name": "stuck"}))
+        .await;
+    let found = connection.call(&harness, "ping", json!({})).await;
+    assert_eq!(found["id"], 7);
+    harness.tools.release();
+    assert_eq!(connection.channel.message().await["id"], 1);
+}
+
+/// Quem não lê a conexão não acumula respostas, e as requisições têm um teto.
+#[tokio::test]
+async fn sse_limits_the_pending_requests() {
+    let harness = Harness::new();
+    let mut connection = Connection::ready(&harness).await;
+    // O lugar só é liberado quando a resposta seguinte é pedida.
+    assert!(connection.channel.is_quiet().await);
+    let params = json!({"uri": "wlm://resources/big.txt"});
+    for id in 0..32 {
+        connection
+            .start(&harness, id, "resources/read", params.clone())
+            .await;
+    }
+    let more = message(json!(99), "ping", json!({})).to_string();
+    let reply = harness.send(connection.post(more.clone())).await;
+    assert_eq!(reply.status(), 503);
+    // Nada foi lido enquanto o cliente não pede.
+    harness
+        .log
+        .assert(&["POST /messages demo 2024-11-05 - - - Refused(503)"]);
+    for id in 0..32 {
+        assert_eq!(connection.channel.message().await["id"], id);
+    }
+    assert!(connection.channel.is_quiet().await);
+    let reply = harness.send(connection.post(more)).await;
+    assert_eq!(reply.status(), 202);
+    assert_eq!(connection.channel.message().await["id"], 99);
+    assert_eq!(harness.server.uses(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sse_connection_receives_comments_and_ends_with_the_server() {
+    let harness = Harness::new();
+    let mut connection = Connection::open(&harness, "/sse").await;
+    let started = Instant::now();
+    // Antes do `initialize`, os avisos não interessam.
+    harness.server.put_prompt(prompt("other"));
+    for seconds in [15, 30] {
+        let comment = connection.channel.chunk().await.unwrap().unwrap();
+        assert_eq!(comment, ":\n\n");
+        assert_eq!(started.elapsed().as_secs(), seconds);
+    }
+    harness.server.set_availability(Availability::Removed);
+    connection.channel.assert_closed().await;
+    drop(connection);
+    assert_eq!(harness.service.connections.len(), 0);
+}
+
+#[tokio::test]
+async fn sse_shutdown_waits_only_for_pending_requests() {
+    let harness = Harness::new();
+    let mut idle = Connection::ready(&harness).await;
+    let mut busy = Connection::ready(&harness).await;
+    busy.start(&harness, 1, "tools/call", json!({"name": "stuck"}))
+        .await;
+    harness.tools.wait_running(1).await;
+    harness.trigger.start();
+    idle.channel.assert_closed().await;
+    assert!(busy.channel.is_quiet().await);
+    harness.tools.release();
+    assert_eq!(busy.channel.message().await["id"], 1);
+    busy.channel.assert_closed().await;
+}
+
+/// Sem isso, o cliente esperaria uma resposta que nunca viria.
+#[tokio::test]
+async fn panic_in_a_tool_closes_the_sse_connection() {
+    let harness = Harness::new();
+    let mut connection = Connection::ready(&harness).await;
+    connection
+        .start(&harness, 1, "tools/call", json!({"name": "panics"}))
+        .await;
+    let chunk = timeout(LIMIT, connection.channel.chunk()).await.unwrap();
+    assert!(chunk.unwrap().is_err());
+    assert!(connection.channel.chunk().await.is_none());
+    drop(connection);
+    assert_eq!(harness.service.connections.len(), 0);
 }
