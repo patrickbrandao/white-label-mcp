@@ -32,6 +32,7 @@ Pasta inexistente responde 404.
 ## Requisitos
 
 ### Comuns
+- Nomes de cabeçalhos são comparados sem diferenciar maiúsculas, como manda o HTTP.
 - RF-01: o conteúdo de `INSTRUCTIONS.md` é devolvido no campo `instructions` de `server/discover` e de `initialize`. Sem o arquivo, o campo é omitido.
 - RF-02: `Origin` presente e não permitido responde 403. A regra de permissão está em [008](008-acesso-ip-e-limites.md).
 - RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413.
@@ -41,21 +42,22 @@ Pasta inexistente responde 404.
 ### Versão 2026-07-28
 - RF-06: `server/discover` informa as versões atendidas no Streamable HTTP, as capacidades e a identidade do servidor.
 - RF-07: os cabeçalhos `MCP-Protocol-Version`, `Mcp-Method` e, em `tools/call`, `resources/read` e `prompts/get`, `Mcp-Name` são obrigatórios e devem coincidir com o corpo. Divergência ou ausência: 400 com o erro `HeaderMismatch` (`-32020`). `Mcp-Name` no formato `=?base64?...?=` é decodificado antes da comparação. Corpo cujo `_meta` não traga `protocolVersion` ou `clientCapabilities`: 400 com `-32602`.
-- RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`) e a lista de versões atendidas.
+- RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`), com `data.supported` (versões atendidas) e `data.requested` (versão pedida).
 - RF-09: método desconhecido: 404 com `-32601`.
-- RF-10: resultados trazem `resultType: "complete"`. Os que a especificação define como armazenáveis trazem `ttlMs` igual ao intervalo de atualização e `cacheScope: "private"`. Com `WLM_REFRESH_MODE=off`, `ttlMs` usa 30 s.
-- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão.
+- RF-10: resultados trazem `resultType: "complete"`. Os que a especificação define como armazenáveis trazem `ttlMs` igual ao intervalo de atualização e `cacheScope: "private"`. Com `WLM_REFRESH_MODE=off`, `ttlMs` usa 30 s. Todo resultado traz a identidade do servidor no `_meta`, em `serverInfo`, com a chave definida pela especificação.
+- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão. A primeira mensagem é `notifications/subscriptions/acknowledged`, e todo aviso traz `io.modelcontextprotocol/subscriptionId` no `_meta`. Quando o servidor encerra a assinatura, envia a resposta final da requisição.
 - RF-12: fechar a conexão de uma chamada cancela a tool em execução.
 
 ### Versões com `initialize`
-- RF-13: sem `MCP-Protocol-Version` e sem versão no corpo, uma requisição que não seja `initialize` é tratada como 2025-03-26.
+- RF-13: sem `MCP-Protocol-Version` e sem versão no corpo, uma requisição que não seja `initialize` usa a versão negociada na sessão; sem sessão, é tratada como 2025-03-26.
 - RF-14: `initialize` negocia a versão, cria a sessão e devolve `Mcp-Session-Id` com valor aleatório de 128 bits ou mais.
 - RF-15: requisição sem o identificador responde 400; com identificador desconhecido ou expirado, 404, o que faz o cliente iniciar outra sessão.
 - RF-16: `GET` abre o canal de avisos do servidor e `DELETE` encerra a sessão.
 - RF-17: a sessão guarda apenas identificador, servidor, versão, IP de criação e instante do último uso.
 - RF-18: ao atingir `WLM_SESSION_MAX`, a sessão sem uso há mais tempo é encerrada.
 - RF-19: nestas versões, `resources/subscribe` não é oferecido, e a capacidade `subscribe` não é anunciada. Os avisos de mudança nas listas são.
-- RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens.
+- RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens. Lote maior é recusado com `-32600`; o limite não existe na especificação e protege CPU e RAM. `initialize` dentro de lote é erro.
+- RF-25: nestas versões e no HTTP+SSE, `notifications/cancelled` cancela a chamada em andamento, inclusive a tool. No Streamable HTTP, a queda da conexão de um POST não cancela a chamada; vale o tempo limite da tool.
 
 ### HTTP+SSE (2024-11-05)
 - RF-21: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
@@ -77,4 +79,4 @@ Roots, sampling, elicitation e logging do protocolo não são implementados. Os 
 Transporte stdio, WebSocket e retomada de streams com `Last-Event-ID`.
 
 ## Decisões relacionadas
-- [0003](decisions/0003-protocolo-proprio.md), [0004](decisions/0004-versoes-e-transportes.md), [0013](decisions/0013-detalhes-provisorios.md)
+- [0003](decisions/0003-protocolo-proprio.md), [0004](decisions/0004-versoes-e-transportes.md), [0013](decisions/0013-detalhes-provisorios.md), [0015](decisions/0015-alinhamento-com-as-fontes-mcp.md)

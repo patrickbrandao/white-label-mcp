@@ -16,5 +16,6 @@
 | [0012](0012-trabalho-direto-no-main.md) | Git direto no main, papéis e verificação | aceita; regra de parada substituída por 0014 |
 | [0013](0013-detalhes-provisorios.md) | Valores provisórios e gatilhos de revisão | provisória |
 | [0014](0014-execucao-automatica.md) | Execução automática até a 1.0.0 e fluxo de publicação | aceita |
+| [0015](0015-alinhamento-com-as-fontes-mcp.md) | Ajustes de protocolo e skills após comparar as specs com as fontes MCP | aceita |
 
 Consulte este índice antes de propor mudança de stack, arquitetura ou processo. Uma decisão aceita só é reaberta diante de um fato novo: cria-se outra ADR a partir de [TEMPLATE.md](TEMPLATE.md), e a anterior é marcada como substituída.

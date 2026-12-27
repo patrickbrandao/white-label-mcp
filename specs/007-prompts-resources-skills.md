@@ -44,9 +44,9 @@ resources:
 Uma skill é uma pasta em `skills/` com `SKILL.md`, no formato Agent Skills.
 
 ### Extensão oficial
-- RF-11: o servidor declara `io.modelcontextprotocol/skills` e implementa `skills/list` e `skills/get`. Os arquivos são lidos por `resources/read` em `skill://<nome>/<arquivo>`.
-- RF-12: o nome da pasta deve ser igual ao campo `name` do cabeçalho; `name` e `description` são obrigatórios.
-- RF-13: cada entrada lista todos os arquivos da skill com `digest` SHA-256 e `size`. O digest é calculado em partes na primeira listagem; em cache ficam só os digests, não os conteúdos.
+- RF-11: na versão 2026-07-28, o servidor declara `io.modelcontextprotocol/skills`, junto com a capacidade `resources`, e implementa `skills/list` e `skills/get`. `skills/get` recebe em `params.uri` a URI do `SKILL.md`; skill desconhecida responde `-32602`. Os arquivos são lidos por `resources/read` em `skill://<nome>/<arquivo>`, em qualquer versão. Nas versões anteriores, para as quais a extensão não foi definida, as skills são descobertas pelas tools automáticas.
+- RF-12: o nome da pasta deve ser igual ao campo `name` do cabeçalho; `name` e `description` são obrigatórios. `name` tem de 1 a 64 caracteres `a-z`, `0-9` e hífen, sem hífen no início, no fim ou repetido. `description` tem de 1 a 1024 caracteres.
+- RF-13: cada entrada traz a `uri` do `SKILL.md`, o `frontmatter` com todos os campos do cabeçalho, sem alteração, e em `resources` todos os arquivos da skill, cada um com `uri`, `digest` (`sha256:<hexadecimal>`) e `size`. O digest é calculado em partes na primeira listagem; em cache ficam só os digests, não os conteúdos.
 - RF-14: se um arquivo mudou desde o cálculo do digest, a entrada da skill é refeita antes da leitura seguinte.
 - RF-15: skill com mais de 512 arquivos ou 16 MiB no total é inválida, conforme os limites da extensão.
 
@@ -66,4 +66,4 @@ Uma skill é uma pasta em `skills/` com `SKILL.md`, no formato Agent Skills.
 Prompts com várias mensagens ou imagens, modelos de URI e `resources/directory/read`.
 
 ## Decisões relacionadas
-- [0006](decisions/0006-formato-da-pasta.md), [0011](decisions/0011-publicacao-de-skills.md)
+- [0006](decisions/0006-formato-da-pasta.md), [0011](decisions/0011-publicacao-de-skills.md), [0015](decisions/0015-alinhamento-com-as-fontes-mcp.md)
