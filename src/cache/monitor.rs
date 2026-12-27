@@ -1,0 +1,399 @@
+//! Uso dos servidores MCP, checagem de mudanças e liberação por ociosidade.
+//!
+//! Cada servidor em uso tem uma tarefa, que dorme até a próxima checagem ou até
+//! o fim do prazo de ociosidade. Uma requisição não a acorda: ela só anota o
+//! momento do uso, e a tarefa refaz a conta quando o prazo antigo vence.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
+
+use tokio::time::{Instant, sleep_until};
+
+use super::{
+    shelf::{Garbage, ListCheck, Shelf, State},
+    store::Store,
+    value::{Checker, Key, ListKind, Name, Value},
+    watch::Owner,
+};
+use crate::{
+    config::RefreshMode,
+    content::{
+        changes::{Change, Interest, Subscription},
+        disk::{DiskError, Stamp, Trace},
+        resources,
+        site::Folder,
+        uri::ResourceUri,
+    },
+};
+
+/// Espera entre um aviso do sistema e a checagem: uma gravação gera vários.
+const WATCH_DELAY: Duration = Duration::from_millis(200);
+
+/// Uso em andamento de um servidor MCP. Impede a liberação até ser descartado.
+pub struct Use {
+    pub store: Arc<Store>,
+    pub name: Name,
+    id: u64,
+}
+
+impl Use {
+    pub fn new(store: &Arc<Store>, name: &Name) -> Self {
+        let mut shelf = store.shelf();
+        let state = shelf.state(name);
+        state.uses += 1;
+        state.last_use = Instant::now();
+        store.ensure_monitor(state, name);
+        Self {
+            store: Arc::clone(store),
+            name: Arc::clone(name),
+            id: state.id,
+        }
+    }
+}
+
+impl Drop for Use {
+    fn drop(&mut self) {
+        let mut shelf = self.store.shelf();
+        if let Some(state) = shelf.same_state(&self.name, self.id) {
+            state.uses -= 1;
+            state.last_use = Instant::now();
+            if state.uses == 0 && std::mem::take(&mut state.waits_for_idle) {
+                state.wake.notify_one();
+            }
+        }
+    }
+}
+
+/// Esquece um servidor já liberado quando o último canal de avisos se fecha.
+struct ForgetOnClose {
+    store: Arc<Store>,
+    name: Name,
+    id: u64,
+}
+
+impl Drop for ForgetOnClose {
+    fn drop(&mut self) {
+        let mut shelf = self.store.shelf();
+        if let Some(state) = shelf.same_state(&self.name, self.id)
+            && !state.monitored
+            && !state.hub.has_subscribers()
+        {
+            shelf.servers.remove(&self.name);
+        }
+    }
+}
+
+/// O que uma checagem confere.
+struct Plan {
+    /// Itens em cache que ainda valem.
+    cached: Vec<(Key, Value)>,
+    lists: Vec<ListKind>,
+    followed: Vec<ResourceUri>,
+}
+
+/// Pasta do arquivo de um segredo, que fica fora da pasta montada.
+fn secret_dir(file: &Path) -> Option<PathBuf> {
+    file.parent()?.canonicalize().ok()
+}
+
+/// O que ela encontrou.
+#[derive(Default)]
+struct Findings {
+    /// Pastas a acompanhar além das percorridas.
+    dirs: BTreeSet<PathBuf>,
+    stale: Vec<(Key, Value)>,
+    lists: Vec<(ListKind, u64)>,
+    followed: Vec<(ResourceUri, Option<Stamp>)>,
+    /// As pastas acompanhadas mudaram durante a checagem.
+    again: bool,
+    /// Algo não pôde ser conferido.
+    failed: bool,
+}
+
+impl Store {
+    /// Modo em vigor: `watch` vira `poll` se os avisos falharem.
+    fn refresh(&self) -> RefreshMode {
+        match &self.watcher {
+            Some(watcher) if watcher.has_failed() => RefreshMode::Poll,
+            _ => self.refresh_mode,
+        }
+    }
+
+    /// Garante a tarefa do servidor. Se ele estava ocioso e há canal aberto, a
+    /// primeira checagem é imediata (005 RF-14).
+    fn ensure_monitor(self: &Arc<Self>, state: &mut State, name: &Name) {
+        if state.monitored {
+            return;
+        }
+        let now = Instant::now();
+        state.monitored = true;
+        state.last_use = now;
+        state.check_at = if state.hub.has_subscribers() {
+            Some(now)
+        } else {
+            self.next_check()
+        };
+        tokio::spawn(Arc::clone(self).monitor(Arc::clone(name), state.id));
+    }
+
+    fn next_check(&self) -> Option<Instant> {
+        (self.refresh() == RefreshMode::Poll).then(|| Instant::now() + self.refresh_interval)
+    }
+
+    /// Um item entrou no cache.
+    pub fn after_load(self: &Arc<Self>, shelf: &mut Shelf, name: &Name) {
+        // Um item maior que o teto não cria o estado.
+        let Some(state) = shelf.servers.get_mut(name) else {
+            return;
+        };
+        self.ensure_monitor(state, name);
+        if self.refresh() == RefreshMode::Watch {
+            // Para passar a acompanhar as pastas do item novo.
+            state.check_by(Instant::now() + WATCH_DELAY);
+        }
+    }
+
+    pub fn subscribe(self: &Arc<Self>, name: &Name, interest: Interest) -> Subscription {
+        let mut shelf = self.shelf();
+        let state = shelf.state(name);
+        interest.uris.iter().for_each(|uri| state.follow(uri));
+        let subscription = state.hub.subscribe(interest);
+        let guard = ForgetOnClose {
+            store: Arc::clone(self),
+            name: Arc::clone(name),
+            id: state.id,
+        };
+        self.ensure_monitor(state, name);
+        // Registra o ponto de partida do que o canal acompanha.
+        state.check_by(Instant::now());
+        subscription.on_close(guard)
+    }
+
+    async fn monitor(self: Arc<Self>, name: Name, id: u64) {
+        let owner = Owner::new(&name, id);
+        while self.wait(&name, id).await {
+            self.check(&name, id, &owner).await;
+        }
+        if let Some(watcher) = self.watcher.clone() {
+            // Só chamadas ao sistema, sem leitura de disco.
+            let _ = tokio::task::spawn_blocking(move || watcher.forget(&owner)).await;
+        }
+    }
+
+    /// Espera a hora da próxima checagem. `false` se o servidor foi liberado ou
+    /// deixou de existir.
+    async fn wait(&self, name: &Name, id: u64) -> bool {
+        loop {
+            let (wake, until) = {
+                let mut shelf = self.shelf();
+                let Some(state) = shelf.same_state(name, id) else {
+                    return false;
+                };
+                let now = Instant::now();
+                let idle_at = (state.uses == 0).then(|| state.last_use + self.idle_timeout);
+                if idle_at.is_some_and(|at| at <= now) {
+                    let garbage = Self::release(&mut shelf, name);
+                    drop(shelf);
+                    drop(garbage);
+                    return false;
+                }
+                state.waits_for_idle = idle_at.is_none();
+                if state.check_at.is_some_and(|at| at <= now) {
+                    state.check_at = self.next_check();
+                    return true;
+                }
+                let until = [idle_at, state.check_at].into_iter().flatten().min();
+                (Arc::clone(&state.wake), until)
+            };
+            match until {
+                Some(until) => tokio::select! {
+                    () = sleep_until(until) => {}
+                    () = wake.notified() => {}
+                },
+                None => wake.notified().await,
+            }
+        }
+    }
+
+    /// Libera a RAM de um servidor ocioso. Só o resumo das listas fica, se
+    /// houver canal aberto.
+    fn release(shelf: &mut Shelf, name: &Name) -> Garbage {
+        let garbage = shelf.clear(name);
+        if !garbage.is_empty() {
+            shelf.releases += 1;
+        }
+        if let Some(state) = shelf.servers.get_mut(name) {
+            state.monitored = false;
+            state.check_at = None;
+            if !state.hub.has_subscribers() {
+                shelf.servers.remove(name);
+            }
+        }
+        garbage
+    }
+
+    async fn check(self: &Arc<Self>, name: &Name, id: u64, owner: &Owner) {
+        let Some(plan) = self.plan(name, id) else {
+            return;
+        };
+        let watcher = match self.refresh() {
+            RefreshMode::Watch => self.watcher.clone(),
+            _ => None,
+        };
+        if let Some(watcher) = &watcher {
+            watcher.start(self);
+        }
+        let trace = watcher.is_some().then(Trace::default);
+        let owner = owner.clone();
+        let work = self.on_disk(name, trace.clone(), move |folder| {
+            let mut findings = plan.run(&folder?);
+            if let (Some(watcher), Some(trace)) = (watcher, trace) {
+                let mut dirs = trace.lock().unwrap_or_else(PoisonError::into_inner);
+                dirs.append(&mut findings.dirs);
+                findings.again = watcher.sync(&owner, &dirs);
+            }
+            Ok(findings)
+        });
+        match work.await {
+            Ok(Ok(findings)) => self.apply(name, id, findings).await,
+            Ok(Err(DiskError::Missing)) => {
+                let mut shelf = self.shelf();
+                if shelf.same_state(name, id).is_some() {
+                    let garbage = self.remove_server(&mut shelf, name);
+                    drop(shelf);
+                    drop(garbage);
+                }
+            }
+            // Falha passageira, já registrada: o que há em cache continua, e a
+            // checagem se repete.
+            Ok(Err(_)) | Err(_) => {
+                let mut shelf = self.shelf();
+                if let Some(state) = shelf.same_state(name, id) {
+                    state.check_by(Instant::now() + self.refresh_interval);
+                }
+            }
+        }
+    }
+
+    fn plan(&self, name: &Name, id: u64) -> Option<Plan> {
+        let mut shelf = self.shelf();
+        let state = shelf.same_state(name, id)?;
+        let wanted = state.hub.wanted();
+        let watched = state.hub.watched();
+        state.followed.retain(|uri, _| watched.contains(uri));
+        let is_wanted = |kind: &ListKind| match kind {
+            ListKind::Tools => wanted.tools,
+            ListKind::Prompts => wanted.prompts,
+            ListKind::Resources => wanted.resources,
+        };
+        Some(Plan {
+            // Em `off`, o que está em cache não é checado (005 RF-10).
+            cached: match self.refresh() {
+                RefreshMode::Off => Vec::new(),
+                _ => state.fresh(),
+            },
+            lists: ListKind::ALL.into_iter().filter(is_wanted).collect(),
+            followed: watched.into_iter().collect(),
+        })
+    }
+
+    /// Marca o que será relido e avisa os canais.
+    async fn apply(self: &Arc<Self>, name: &Name, id: u64, findings: Findings) {
+        let rebuild: Vec<_> = {
+            let mut shelf = self.shelf();
+            let Some(state) = shelf.same_state(name, id) else {
+                return;
+            };
+            for (key, value) in &findings.stale {
+                state.mark_value_stale(key, value);
+            }
+            for (uri, stamp) in findings.followed {
+                let Some(seen) = state.followed.get_mut(&uri) else {
+                    continue;
+                };
+                if seen.replace(stamp).is_some_and(|old| old != stamp) {
+                    state.hub.publish(&Change::Resource(uri));
+                }
+            }
+            if findings.again {
+                state.check_by(Instant::now() + WATCH_DELAY);
+            }
+            if findings.failed {
+                state.check_by(Instant::now() + self.refresh_interval);
+            }
+            let lists = findings.lists.into_iter();
+            lists
+                .filter(|(kind, signature)| {
+                    state.check_list(*kind, *signature) == ListCheck::Rebuild
+                })
+                .map(|(kind, _)| kind)
+                .collect()
+        };
+        for kind in rebuild {
+            if self.rebuild(name, kind).await.is_err()
+                && let Some(state) = self.shelf().same_state(name, id)
+            {
+                state.retry_list(kind, Instant::now() + self.refresh_interval);
+            }
+        }
+    }
+
+    /// Avisos do sistema operacional para estes servidores.
+    #[cfg(target_os = "linux")]
+    pub fn touch(&self, owners: impl IntoIterator<Item = Owner>) {
+        let at = Instant::now() + WATCH_DELAY;
+        let mut shelf = self.shelf();
+        for owner in owners {
+            if let Some(state) = shelf.same_state(&owner.name, owner.state) {
+                state.check_by(at);
+            }
+        }
+    }
+
+    /// Os avisos do sistema falharam: todos passam a ser checados por intervalo.
+    #[cfg(target_os = "linux")]
+    pub fn poll_all(&self) {
+        for state in self.shelf().servers.values_mut() {
+            if state.monitored {
+                state.check_by(Instant::now());
+            }
+        }
+    }
+}
+
+impl Plan {
+    /// O que não puder ser conferido fica como está, sem impedir o resto. O
+    /// motivo já foi para o log.
+    fn run(self, folder: &Folder) -> Findings {
+        let mut checker = Checker::new(folder);
+        let mut findings = Findings::default();
+        for (key, value) in self.cached {
+            if let Value::Opened(opened) = &value {
+                let secret = opened.loaded.token_file.as_deref();
+                findings.dirs.extend(secret.and_then(secret_dir));
+            }
+            match checker.is_current(&key, &value) {
+                Ok(true) => {}
+                Ok(false) => findings.stale.push((key, value)),
+                Err(_) => findings.failed = true,
+            }
+        }
+        for kind in self.lists {
+            match checker.list(kind) {
+                Ok(signature) => findings.lists.push((kind, signature)),
+                Err(_) => findings.failed = true,
+            }
+        }
+        for uri in self.followed {
+            match resources::stamp(folder, &uri) {
+                Ok(stamp) => findings.followed.push((uri, stamp)),
+                Err(_) => findings.failed = true,
+            }
+        }
+        findings
+    }
+}

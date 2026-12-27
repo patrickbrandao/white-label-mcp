@@ -99,7 +99,8 @@ impl Site {
         label: &Arc<str>,
         trace: Option<Trace>,
     ) -> Result<Folder, DiskError> {
-        let root = Dir::open(&self.root, trace)?;
+        // Sem a pasta montada, nada se sabe dos servidores: não é uma remoção.
+        let root = Dir::open(&self.root, trace).map_err(DiskError::Failed)?;
         let dir = if self.multi {
             root.find_dir(name)?
         } else {
@@ -112,6 +113,15 @@ impl Site {
             name: name.into(),
             label: Arc::clone(label),
         })
+    }
+
+    pub fn journal<'a>(&'a self, label: &'a str) -> Journal<'a> {
+        Journal::new(&self.reports, label)
+    }
+
+    /// Campo `server` do log antes de o arquivo do servidor ser lido.
+    pub fn default_label<'a>(&self, name: &'a str) -> &'a str {
+        if self.multi { name } else { DEFAULT_NAME }
     }
 
     /// Nomes das pastas que são servidores MCP, no modo vários. Avisa das que
@@ -198,11 +208,7 @@ impl Item {
 impl Folder {
     /// Nome do servidor MCP quando o arquivo dele não o define.
     pub fn default_name(&self) -> &str {
-        if self.site.multi {
-            &self.name
-        } else {
-            DEFAULT_NAME
-        }
+        self.site.default_label(&self.name)
     }
 
     /// Pasta real do servidor MCP.
@@ -211,7 +217,7 @@ impl Folder {
     }
 
     pub fn journal(&self) -> Journal<'_> {
-        Journal::new(&self.site.reports, &self.label)
+        self.site.journal(&self.label)
     }
 
     pub fn root(&self) -> &Dir {

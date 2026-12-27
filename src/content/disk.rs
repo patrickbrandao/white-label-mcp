@@ -12,6 +12,7 @@ use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read},
     os::{
         fd::OwnedFd,
@@ -71,36 +72,42 @@ impl From<Errno> for DiskError {
 /// Versão de um arquivo: se nada disto mudou, ele não é relido.
 ///
 /// O instante de `changed` percebe a troca por outro arquivo de mesma data e
-/// tamanho. O número do inode fica de fora, porque alguns volumes de rede e do
-/// Docker para macOS e Windows não o mantêm.
+/// tamanho, e o caminho real, a de um link: dois arquivos gravados juntos podem
+/// ter os mesmos instantes. O número do inode fica de fora, porque alguns
+/// volumes de rede e do Docker para macOS e Windows não o mantêm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stamp {
     pub size: u64,
     modified: i64,
     changed: i64,
+    /// Resumo do caminho real.
+    place: u64,
 }
 
 impl Stamp {
-    fn new(size: u64, modified: (i128, i128), changed: (i128, i128)) -> Self {
+    fn new(place: u64, size: u64, modified: (i128, i128), changed: (i128, i128)) -> Self {
         let nanos =
             |(seconds, nanos)| i64::try_from(seconds * 1_000_000_000 + nanos).unwrap_or(i64::MAX);
         Self {
             size,
             modified: nanos(modified),
             changed: nanos(changed),
+            place,
         }
     }
 
-    fn of_stat(stat: &fs::Stat) -> Self {
+    fn of_stat(place: u64, stat: &fs::Stat) -> Self {
         Self::new(
+            place,
             u64::try_from(stat.st_size).unwrap_or_default(),
             (stat.st_mtime.into(), stat.st_mtime_nsec.into()),
             (stat.st_ctime.into(), stat.st_ctime_nsec.into()),
         )
     }
 
-    fn of_metadata(metadata: &std::fs::Metadata) -> Self {
+    fn of_metadata(place: u64, metadata: &std::fs::Metadata) -> Self {
         Self::new(
+            place,
             metadata.size(),
             (metadata.mtime().into(), metadata.mtime_nsec().into()),
             (metadata.ctime().into(), metadata.ctime_nsec().into()),
@@ -109,7 +116,9 @@ impl Stamp {
 
     /// Versão de um arquivo de fora da pasta montada, como o de um segredo.
     pub fn of_path(path: &Path) -> Option<Self> {
-        path.metadata().ok().map(|it| Self::of_metadata(&it))
+        let path = path.canonicalize().ok()?;
+        let metadata = path.metadata().ok()?;
+        Some(Self::of_metadata(place_of(&path), &metadata))
     }
 
     /// Mudou há menos de `age`? Um arquivo tão novo pode ainda estar sendo
@@ -120,6 +129,12 @@ impl Stamp {
             .duration_since(std::time::UNIX_EPOCH)
             .is_ok_and(|now| now.checked_sub(modified).is_some_and(|it| it < age))
     }
+}
+
+fn place_of(path: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Pastas abertas durante uma operação, para o modo `watch`.
@@ -263,7 +278,7 @@ impl Dir {
                 _ if !pending.is_empty() => return Err(DiskError::Missing),
                 FileType::RegularFile => {
                     return Ok(Found::File(FoundFile {
-                        stamp: Stamp::of_stat(&stat),
+                        stamp: Stamp::of_stat(place_of(&current.0.path.join(&name)), &stat),
                         parent: current,
                         name,
                     }));
@@ -359,7 +374,7 @@ impl FoundFile {
         if !metadata.is_file() {
             return Err(DiskError::Refused("not a regular file"));
         }
-        Ok((file, Stamp::of_metadata(&metadata)))
+        Ok((file, Stamp::of_metadata(self.stamp.place, &metadata)))
     }
 
     /// Lê o arquivo inteiro, se couber em `max` bytes.
@@ -372,7 +387,7 @@ impl FoundFile {
             }
             let mut bytes = Vec::with_capacity(usize::try_from(stamp.size).unwrap_or_default());
             (&file).take(max + 1).read_to_end(&mut bytes)?;
-            let after = Stamp::of_metadata(&file.metadata()?);
+            let after = Stamp::of_metadata(stamp.place, &file.metadata()?);
             let stable = after == stamp && bytes.len() as u64 == stamp.size;
             if stable || attempt == TRIES {
                 // Em mudança constante, vale a versão anterior à leitura: a
@@ -498,7 +513,7 @@ mod tests {
         let file = FoundFile {
             parent: dir.clone(),
             name: "fifo".into(),
-            stamp: Stamp::new(0, (0, 0), (0, 0)),
+            stamp: Stamp::new(0, 0, (0, 0), (0, 0)),
         };
         assert!(is_refused(file.open()));
     }
@@ -525,6 +540,14 @@ mod tests {
         new.set_modified(modified.unwrap()).unwrap();
         std::fs::rename(root.path().join("new"), root.path().join("file")).unwrap();
         assert_ne!(dir.find_file("file").unwrap().stamp, file.stamp);
+
+        // Um link que passa a outro arquivo, mesmo com instantes iguais.
+        let stat = fs::stat(root.path().join("file")).unwrap();
+        assert_eq!(Stamp::of_stat(1, &stat), Stamp::of_stat(1, &stat));
+        assert_ne!(Stamp::of_stat(1, &stat), Stamp::of_stat(2, &stat));
+        symlink("file", root.path().join("link")).unwrap();
+        let stamp = dir.find_file("link").unwrap().stamp;
+        assert_eq!(stamp, dir.find_file("file").unwrap().stamp);
     }
 
     #[test]

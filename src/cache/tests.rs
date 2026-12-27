@@ -1,0 +1,990 @@
+//! Testes do cache com arquivos de verdade e relógio controlado: as esperas
+//! abaixo são instantâneas, menos as do modo `watch`.
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use tokio::time::{sleep, timeout};
+
+use super::{Active, CacheSource, Handle, store::Store};
+use crate::content::{
+    changes::{Change, Interest, Subscription},
+    model::{List, Listed, SKILL_FILE},
+    site::testing::{TestFolder, config},
+    source::{
+        ActiveServer, Body, ContentSource, ItemError, LoadFailed, OpenError, PART_MAX, Part,
+        PartReader, ServerHandle, ToolHost,
+    },
+    uri::ResourceUri,
+};
+
+const INTERVAL: Duration = Duration::from_secs(30);
+const IDLE: Duration = Duration::from_secs(120);
+const SINGLE: (&str, &str) = ("WLM_MODE", "single");
+const MULTI: (&str, &str) = ("WLM_MODE", "multi");
+
+struct Rig {
+    folder: TestFolder,
+    source: CacheSource,
+}
+
+impl Rig {
+    fn new(files: &[(&str, &str)]) -> Self {
+        Self::with(files, &[SINGLE])
+    }
+
+    fn with(files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
+        let folder = TestFolder::with(files, variables);
+        let config = config(folder.path(), variables);
+        let store = Store::new(Arc::clone(&folder.site), &config);
+        let source = CacheSource(Arc::new(store));
+        Self { folder, source }
+    }
+
+    async fn open(&self) -> Handle {
+        self.source.open(None).await.unwrap()
+    }
+
+    async fn enter(&self) -> Active {
+        self.open().await.enter()
+    }
+
+    fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        self.folder.write(path, bytes);
+    }
+
+    fn remove(&self, path: &str) {
+        let path = self.folder.path().join(path);
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    fn operations(&self) -> u64 {
+        self.source.stats().disk_operations
+    }
+
+    fn bytes(&self) -> u64 {
+        self.source.0.shelf().assert_consistent();
+        self.source.stats().bytes
+    }
+}
+
+fn uri(path: &str) -> ResourceUri {
+    ResourceUri::resource(path).unwrap()
+}
+
+fn skill_uri(path: &str) -> ResourceUri {
+    ResourceUri::skill("review", path).unwrap()
+}
+
+fn skill_text(description: &str) -> String {
+    format!("---\nname: review\ndescription: {description}\n---\nbody")
+}
+
+fn keys<T: Listed>(list: &List<T>) -> Vec<&str> {
+    list.items().iter().map(|it| it.key()).collect()
+}
+
+async fn text(active: &Active, uri: &ResourceUri) -> Result<String, ItemError> {
+    match active.read(uri).await?.body {
+        Body::Text(text) => Ok(text.to_string()),
+        _ => panic!("the file must be a whole text"),
+    }
+}
+
+/// Deixa o tempo passar, e termina o que estava marcado para esse instante. O
+/// relógio não anda enquanto uma operação de disco está em andamento.
+async fn pass(time: Duration) {
+    sleep(time + Duration::from_millis(10)).await;
+}
+
+async fn is_quiet(channel: &mut Subscription) -> bool {
+    timeout(2 * INTERVAL, channel.next()).await.is_err()
+}
+
+/// Pede tudo o que um servidor publica.
+async fn read_everything(active: &Active) {
+    active.instructions().await.unwrap();
+    active.tools().await.unwrap();
+    for skill in active.skills().await.unwrap().items() {
+        active.skill(&skill.name).await.unwrap();
+    }
+    for prompt in active.prompts().await.unwrap().items() {
+        active.prompt(&prompt.name).await.unwrap();
+    }
+    for resource in active.resources().await.unwrap().items() {
+        let uri = ResourceUri::parse(&resource.uri).unwrap();
+        active.read(&uri).await.unwrap();
+    }
+}
+
+fn sample() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("server.yaml", "name: sample"),
+        ("INSTRUCTIONS.md", "Use com calma."),
+        ("tools/hello.yaml", "command: [echo, hello]"),
+        ("prompts/ask.md", "Ask"),
+        ("resources/a.md", "A"),
+        ("resources/b.md", "B"),
+        ("resources.yaml", "resources: {a.md: {title: First}}"),
+        (
+            "skills/review/SKILL.md",
+            "---\nname: review\ndescription: Reviews\n---\nbody",
+        ),
+        ("skills/review/extra.md", "extra"),
+    ]
+}
+
+// --- Leitura -----------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_read_before_it_is_asked_for() {
+    let rig = Rig::new(&sample());
+    assert_eq!(rig.operations(), 0);
+    let handle = rig.open().await;
+    assert_eq!((handle.label(), rig.operations()), ("sample", 1));
+    let active = handle.enter();
+    assert_eq!(active.identity().name, "sample".into());
+    assert_eq!(rig.source.stats().items, 1);
+    assert_eq!(active.instructions().await.unwrap().unwrap()[..3], *"Use");
+    assert_eq!((rig.source.stats().items, rig.operations()), (2, 2));
+    let real = rig.folder.path().canonicalize().unwrap();
+    assert_eq!(active.working_dir(), real);
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_kinds_of_content_come_from_the_cache_the_second_time() {
+    let rig = Rig::new(&sample());
+    let active = rig.enter().await;
+    read_everything(&active).await;
+    let tools = active.tools().await.unwrap();
+    assert_eq!(keys(&tools), ["hello", "list_skills", "read_skill"]);
+    assert!(active.tool("hello").await.is_ok());
+    let resources = active.resources().await.unwrap();
+    assert_eq!(resources.items().len(), 3);
+    assert_eq!(resources.items()[1].title.as_deref(), Some("First"));
+    assert_eq!(
+        text(&active, &skill_uri("extra.md")).await.unwrap(),
+        "extra"
+    );
+    let resource = active.read(&uri("a.md")).await.unwrap();
+    assert_eq!((&*resource.mime_type, resource.size), ("text/markdown", 1));
+
+    let before = rig.operations();
+    read_everything(&active).await;
+    assert_eq!(rig.operations(), before);
+    assert!(rig.bytes() > 1024);
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_requests_read_once_and_can_be_cancelled() {
+    let rig = Rig::new(&sample());
+    let handle = rig.open().await;
+    let active = Arc::new(handle.enter());
+    let before = rig.operations();
+    // O primeiro inicia a leitura e desiste logo em seguida.
+    assert!(
+        timeout(Duration::ZERO, active.prompts()).await.is_err() || rig.operations() == before + 1
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let active = Arc::clone(&active);
+        tasks.spawn(async move { active.prompts().await.unwrap() });
+    }
+    let lists = tasks.join_all().await;
+    assert!(lists.iter().all(|it| Arc::ptr_eq(it, &lists[0])));
+    assert_eq!(rig.operations(), before + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_items_are_not_kept() {
+    let rig = Rig::new(&sample());
+    let active = rig.enter().await;
+    let items = rig.source.stats().items;
+    assert_eq!(
+        active.prompt("none").await.unwrap_err(),
+        ItemError::NotFound
+    );
+    assert_eq!(
+        active.prompt("../x").await.unwrap_err(),
+        ItemError::NotFound
+    );
+    assert_eq!(active.tool("none").await.unwrap_err(), ItemError::NotFound);
+    assert_eq!(active.skill("none").await.unwrap_err(), ItemError::NotFound);
+    let missing = [uri("none"), skill_uri("none")];
+    for uri in &missing {
+        assert_eq!(text(&active, uri).await.unwrap_err(), ItemError::NotFound);
+    }
+    // Só o que foi preciso ler para responder: tools, skills e descrições.
+    assert_eq!(rig.source.stats().items, items + 3);
+    assert!(rig.source.0.shelf().flights.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn servers_are_found_by_folder_name() {
+    let files = [
+        ("one/server.yaml", "name: first"),
+        ("one/prompts/a.md", "x"),
+        ("two/prompts/b.md", "x"),
+        ("bad/server.yaml", "token: {}"),
+        ("file", "x"),
+    ];
+    let rig = Rig::with(&files, &[MULTI]);
+    let open = async |name| rig.source.open(name).await.map(|it| it.label().to_owned());
+    assert_eq!(open(Some("one")).await.unwrap(), "one");
+    assert_eq!(open(Some("bad")).await, Err(OpenError::Unavailable));
+    for name in [
+        None,
+        Some("none"),
+        Some("file"),
+        Some(".."),
+        Some("mcp"),
+        Some(""),
+    ] {
+        assert_eq!(open(name).await, Err(OpenError::NotFound), "{name:?}");
+    }
+    let two = rig.source.open(Some("two")).await.unwrap().enter();
+    assert_eq!(two.identity().name, "two".into());
+    assert_eq!(keys(&*two.prompts().await.unwrap()), ["b"]);
+    assert_eq!(two.working_dir().file_name().unwrap(), "two");
+
+    let single = Rig::new(&sample());
+    let error = single.source.open(Some("one")).await.err();
+    assert_eq!(error, Some(OpenError::NotFound));
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_server_file_is_not_read_on_every_request() {
+    let rig = Rig::new(&[("server.yaml", "token: {value: ''}")]);
+    for _ in 0..3 {
+        let error = rig.source.open(None).await.err();
+        assert_eq!(error, Some(OpenError::Unavailable));
+    }
+    assert_eq!((rig.operations(), rig.folder.log().len()), (1, 1));
+    rig.write("server.yaml", "token: {value: abc}");
+    pass(INTERVAL).await;
+    assert_eq!(rig.open().await.token().unwrap().expose(), "abc");
+}
+
+// --- Limites -----------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn least_used_item_of_any_server_leaves_first() {
+    let body = "x".repeat(20_000);
+    let mut files = Vec::new();
+    for path in [
+        "one/resources/a",
+        "one/resources/b",
+        "two/resources/c",
+        "two/resources/d",
+    ] {
+        files.push((path, body.as_str()));
+    }
+    let variables = [
+        MULTI,
+        ("WLM_CACHE_MAX_BYTES", "80KiB"),
+        ("WLM_CACHE_MAX_FILE", "50KiB"),
+    ];
+    let rig = Rig::with(&files, &variables);
+    let one = rig.source.open(Some("one")).await.unwrap().enter();
+    let two = rig.source.open(Some("two")).await.unwrap().enter();
+    text(&one, &uri("a")).await.unwrap();
+    text(&one, &uri("b")).await.unwrap();
+    text(&two, &uri("c")).await.unwrap();
+    // `a` volta a ser o mais recente; com `d`, sai `b`.
+    text(&one, &uri("a")).await.unwrap();
+    text(&two, &uri("d")).await.unwrap();
+    assert!(rig.source.stats().evictions > 0);
+    let before = rig.operations();
+    text(&one, &uri("a")).await.unwrap();
+    assert_eq!(rig.operations(), before);
+    text(&one, &uri("b")).await.unwrap();
+    assert!(rig.operations() > before);
+    rig.bytes();
+}
+
+/// 005, critério de aceite: o teto vale sob carga com arquivos variados.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_never_exceeds_the_limit_under_load() {
+    const MAX: u64 = 64 * 1024;
+    let mut files = Vec::new();
+    for server in ["one", "two", "three"] {
+        for index in 0..40 {
+            let body = "x".repeat(1 + index * 700);
+            files.push((format!("{server}/resources/{index}.txt"), body.clone()));
+            files.push((format!("{server}/prompts/p{index}.md"), body));
+        }
+        files.push((format!("{server}/skills/review/SKILL.md"), skill_text("x")));
+    }
+    let files: Vec<_> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let variables = [
+        MULTI,
+        ("WLM_CACHE_MAX_BYTES", "64KiB"),
+        ("WLM_CACHE_MAX_FILE", "16KiB"),
+        ("WLM_REFRESH_INTERVAL", "100ms"),
+    ];
+    let rig = Rig::with(&files, &variables);
+    let mut tasks = tokio::task::JoinSet::new();
+    for worker in 0..12_usize {
+        let source = rig.source.clone();
+        tasks.spawn(async move {
+            for round in 0..150 {
+                let server = ["one", "two", "three"][(worker + round) % 3];
+                let active = source.open(Some(server)).await.unwrap().enter();
+                let index = (worker * 7 + round * 13) % 40;
+                let read = active.read(&uri(&format!("{index}.txt"))).await.unwrap();
+                assert_eq!(read.size, 1 + index as u64 * 700);
+                let prompt = active.prompt(&format!("p{index}")).await;
+                // Um corpo acima do limite por arquivo é inválido (005 RF-07).
+                assert_eq!(prompt.is_ok(), index * 700 < 16 * 1024, "{index}");
+                if round % 10 == 0 {
+                    active.resources().await.unwrap();
+                    active.skill("review").await.unwrap();
+                }
+                assert!(source.stats().bytes <= MAX);
+            }
+        });
+    }
+    tasks.join_all().await;
+    assert!(rig.source.stats().evictions > 0);
+    assert!(rig.bytes() <= MAX);
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_files_are_read_in_parts_and_never_kept() {
+    let variables = [SINGLE, ("WLM_CACHE_MAX_FILE", "1KiB")];
+    let rig = Rig::with(&[], &variables);
+    let body = "é".repeat(PART_MAX);
+    rig.write("resources/big.txt", &body);
+    let active = rig.enter().await;
+    let before = rig.bytes();
+    let resource = active.read(&uri("big.txt")).await.unwrap();
+    assert_eq!(
+        (&*resource.mime_type, resource.size),
+        ("text/plain", body.len() as u64)
+    );
+    let Body::Parts { mut reader, .. } = resource.body else {
+        panic!("the file must come in parts");
+    };
+    // A leitura em partes mantém o uso sozinha.
+    drop(active);
+    let mut read = String::new();
+    while let Some(Part::Text(part)) = reader.next().await.unwrap() {
+        read.push_str(part);
+        pass(IDLE).await;
+        assert!(rig.bytes() > 0);
+    }
+    assert_eq!(read, body);
+    assert!(rig.bytes() < before + 4096);
+    assert_eq!(reader.next().await.unwrap_err(), LoadFailed);
+
+    // Uma versão nova é lida sem esperar pela checagem.
+    let changed = "a".repeat(5000);
+    rig.write("resources/big.txt", &changed);
+    let active = rig.enter().await;
+    let resource = active.read(&uri("big.txt")).await.unwrap();
+    assert_eq!(resource.size, 5000);
+    let Body::Parts { mut reader, .. } = resource.body else {
+        panic!("the file must come in parts");
+    };
+    // Trocada no meio, a leitura para em vez de misturar versões.
+    rig.write("resources/big.txt", "b".repeat(5000));
+    assert_eq!(reader.next().await.unwrap_err(), LoadFailed);
+}
+
+// --- Atualização -------------------------------------------------------------
+
+/// 005, critério de aceite: a mudança aparece em até um intervalo.
+#[tokio::test(start_paused = true)]
+async fn change_appears_within_one_interval() {
+    let rig = Rig::new(&sample());
+    let active = rig.enter().await;
+    read_everything(&active).await;
+    let untouched = active.prompt("ask").await.unwrap();
+    rig.write("resources/a.md", "changed");
+    rig.write("tools/hello.yaml", "description: New\ncommand: [echo]");
+    rig.write("INSTRUCTIONS.md", "New");
+    rig.write("server.yaml", "name: renamed");
+    rig.remove("resources/b.md");
+    pass(INTERVAL).await;
+
+    assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "changed");
+    assert_eq!(
+        text(&active, &uri("b.md")).await.unwrap_err(),
+        ItemError::NotFound
+    );
+    let tool = active.tool("hello").await.unwrap();
+    assert_eq!(tool.description(), Some("New"));
+    assert_eq!(active.instructions().await.unwrap().as_deref(), Some("New"));
+    assert_eq!(rig.open().await.label(), "renamed");
+    // Só o que mudou foi relido.
+    assert!(Arc::ptr_eq(
+        &untouched,
+        &active.prompt("ask").await.unwrap()
+    ));
+}
+
+/// Quem monta um ConfigMap no Kubernetes troca tudo por um link só.
+#[tokio::test(start_paused = true)]
+async fn config_map_swap_is_followed() {
+    let rig = Rig::new(&[
+        ("..v1/ask.md", "one"),
+        ("..v1/server.yaml", "name: one"),
+        ("..v2/ask.md", "two"),
+        ("..v2/server.yaml", "name: two"),
+    ]);
+    rig.folder.link("..v1", "..data");
+    rig.folder.link("..data/server.yaml", "server.yaml");
+    rig.folder.link("../..data/ask.md", "prompts/ask.md");
+    let active = rig.enter().await;
+    let body = async || {
+        active
+            .prompt("ask")
+            .await
+            .unwrap()
+            .body()
+            .as_str()
+            .to_owned()
+    };
+    assert_eq!(
+        (rig.open().await.label(), body().await),
+        ("one", "one".to_owned())
+    );
+    rig.folder.link("..v2", "..data_tmp");
+    let path = |name: &str| rig.folder.path().join(name);
+    std::fs::rename(path("..data_tmp"), path("..data")).unwrap();
+    rig.remove("..v1");
+    pass(INTERVAL).await;
+    assert_eq!(
+        (rig.open().await.label(), body().await),
+        ("two", "two".to_owned())
+    );
+    assert!(
+        rig.folder
+            .log()
+            .iter()
+            .all(|it| it.starts_with("access_open"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn off_mode_reads_again_only_after_the_release() {
+    let rig = Rig::with(&sample(), &[SINGLE, ("WLM_REFRESH_MODE", "off")]);
+    let active = rig.enter().await;
+    text(&active, &uri("a.md")).await.unwrap();
+    rig.write("resources/a.md", "changed");
+    let before = rig.operations();
+    pass(10 * IDLE).await;
+    assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "A");
+    assert_eq!(rig.operations(), before);
+    drop(active);
+    pass(IDLE).await;
+    assert_eq!(rig.bytes(), 0);
+    let active = rig.enter().await;
+    assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "changed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn channels_are_told_only_about_real_changes() {
+    let rig = Rig::new(&sample());
+    let handle = rig.open().await;
+    let active = handle.enter();
+    read_everything(&active).await;
+    let mut lists = handle.subscribe(Interest::lists());
+    let mut files = handle.subscribe(Interest {
+        uris: vec![uri("a.md"), uri("new.md")],
+        ..Interest::default()
+    });
+    assert!(is_quiet(&mut lists).await);
+
+    // O conteúdo muda, a lista não.
+    rig.write("resources/a.md", "changed");
+    // O comando não aparece na lista.
+    rig.write("tools/hello.yaml", "command: [echo, other]");
+    assert_eq!(files.next().await, Some(Change::Resource(uri("a.md"))));
+    assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "changed");
+    assert!(is_quiet(&mut lists).await);
+
+    rig.write("resources/new.md", "x");
+    assert_eq!(lists.next().await, Some(Change::Resources));
+    assert_eq!(files.next().await, Some(Change::Resource(uri("new.md"))));
+    rig.remove("prompts/ask.md");
+    assert_eq!(lists.next().await, Some(Change::Prompts));
+    // Sem skills, as tools automáticas também saem.
+    rig.remove("skills");
+    let changes = [lists.next().await, lists.next().await];
+    assert_eq!(changes, [Some(Change::Tools), Some(Change::Resources)]);
+    assert_eq!(keys(&*active.tools().await.unwrap()), ["hello"]);
+    assert!(is_quiet(&mut lists).await && is_quiet(&mut files).await);
+}
+
+/// O cliente pediu a lista, ela mudou e só depois ele abriu o canal.
+#[tokio::test(start_paused = true)]
+async fn change_between_the_list_and_the_channel_is_not_lost() {
+    let rig = Rig::new(&sample());
+    let handle = rig.open().await;
+    let active = handle.enter();
+    read_everything(&active).await;
+    rig.write("prompts/new.md", "x");
+    rig.write("resources/a.md", "changed");
+    let mut channel = handle.subscribe(Interest {
+        uris: vec![uri("a.md")],
+        ..Interest::lists()
+    });
+    assert_eq!(channel.next().await, Some(Change::Resource(uri("a.md"))));
+    assert_eq!(channel.next().await, Some(Change::Prompts));
+    assert!(is_quiet(&mut channel).await);
+}
+
+/// Canal aberto sem a lista ter sido pedida: vale o que estava no disco.
+#[tokio::test(start_paused = true)]
+async fn channel_without_a_previous_list_still_hears_changes() {
+    let rig = Rig::new(&sample());
+    let handle = rig.open().await;
+    let _active = handle.enter();
+    let mut channel = handle.subscribe(Interest::lists());
+    assert!(is_quiet(&mut channel).await);
+    // Assinar não faz ler as listas.
+    assert_eq!(rig.source.stats().items, 1);
+    rig.write("prompts/new.md", "x");
+    assert_eq!(channel.next().await, Some(Change::Prompts));
+    assert!(is_quiet(&mut channel).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn removed_server_closes_its_channels() {
+    let rig = Rig::with(&[("one/prompts/a.md", "x")], &[MULTI]);
+    let handle = rig.source.open(Some("one")).await.unwrap();
+    let active = handle.enter();
+    active.prompts().await.unwrap();
+    let mut channel = handle.subscribe(Interest::lists());
+    rig.remove("one");
+    assert_eq!(channel.next().await, None);
+    let error = rig.source.open(Some("one")).await.err();
+    assert_eq!(error, Some(OpenError::NotFound));
+    drop((active, channel));
+    assert_eq!((rig.bytes(), rig.source.0.shelf().servers.len()), (0, 0));
+}
+
+// --- Ociosidade --------------------------------------------------------------
+
+/// 005, critérios de aceite: a RAM volta a zero, e nada mais é lido.
+#[tokio::test(start_paused = true)]
+async fn idle_server_is_released_and_the_disk_is_left_alone() {
+    let rig = Rig::new(&sample());
+    let active = rig.enter().await;
+    read_everything(&active).await;
+    // Uma tool em execução conta como uso (005 RF-13).
+    pass(10 * IDLE).await;
+    assert!(rig.source.server_bytes("") > 0);
+    drop(active);
+    sleep(IDLE - Duration::from_secs(1)).await;
+    assert!(rig.source.server_bytes("") > 0);
+    pass(Duration::from_secs(1)).await;
+    let stats = rig.source.stats();
+    assert_eq!((rig.bytes(), stats.items, stats.releases), (0, 0, 1));
+    assert_eq!(rig.source.server_bytes(""), 0);
+    assert!(rig.source.0.shelf().servers.is_empty());
+
+    pass(100 * IDLE).await;
+    assert_eq!(rig.operations(), stats.disk_operations);
+    // A requisição seguinte recarrega e retoma o monitoramento.
+    let active = rig.enter().await;
+    assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "A");
+    rig.write("resources/a.md", "changed");
+    pass(INTERVAL).await;
+    assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "changed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_postpone_the_release_and_refused_ones_do_not() {
+    let rig = Rig::new(&sample());
+    drop(rig.enter().await);
+    for _ in 0..5 {
+        sleep(IDLE * 3 / 4).await;
+        drop(rig.enter().await);
+    }
+    assert_eq!(rig.source.stats().releases, 0);
+    for _ in 0..3 {
+        sleep(IDLE / 2).await;
+        // Só abre: o acesso foi recusado.
+        rig.open().await;
+    }
+    assert_eq!(rig.source.stats().releases, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_channel_does_not_prevent_the_release_and_hears_on_return() {
+    for mode in ["poll", "off"] {
+        let rig = Rig::with(&sample(), &[SINGLE, ("WLM_REFRESH_MODE", mode)]);
+        let handle = rig.open().await;
+        let active = handle.enter();
+        read_everything(&active).await;
+        let mut channel = handle.subscribe(Interest {
+            uris: vec![uri("b.md")],
+            ..Interest::lists()
+        });
+        drop(active);
+        assert!(is_quiet(&mut channel).await);
+        pass(IDLE).await;
+        assert_eq!(rig.bytes(), 0, "{mode}");
+        let before = rig.operations();
+        rig.write("prompts/new.md", "x");
+        rig.write("resources/b.md", "changed");
+        assert!(is_quiet(&mut channel).await);
+        assert_eq!(rig.operations(), before);
+
+        // Na retomada, sai o aviso do que mudou, e só dele.
+        let active = rig.enter().await;
+        assert_eq!(channel.next().await, Some(Change::Resource(uri("b.md"))));
+        assert_eq!(channel.next().await, Some(Change::Prompts), "{mode}");
+        assert!(is_quiet(&mut channel).await);
+
+        // Fechado o último canal, nada resta do servidor ocioso.
+        drop(active);
+        pass(IDLE).await;
+        assert_eq!(rig.source.0.shelf().servers.len(), 1);
+        drop(channel);
+        assert_eq!(rig.source.0.shelf().servers.len(), 0);
+    }
+}
+
+// --- Conteúdo inválido -------------------------------------------------------
+
+/// 005, critério de aceite: a versão anterior continua, com um só erro no log.
+#[tokio::test(start_paused = true)]
+async fn broken_files_keep_the_previous_version_with_one_error_each() {
+    let rig = Rig::new(&sample());
+    let active = rig.enter().await;
+    read_everything(&active).await;
+    let digests = active.skill("review").await.unwrap();
+    let main = text(&active, &skill_uri(SKILL_FILE)).await.unwrap();
+    rig.folder.log();
+    for path in ["server.yaml", "tools/hello.yaml", "resources.yaml"] {
+        rig.write(path, "[broken");
+    }
+    rig.write("prompts/ask.md", "{{undeclared}}");
+    rig.write("INSTRUCTIONS.md", [0xff]);
+    rig.write("skills/review/SKILL.md", "broken");
+    for _ in 0..3 {
+        pass(INTERVAL).await;
+        assert_eq!(rig.open().await.label(), "sample");
+        read_everything(&active).await;
+        assert!(active.tool("hello").await.is_ok());
+        assert_eq!(active.prompt("ask").await.unwrap().body().as_str(), "Ask");
+        assert!(active.instructions().await.unwrap().is_some());
+        let resources = active.resources().await.unwrap();
+        assert_eq!(resources.items()[1].title.as_deref(), Some("First"));
+        // O digest publicado é o do conteúdo entregue.
+        assert_eq!(active.skill("review").await.unwrap().files, digests.files);
+        assert_eq!(text(&active, &skill_uri(SKILL_FILE)).await.unwrap(), main);
+    }
+    let log = rig.folder.log();
+    assert_eq!(log.len(), 6, "{log:?}");
+
+    // Depois da liberação não há mais versão anterior, nem erro repetido.
+    drop(active);
+    pass(IDLE).await;
+    let error = rig.source.open(None).await.err();
+    assert_eq!(error, Some(OpenError::Unavailable));
+    rig.write("server.yaml", "name: sample");
+    pass(INTERVAL).await;
+    let active = rig.enter().await;
+    read_everything(&active).await;
+    assert!(active.tool("hello").await.is_err());
+    assert_eq!(
+        active.skill("review").await.unwrap_err(),
+        ItemError::NotFound
+    );
+    let log = rig.folder.log();
+    assert!(
+        log.iter().all(|it| it.starts_with("access_open")),
+        "{log:?}"
+    );
+}
+
+// --- Skills ------------------------------------------------------------------
+
+/// 007 RF-14: o digest nunca fica atrás do conteúdo entregue, nem o contrário.
+#[tokio::test(start_paused = true)]
+async fn digest_and_content_are_of_the_same_version() {
+    let rig = Rig::new(&sample());
+    let active = rig.enter().await;
+    let size = async |path: &str| {
+        let skill = active.skill("review").await.unwrap();
+        skill
+            .files
+            .iter()
+            .find(|it| *it.path == *path)
+            .unwrap()
+            .size
+    };
+    assert_eq!(size("extra.md").await, 5);
+    // O conteúdo ainda não estava em cache: a leitura vê a versão nova antes da
+    // checagem.
+    rig.write("skills/review/extra.md", "longer text");
+    assert_eq!(
+        text(&active, &skill_uri("extra.md")).await.unwrap().len(),
+        11
+    );
+    assert_eq!(size("extra.md").await, 11);
+
+    rig.write("skills/review/SKILL.md", skill_text("Another"));
+    let main = text(&active, &skill_uri(SKILL_FILE)).await.unwrap();
+    assert!(main.contains("Another"));
+    assert_eq!(size(SKILL_FILE).await, main.len() as u64);
+    let skill = active.skill("review").await.unwrap();
+    assert_eq!(&*skill.info.description, "Another");
+
+    // Agora o digest é refeito primeiro.
+    rig.write("skills/review/extra.md", "x");
+    rig.source
+        .0
+        .mark_stale("", &super::value::Key::Skill("review".into()));
+    assert_eq!(size("extra.md").await, 1);
+    assert_eq!(text(&active, &skill_uri("extra.md")).await.unwrap(), "x");
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_skill_publishes_no_file() {
+    let rig = Rig::new(&[("skills/review/SKILL.md", "x"), ("skills/review/a", "x")]);
+    let active = rig.enter().await;
+    for path in [SKILL_FILE, "a"] {
+        let error = text(&active, &skill_uri(path)).await.unwrap_err();
+        assert_eq!(error, ItemError::NotFound);
+    }
+    assert!(active.tools().await.unwrap().items().is_empty());
+}
+
+// --- Segredos ----------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn secret_variables_cover_every_server_and_every_version() {
+    let env = |name: &str| format!("token: {{env: {name}}}");
+    // Variáveis que existem em qualquer ambiente de teste.
+    let (path, home) = (env("PATH"), env("HOME"));
+    let files = [
+        ("one/server.yaml", path.as_str()),
+        ("two/server.yaml", home.as_str()),
+        ("three/prompts/a.md", "x"),
+    ];
+    let rig = Rig::with(&files, &[MULTI]);
+    let active = rig.source.open(Some("three")).await.unwrap().enter();
+    let secrets = async || active.secret_variables().await.map(|it| it.join(","));
+    // Quem ainda não foi aberto também conta.
+    assert_eq!(secrets().await.unwrap(), "HOME,PATH");
+    rig.source.open(Some("two")).await.unwrap();
+    // Sem esperar pela checagem, e com a variável anterior ainda em uso.
+    rig.write("two/server.yaml", env("USER"));
+    assert_eq!(secrets().await.unwrap(), "PATH,USER,HOME");
+    // Um arquivo ilegível pode citar qualquer variável.
+    rig.write("one/server.yaml", "[broken");
+    assert_eq!(secrets().await.unwrap_err(), LoadFailed);
+}
+
+// --- Modo `watch` ------------------------------------------------------------
+
+/// Fora do Linux, ou em um volume sem avisos, vale o intervalo.
+#[cfg(not(target_os = "linux"))]
+#[tokio::test(start_paused = true)]
+async fn watch_falls_back_to_poll() {
+    let rig = Rig::with(&sample(), &[SINGLE, ("WLM_REFRESH_MODE", "watch")]);
+    let active = rig.enter().await;
+    text(&active, &uri("a.md")).await.unwrap();
+    rig.write("resources/a.md", "changed");
+    pass(INTERVAL).await;
+    assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "changed");
+}
+
+#[cfg(target_os = "linux")]
+mod watch {
+    //! Com o tempo real: os avisos vêm do sistema. O intervalo de checagem é
+    //! longo, para que só um aviso explique a atualização.
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    fn rig(files: &[(&str, &str)], more: &[(&str, &str)]) -> Rig {
+        // Vale a primeira de cada nome.
+        let mut variables = more.to_vec();
+        variables.push(("WLM_REFRESH_MODE", "watch"));
+        variables.push(("WLM_REFRESH_INTERVAL", "1h"));
+        Rig::with(files, &variables)
+    }
+
+    /// Espera a condição, sem depender de prazos exatos.
+    async fn until(what: &str, mut is_met: impl AsyncFnMut() -> bool) {
+        let waiting = async {
+            while !is_met().await {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        assert!(timeout(LIMIT, waiting).await.is_ok(), "{what}");
+    }
+
+    /// Espera as pastas serem registradas e a checagem que confirma isso.
+    async fn settle(rig: &Rig) {
+        let watcher = rig.source.0.watcher.clone().unwrap();
+        until("folders are watched", async || watcher.count() > 0).await;
+        let mut last = rig.operations();
+        loop {
+            sleep(Duration::from_millis(500)).await;
+            let now = rig.operations();
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        assert!(!watcher.has_failed(), "inotify is not available here");
+    }
+
+    #[tokio::test]
+    async fn changes_of_all_kinds_are_noticed() {
+        let rig = rig(&sample(), &[SINGLE]);
+        let handle = rig.open().await;
+        let active = handle.enter();
+        read_everything(&active).await;
+        settle(&rig).await;
+        // Sem mudanças, o disco fica em paz.
+        let before = rig.operations();
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(rig.operations(), before);
+
+        // Troca atômica, como fazem os editores.
+        rig.write("resources/a.md", "atomic");
+        until("rename", async || {
+            text(&active, &uri("a.md")).await.unwrap() == "atomic"
+        })
+        .await;
+        // Escrita direta.
+        let path = rig.folder.path().join("resources/a.md");
+        std::fs::write(&path, "direct").unwrap();
+        until("write", async || {
+            text(&active, &uri("a.md")).await.unwrap() == "direct"
+        })
+        .await;
+        // Pasta nova, com um arquivo criado logo em seguida.
+        let has = async |name: &str| {
+            let list = active.resources().await.unwrap();
+            list.items().iter().any(|it| *it.name == *name)
+        };
+        rig.write("resources/new/deep/file.md", "x");
+        until("new folder", async || has("new/deep/file.md").await).await;
+        settle(&rig).await;
+        rig.write("resources/new/deep/other.md", "x");
+        until("file in the new folder", async || {
+            has("new/deep/other.md").await
+        })
+        .await;
+        settle(&rig).await;
+        // Pasta trocada por outra de mesmo nome.
+        rig.folder.write("staging/x.md", "x");
+        rig.remove("resources/new/deep");
+        let path = |name: &str| rig.folder.path().join(name);
+        std::fs::rename(path("staging"), path("resources/new/deep")).unwrap();
+        until("replaced folder", async || has("new/deep/x.md").await).await;
+        settle(&rig).await;
+        rig.write("resources/new/deep/y.md", "x");
+        until("file in the replaced folder", async || {
+            has("new/deep/y.md").await
+        })
+        .await;
+
+        let mut channel = handle.subscribe(Interest::lists());
+        settle(&rig).await;
+        rig.write("prompts/new.md", "x");
+        let change = timeout(LIMIT, channel.next()).await;
+        assert_eq!(change, Ok(Some(Change::Prompts)));
+    }
+
+    #[tokio::test]
+    async fn config_map_and_secret_file_are_followed() {
+        let secret = tempfile::TempDir::new().unwrap();
+        let token = |text: &str| crate::content::site::testing::write(secret.path(), "token", text);
+        token("one");
+        let path = secret.path().join("token");
+        let server = format!("token: {{file: {}}}", path.display());
+        let rig = rig(
+            &[
+                ("server.yaml", &server),
+                ("..v1/a.md", "1"),
+                ("..v2/a.md", "2"),
+            ],
+            &[SINGLE],
+        );
+        rig.folder.link("..v1", "..data");
+        rig.folder.link("../..data/a.md", "prompts/a.md");
+        let active = rig.enter().await;
+        active.prompt("a").await.unwrap();
+        settle(&rig).await;
+        rig.folder.link("..v2", "..data_tmp");
+        let path = |name: &str| rig.folder.path().join(name);
+        std::fs::rename(path("..data_tmp"), path("..data")).unwrap();
+        until("config map", async || {
+            active.prompt("a").await.unwrap().body().as_str() == "2"
+        })
+        .await;
+        settle(&rig).await;
+        token("two");
+        until("secret", async || {
+            rig.open().await.token().unwrap().expose() == "two"
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn released_servers_are_no_longer_watched() {
+        let files = [("one/prompts/a.md", "x"), ("two/prompts/a.md", "x")];
+        let rig = rig(&files, &[MULTI, ("WLM_IDLE_TIMEOUT", "1s")]);
+        let watcher = rig.source.0.watcher.clone().unwrap();
+        let one = rig.source.open(Some("one")).await.unwrap().enter();
+        let two = rig.source.open(Some("two")).await.unwrap().enter();
+        one.prompts().await.unwrap();
+        two.prompts().await.unwrap();
+        // A raiz, comum às duas, e duas pastas de cada servidor.
+        until("both are watched", async || watcher.count() == 5).await;
+        drop(two);
+        until("one is released", async || watcher.count() == 3).await;
+        // A raiz continua acompanhada pelo que ficou.
+        rig.write("one/prompts/b.md", "x");
+        until("the other goes on", async || {
+            one.prompts().await.unwrap().items().len() == 2
+        })
+        .await;
+        drop(one);
+        until("all are released", async || watcher.count() == 0).await;
+        assert_eq!(rig.bytes(), 0);
+        let before = rig.operations();
+        rig.write("one/prompts/c.md", "x");
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(rig.operations(), before);
+    }
+
+    #[tokio::test]
+    async fn failure_falls_back_to_poll() {
+        let rig = rig(&sample(), &[SINGLE, ("WLM_REFRESH_INTERVAL", "100ms")]);
+        rig.source.0.watcher.clone().unwrap().fail_for_tests();
+        let active = rig.enter().await;
+        text(&active, &uri("a.md")).await.unwrap();
+        rig.write("resources/a.md", "changed");
+        until("poll", async || {
+            text(&active, &uri("a.md")).await.unwrap() == "changed"
+        })
+        .await;
+    }
+}
+
+#[test]
+fn source_is_created_outside_a_runtime() {
+    let folder = TestFolder::new(&sample());
+    let source = CacheSource::new(&config(folder.path(), &[SINGLE])).unwrap();
+    assert_eq!(source.stats(), super::Stats::default());
+    let missing = config(Path::new("/nonexistent"), &[SINGLE]);
+    assert!(CacheSource::new(&missing).is_err());
+}

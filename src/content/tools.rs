@@ -6,11 +6,13 @@ use serde_json::Value;
 
 use super::{
     disk::{DiskError, Stamp},
+    footprint::{block, shared},
     model::{
         Command, Environment, LIST_SKILLS, List, Param, ParamType, Pattern, READ_SKILL, Scalar,
         Template, Tool, compare, is_integer, is_item_name,
     },
     node::{Fields, Node},
+    report::Journal,
     server::is_variable_name,
     site::{Folder, Item, items_signature},
 };
@@ -21,9 +23,10 @@ const FOLDER: &str = "tools";
 /// Tools de um servidor MCP, com o que evita reler o que não mudou.
 #[derive(Debug)]
 pub struct Tools {
+    /// Tools do usuário.
     pub list: Arc<List<Tool>>,
-    /// As tools automáticas de skills foram incluídas?
-    pub automatic: bool,
+    /// As mesmas e as automáticas, para quando houver skills.
+    pub(super) with_skills: Arc<List<Tool>>,
     pub(super) pieces: Box<[Piece]>,
     signature: u64,
 }
@@ -31,10 +34,18 @@ pub struct Tools {
 /// Tools de um arquivo.
 #[derive(Debug)]
 pub(super) struct Piece {
-    pub file: Box<str>,
+    file: Box<str>,
     stamp: Option<Stamp>,
     /// Válidas, inclusive as mantidas de uma versão anterior.
-    tools: Vec<Arc<Tool>>,
+    tools: Box<[Arc<Tool>]>,
+}
+
+impl Piece {
+    /// RAM fora da peça, com a das tools.
+    pub fn heap(&self) -> usize {
+        let tools = self.tools.iter().map(|it| shared(&**it));
+        block(self.file.len()) + block(size_of_val(&*self.tools)) + tools.sum::<usize>()
+    }
 }
 
 struct Scan {
@@ -66,15 +77,23 @@ impl Tools {
     pub fn signature(&self) -> u64 {
         self.signature
     }
+
+    /// Lista com as tools automáticas. Avisa das que o usuário substituiu (007
+    /// RF-18).
+    pub fn with_skills(&self, journal: Journal<'_>) -> &Arc<List<Tool>> {
+        for name in [LIST_SKILLS, READ_SKILL] {
+            if self.list.get(name).is_some() {
+                let reason = "this tool replaces the automatic one with the same name";
+                journal.warn("automatic_tool_replaced", name, None, reason);
+            }
+        }
+        &self.with_skills
+    }
 }
 
 /// Lê o que mudou desde `previous`. Um item inválido mantém a versão anterior
 /// dele, se houver.
-pub fn load(
-    folder: &Folder,
-    previous: Option<&Tools>,
-    automatic: bool,
-) -> Result<Tools, DiskError> {
+pub fn load(folder: &Folder, previous: Option<&Tools>) -> Result<Tools, DiskError> {
     let scan = Scan::new(folder)?;
     let signature = scan.signature();
     let old = |file: &str| {
@@ -110,21 +129,12 @@ pub fn load(
         }
         pieces.push(piece);
     }
-    if automatic {
-        for name in [LIST_SKILLS, READ_SKILL] {
-            if tools.iter().any(|tool| tool.name() == name) {
-                let reason = "this tool replaces the automatic one with the same name";
-                folder
-                    .journal()
-                    .warn("automatic_tool_replaced", name, None, reason);
-            }
-        }
-        // Depois das do usuário, que valem em caso de nome repetido.
-        tools.extend([Tool::list_skills(), Tool::read_skill()].map(Arc::new));
-    }
+    // Depois das do usuário, que valem em caso de nome repetido.
+    let automatic = [Tool::list_skills(), Tool::read_skill()].map(Arc::new);
+    let with_skills = tools.iter().cloned().chain(automatic).collect();
     Ok(Tools {
         list: Arc::new(List::new(tools)),
-        automatic,
+        with_skills: Arc::new(List::new(with_skills)),
         pieces: pieces.into(),
         signature,
     })
@@ -179,7 +189,7 @@ fn load_piece(
     Ok(Piece {
         file: item.file.as_str().into(),
         stamp,
-        tools,
+        tools: tools.into(),
     })
 }
 
@@ -384,7 +394,7 @@ mod tests {
     }
 
     fn load_all(folder: &TestFolder, previous: Option<&Tools>) -> Tools {
-        load(&folder.open(), previous, false).unwrap()
+        load(&folder.open(), previous).unwrap()
     }
 
     #[test]
@@ -606,10 +616,16 @@ timeout: 45s
     #[test]
     fn automatic_tools_give_way_to_the_user() {
         let folder = TestFolder::new(&[("tools/read_skill.yaml", "command: [mine]")]);
-        let tools = load(&folder.open(), None, true).unwrap();
-        assert_eq!(names(&tools), [LIST_SKILLS, READ_SKILL]);
+        let open = folder.open();
+        let tools = load(&open, None).unwrap();
+        assert_eq!(names(&tools), [READ_SKILL]);
+        assert!(folder.log().is_empty());
+        let list = tools.with_skills(open.journal());
+        let names: Vec<_> = list.items().iter().map(|it| it.name()).collect();
+        assert_eq!(names, [LIST_SKILLS, READ_SKILL]);
         assert_eq!(command_of(&tools, READ_SKILL), "mine");
-        assert!(folder.log()[0].starts_with("automatic_tool_replaced"));
+        assert!(Arc::ptr_eq(&list.items()[1], &tools.list.items()[0]));
+        assert_eq!(folder.log().len(), 1);
     }
 
     #[test]

@@ -11,7 +11,8 @@
 //! - [`server`], [`tools`], [`prompts`], [`resources`] e [`skills`]: leitura e
 //!   validação de cada tipo de conteúdo;
 //! - [`disk`], [`tree`], [`node`], [`markdown`] e [`report`]: acesso ao disco,
-//!   formatos e avisos, comuns a todos.
+//!   formatos e avisos, comuns a todos;
+//! - [`footprint`]: RAM de cada valor, para o teto do cache.
 //!
 //! # Como `cache` lê o conteúdo
 //! Cada `load` recebe a versão anterior, se houver, e devolve outra completa:
@@ -21,6 +22,7 @@
 
 pub mod changes;
 pub mod disk;
+pub mod footprint;
 pub mod markdown;
 pub mod memory;
 pub mod model;

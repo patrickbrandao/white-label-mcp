@@ -29,7 +29,7 @@ const MARKDOWN: &str = "text/markdown";
 #[derive(Debug)]
 pub struct Meta {
     pub(super) entries: BTreeMap<Box<str>, Description>,
-    file: Option<Box<str>>,
+    pub(super) file: Option<Box<str>>,
     stamp: Option<Stamp>,
     signature: u64,
 }
@@ -118,24 +118,21 @@ fn parse_description(path: &str, node: Node) -> Result<Description, String> {
 
 impl Meta {
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
-        Ok(items_signature(&folder.definition(NAME)?) == self.signature)
+        Ok(meta_signature(folder)? == self.signature)
     }
+}
 
-    pub fn signature(&self) -> u64 {
-        self.signature
-    }
+/// Resumo de `resources.json/yaml` como está no disco.
+pub fn meta_signature(folder: &Folder) -> Result<u64, DiskError> {
+    Ok(items_signature(&folder.definition(NAME)?))
+}
 
-    /// Tipo de um arquivo (007 RF-07). `None` quando só o conteúdo o diria.
-    pub fn mime_type(&self, uri: &ResourceUri) -> Option<&str> {
-        match uri {
-            ResourceUri::Resource { path } => self
-                .entries
-                .get(path)
-                .and_then(|it| it.mime_type.as_deref())
-                .or_else(|| known_type(path)),
-            ResourceUri::Skill { path, .. } => known_type(path),
-        }
-    }
+/// Tipo de um arquivo (007 RF-07). `None` quando só o conteúdo o diria. As
+/// descrições são só de `resources/`; para um arquivo de skill, `meta` é `None`.
+pub fn mime_type<'a>(path: &str, meta: Option<&'a Meta>) -> Option<&'a str> {
+    let entry = meta.and_then(|it| it.entries.get(path));
+    let declared = entry.and_then(|it| it.mime_type.as_deref());
+    declared.or_else(|| known_type(path))
 }
 
 // --- Lista -------------------------------------------------------------------
@@ -201,7 +198,7 @@ pub fn load(folder: &Folder, skills: &Skills, meta: &Meta) -> Result<Resources, 
             uri: uri.to_string().into(),
             title: entry.title,
             description: entry.description,
-            mime_type: meta.mime_type(&uri).map(Into::into),
+            mime_type: mime_type(&path, Some(meta)).map(Into::into),
             name: path.into(),
         }));
     }
@@ -234,13 +231,13 @@ pub fn load(folder: &Folder, skills: &Skills, meta: &Meta) -> Result<Resources, 
 // --- Conteúdo ----------------------------------------------------------------
 
 /// Arquivo publicado.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct File {
     pub stamp: Stamp,
     pub body: FileBody,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum FileBody {
     Text(Arc<str>),
     Blob(Arc<[u8]>),
@@ -389,6 +386,11 @@ impl Cursor {
 
     pub fn encoding(&self) -> Encoding {
         self.encoding
+    }
+
+    /// Caminho do arquivo a partir da pasta do servidor, para o log.
+    pub fn label(&self) -> String {
+        file_label(&self.uri)
     }
 }
 

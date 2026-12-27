@@ -1,6 +1,6 @@
 //! `server.json` ou `server.yaml`: identidade, acesso e limites.
 
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use super::{
     disk::{DiskError, Stamp},
@@ -32,7 +32,7 @@ pub struct Server {
 #[derive(Debug)]
 pub struct Loaded {
     /// `None`: servidor MCP indisponível (003 RF-17 e 008 RF-05).
-    pub server: Option<Server>,
+    pub server: Option<Arc<Server>>,
     /// Arquivo do segredo, que também é acompanhado.
     pub token_file: Option<Box<Path>>,
     signature: u64,
@@ -86,13 +86,13 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
             folder.journal().invalid(file, stamp, &reason);
             None
         }
-        token => Some(Server {
+        token => Some(Arc::new(Server {
             identity: declaration.identity,
             limits: declaration.limits,
             token: token.and_then(Result::ok),
             token_variable,
             skill_tools: declaration.skill_tools,
-        }),
+        })),
     };
     if server.is_some() && matches!(declaration.secret, Some(Secret::Value(_))) {
         let reason = "token.value keeps the token in the content folder; prefer file or env";
@@ -115,10 +115,11 @@ impl Loaded {
         let signature = file_signature(item.as_ref(), self.token_file.as_deref());
         Ok(signature == self.signature)
     }
+}
 
-    pub fn signature(&self) -> u64 {
-        self.signature
-    }
+/// Resumo do arquivo do servidor como está no disco.
+pub fn disk_signature(folder: &Folder) -> Result<u64, DiskError> {
+    Ok(items_signature(&folder.definition(FILE)?))
 }
 
 fn file_signature(item: Option<&Item>, token_file: Option<&Path>) -> u64 {
@@ -244,9 +245,9 @@ fn resolve(secret: &Secret, folder: &Folder) -> Result<Token, String> {
 
 /// Variáveis citadas em `token.env` por todos os servidores MCP do container
 /// (006 RF-13), em ordem.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Secrets {
-    pub variables: std::sync::Arc<[Box<str>]>,
+    pub variables: Arc<[Box<str>]>,
     signature: u64,
 }
 
@@ -320,7 +321,7 @@ mod tests {
     use super::*;
     use crate::content::site::testing::TestFolder;
 
-    fn load_one(text: &str) -> (Option<Server>, Vec<String>) {
+    fn load_one(text: &str) -> (Option<Arc<Server>>, Vec<String>) {
         let folder = TestFolder::new(&[("server.yaml", text)]);
         let loaded = load(&folder.open(), None).unwrap();
         (loaded.server, folder.log())
@@ -392,7 +393,10 @@ mod tests {
         let secret = TestFolder::new(&[("token", "from-file\n")]);
         let path = secret.path().canonicalize().unwrap().join("token");
         let (server, log) = load_one(&format!("token: {{file: {}}}", path.display()));
-        assert_eq!(server.unwrap().token.unwrap().expose(), "from-file");
+        assert_eq!(
+            server.unwrap().token.as_ref().unwrap().expose(),
+            "from-file"
+        );
         assert!(log.is_empty(), "{log:?}");
 
         let (server, log) = load_one("token: {env: PATH}");
@@ -403,7 +407,7 @@ mod tests {
         }
 
         let (server, log) = load_one("token: {value: s3cret}");
-        assert_eq!(server.unwrap().token.unwrap().expose(), "s3cret");
+        assert_eq!(server.unwrap().token.as_ref().unwrap().expose(), "s3cret");
         assert_eq!(log.len(), 1);
         assert!(log[0].starts_with("token_in_file server.yaml"), "{log:?}");
         assert!(!log[0].contains("s3cret"));

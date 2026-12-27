@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::{
     disk::{DiskError, Stamp},
+    footprint::block,
     markdown,
     model::{List, Prompt, PromptArgument, PromptInfo, Template, is_item_name},
     node::{Fields, Format, Node},
@@ -63,6 +64,13 @@ pub(super) struct Piece {
     name: Box<str>,
     stamp: Option<Stamp>,
     info: Option<Arc<PromptInfo>>,
+}
+
+impl Piece {
+    /// RAM fora da peça, sem a do prompt, que está na lista.
+    pub fn heap(&self) -> usize {
+        block(self.name.len())
+    }
 }
 
 fn scan(folder: &Folder) -> Result<Vec<(String, Item)>, DiskError> {
