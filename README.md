@@ -2,7 +2,7 @@
 
 Servidor MCP em container que publica, via HTTP, o conteúdo de uma pasta montada: tools, skills, prompts e resources, sem escrever código de servidor.
 
-**Estado:** especificação. Ainda não há código nem imagem publicada.
+**Estado:** em desenvolvimento. O container já sobe, valida a configuração e responde em `/healthz`, mas ainda não fala MCP nem lê o conteúdo da pasta. Não há imagem publicada.
 
 ## Como vai funcionar
 1. Você cria uma pasta com os arquivos do servidor.
