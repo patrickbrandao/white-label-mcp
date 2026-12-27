@@ -379,6 +379,35 @@ impl Server {
     }
 }
 
+/// Endereço das métricas de um servidor (010 RF-18).
+pub struct Metrics {
+    url: String,
+}
+
+impl Metrics {
+    /// O servidor precisa de `WLM_METRICS_LISTEN`.
+    pub async fn new(server: &Server) -> Self {
+        let event = server.wait_event("metrics_listening").await;
+        let address = event["address"].as_str().unwrap();
+        let url = format!("http://{address}/metrics");
+        Self { url }
+    }
+
+    /// Valores atuais das séries, com os rótulos como aparecem na página. Todos
+    /// vêm da mesma leitura.
+    pub async fn read<const N: usize>(&self, series: [&str; N]) -> [u64; N] {
+        let reply = client().get(&self.url).send().await.unwrap();
+        let text = reply.text().await.unwrap();
+        series.map(|name| {
+            let value = text
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+            let value = value.unwrap_or_else(|| panic!("sem `{name}`: {text}"));
+            value.parse().unwrap()
+        })
+    }
+}
+
 /// O que restou de um processo terminado.
 #[derive(Debug)]
 pub struct Exit {

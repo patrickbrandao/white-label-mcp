@@ -7,7 +7,7 @@ mod common;
 use std::{fs, time::Duration};
 
 use common::{
-    Mode, Server, eventually,
+    Metrics, Mode, Server, eventually,
     mcp::{Client, Endpoint, Reply, Session, Sse, message},
     tools::{self, Hold, KILL_LIMIT, hang_up, output, script, send, succeed},
 };
@@ -278,27 +278,22 @@ const QUEUE_SHARED: usize = 50;
 /// A fila de um servidor, vista pelos clientes e pela métrica dela.
 struct Queue {
     endpoint: Endpoint,
-    metrics: String,
+    metrics: Metrics,
 }
 
 impl Queue {
     /// O servidor precisa de `WLM_METRICS_LISTEN`.
     async fn new(server: &Server) -> Self {
-        let event = server.wait_event("metrics_listening").await;
-        let address = event["address"].as_str().unwrap();
         Self {
             endpoint: server.mcp(),
-            metrics: format!("http://{address}/metrics"),
+            metrics: Metrics::new(server).await,
         }
     }
 
     /// Chamadas em espera (010 RF-19).
     async fn len(&self) -> usize {
-        let reply = common::client().get(&self.metrics).send().await.unwrap();
-        let text = reply.text().await.unwrap();
-        let mut lines = text.lines();
-        let value = lines.find_map(|line| line.strip_prefix("wlm_tools_queued "));
-        value.unwrap_or_else(|| panic!("{text}")).parse().unwrap()
+        let [queued] = self.metrics.read(["wlm_tools_queued"]).await;
+        queued as usize
     }
 
     /// Envia ao mesmo tempo uma chamada de cada endereço. Exatamente `places`

@@ -1,7 +1,7 @@
 // Compara o resultado da suíte de conformidade com exceptions.json e mostra um
-// resumo por versão, com detalhes só das falhas.
+// resumo por execução, com detalhes só das falhas.
 //
-// Uso: node report.mjs <pasta de resultados> <versão do MCP>...
+// Uso: node report.mjs <pasta de resultados> <versão do MCP>/<modo>...
 //
 // A suíte tem um recurso parecido, `--expected-failures`, que não serve aqui:
 // não guarda motivos, trata um cenário isento e pulado como exceção vencida e
@@ -13,8 +13,11 @@ import { join } from 'node:path';
 const MESSAGE_MAX = 200;
 const CHECKS_SHOWN = 5;
 
-const [output, ...versions] = process.argv.slice(2);
+const [output, ...runs] = process.argv.slice(2);
 const read = (...path) => readFileSync(join(output, ...path), 'utf8');
+
+/** Nome de cada modo no resumo; `url` é o de um servidor que já estava no ar. */
+const MODES = { single: 'único ', multi: 'vários', url: '--url ' };
 
 // --- Exceções ----------------------------------------------------------------
 
@@ -53,13 +56,13 @@ function collapse(checks) {
 }
 
 /** Lê os cenários executados; `null` marca o que a suíte não concluiu. */
-function results(version) {
-  const log = read(version, 'suite.log');
+function results(run) {
+  const log = read(run, 'suite.log');
   const scenarios = new Map(
     [...log.matchAll(/^=== Running scenario: (.+) ===$/gm)].map((match) => [match[1], null])
   );
   if (scenarios.size === 0 || !log.includes('=== SUMMARY ===')) return undefined;
-  const folder = join(output, version, 'checks');
+  const folder = join(output, run, 'checks');
   for (const name of existsSync(folder) ? readdirSync(folder) : []) {
     const scenario = name.replace(/^server-/, '').replace(/-\d{4}-\d\d-\d\dT[\d-]+Z$/, '');
     const file = join(folder, name, 'checks.json');
@@ -102,11 +105,19 @@ const short = (text) => {
 let approved = invalid.length === 0;
 for (const problem of invalid) console.log(`exceptions.json: ${problem}`);
 
-for (const version of versions) {
-  const scenarios = results(version);
+for (const run of runs) {
+  const [version, mode] = run.split('/');
+  const title = `${version}  ${MODES[mode]}`;
+  if (existsSync(join(output, run, 'error.log'))) {
+    const error = read(run, 'error.log').trim();
+    approved = false;
+    console.log(`${title}  REPROVADA  a execução falhou:\n${error.replace(/^/gm, '    ')}`);
+    continue;
+  }
+  const scenarios = results(run);
   if (!scenarios) {
     approved = false;
-    console.log(`${version}  REPROVADA  a suíte não terminou; veja ${join(output, version, 'suite.log')}`);
+    console.log(`${title}  REPROVADA  a suíte não terminou; veja ${join(output, run, 'suite.log')}`);
     continue;
   }
   const details = [];
@@ -129,12 +140,12 @@ for (const version of versions) {
   }
   approved &&= count.failed === 0;
   console.log(
-    `${version}  ${count.failed === 0 ? 'aprovada ' : 'REPROVADA'}  ` +
+    `${title}  ${count.failed === 0 ? 'aprovada ' : 'REPROVADA'}  ` +
       `${count.passed} cenários aprovados, ${count.failed} reprovados, ${count.excused} isentos` +
       (skipped > 0 ? `; ${skipped} verificações puladas nos aprovados` : '')
   );
   if (details.length > 0) console.log(details.join('\n'));
 }
 
-if (!approved) console.log(`Detalhes em ${output}/<versão>/`);
+if (!approved) console.log(`Detalhes em ${output}/<versão>/<modo>/`);
 process.exit(approved ? 0 : 1);
