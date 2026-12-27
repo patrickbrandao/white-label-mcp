@@ -57,7 +57,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 - Falha crítica com correção disponível na imagem impede a release.
 
 ## Logs
-- RF-13: uma linha JSON por evento, na saída padrão, com `ts`, `level`, `event` e `server`.
+- RF-13: uma linha JSON por evento, na saída padrão, com `ts`, `level`, `event` e `server`. Em eventos do processo, `server` é `null`.
 - RF-14: cada requisição registra método MCP, item, resultado, duração, versão do protocolo e os três campos de IP definidos em [008](008-acesso-ip-e-limites.md).
 - RF-15: parâmetros, saídas de tools, conteúdo de arquivos e tokens não são registrados em nenhum nível.
 - RF-16: texto vindo do cliente é limitado a 256 caracteres e tem caracteres de controle removidos.

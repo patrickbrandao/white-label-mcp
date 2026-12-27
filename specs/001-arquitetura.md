@@ -41,7 +41,9 @@ O servidor não grava dados. A pasta montada é somente leitura e é a única fo
 | Configuração inválida | O processo encerra com erro que cita a variável |
 | Tool travada | Processo encerrado no tempo limite; ver [006](006-execucao-de-tools.md) |
 
-Ao receber `SIGTERM`, o servidor para de aceitar conexões, fecha na hora os canais de avisos e as conexões SSE sem chamada em andamento, espera até 10 s pelas demais requisições, encerra as tools restantes e sai. O prazo total é de 13 s, e o compose dá 15 s.
+Ao receber `SIGTERM`, o servidor para de aceitar conexões, fecha na hora os canais de avisos e as conexões SSE sem chamada em andamento, espera até 10 s pelas demais requisições, encerra as tools restantes e sai. O prazo total é de 13 s, e o compose dá 15 s. `SIGINT` tem o mesmo efeito.
+
+O servidor fala só HTTP/1.1; HTTP/2 e TLS ficam a cargo do proxy reverso.
 
 O processo pode ser o PID 1 do container e, nesse papel, recolhe processos órfãos deixados pelas tools.
 
