@@ -70,7 +70,9 @@ async fn endless_heads_are_refused_without_using_memory() {
 /// saúde continua funcionando com ele atingido.
 #[tokio::test]
 async fn connections_stay_below_the_open_files_limit() {
-    let server = Server::builder(Content::new()).open_files(80).start().await;
+    // 64 do servidor, 4 da única tool e 16 conexões.
+    let builder = Server::builder(Content::new()).env("WLM_TOOL_MAX_TOTAL", "1");
+    let server = builder.open_files(84).start().await;
     let event = server.wait_event("connection_max_reduced").await;
     assert_eq!(event["level"], "warn");
     assert_eq!(event["configured"], 1000);

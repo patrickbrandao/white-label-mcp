@@ -200,7 +200,7 @@ impl Sessions {
         table
     }
 
-    #[cfg(test)]
+    /// Sessões abertas, já sem as vencidas.
     pub fn len(&self) -> usize {
         self.current().sessions.len()
     }

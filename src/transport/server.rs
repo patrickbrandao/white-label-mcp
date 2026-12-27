@@ -12,7 +12,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
     },
     task::{Context, Poll},
     time::Duration,
@@ -87,9 +87,19 @@ impl Default for Limits {
 
 /// Quantas conexões, até `wanted`, cabem no limite de arquivos abertos do
 /// processo. `None` é sem limite.
-pub fn connections_for(wanted: usize, open_files: Option<u64>) -> usize {
+///
+/// `others` são os arquivos que o resto do processo pode abrir, como os das
+/// tools. Se forem demais, ficam com metade: um limite baixo não pode deixar o
+/// servidor sem conexões por causa de tools que talvez nem existam.
+pub fn connections_for(wanted: usize, open_files: Option<u64>, others: u64) -> usize {
     let available = open_files.map_or(u64::MAX, |files| files.saturating_sub(RESERVED_FILES));
+    let available = available - others.min(available / 2);
     wanted.min(usize::try_from(available).unwrap_or(usize::MAX).max(1))
+}
+
+/// Arquivos que outro laço de conexões ocupa, com o teto `connections`.
+pub const fn files_for(connections: usize) -> u64 {
+    (connections + LOOPBACK_RESERVE + 1) as u64
 }
 
 /// Cria o par que inicia e observa o encerramento.
@@ -127,9 +137,21 @@ impl Shutdown {
 pub async fn serve(
     listener: TcpListener,
     app: Router,
-    mut shutdown: Shutdown,
+    shutdown: Shutdown,
     limits: Limits,
 ) -> usize {
+    serve_counted(listener, app, shutdown, limits, &AtomicUsize::new(0)).await
+}
+
+/// O mesmo que [`serve`]. Mantém em `open` o número de conexões abertas.
+pub async fn serve_counted(
+    listener: TcpListener,
+    app: Router,
+    mut shutdown: Shutdown,
+    limits: Limits,
+    open: &AtomicUsize,
+) -> usize {
+    let address = listener.local_addr().ok();
     // As conexões aceitas herdam o valor. Sem ele, só a RAM e os prazos pioram.
     let _ = set_socket_send_buffer_size(&listener, SEND_BUFFER);
 
@@ -141,6 +163,7 @@ pub async fn serve(
         async move { shutdown.started().await }
     });
     loop {
+        open.store(connections.len(), Relaxed);
         tokio::select! {
             () = &mut stopping => break,
             // Recolhe as conexões encerradas, para o conjunto não crescer.
@@ -155,6 +178,7 @@ pub async fn serve(
                         refuse(stream);
                         if let Some(skipped) = limit_warnings.pass(std::time::Instant::now()) {
                             log::warn("connection_limit_reached")
+                                .field("address", address)
                                 .field("limit", limits.connections)
                                 .field("skipped", skipped)
                                 .emit();
@@ -779,11 +803,14 @@ mod tests {
 
     #[test]
     fn open_files_limit_the_connections() {
-        assert_eq!(connections_for(1000, None), 1000);
-        assert_eq!(connections_for(1000, Some(4096)), 1000);
-        assert_eq!(connections_for(1000, Some(1064)), 1000);
-        assert_eq!(connections_for(1000, Some(1063)), 999);
-        assert_eq!(connections_for(1000, Some(10)), 1);
+        assert_eq!(connections_for(1000, None, 400), 1000);
+        assert_eq!(connections_for(1000, Some(4096), 400), 1000);
+        assert_eq!(connections_for(1000, Some(1464), 400), 1000);
+        assert_eq!(connections_for(1000, Some(1463), 400), 999);
+        assert_eq!(connections_for(1000, Some(1063), 0), 999);
+        // Os demais ficam, no máximo, com metade.
+        assert_eq!(connections_for(1000, Some(264), 400), 100);
+        assert_eq!(connections_for(1000, Some(10), 400), 1);
     }
 
     #[tokio::test]

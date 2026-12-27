@@ -115,7 +115,6 @@ impl<P> Connections<P> {
         (connection.server.as_deref() == server).then_some(connection)
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.table().len()
     }

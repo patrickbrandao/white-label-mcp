@@ -4,6 +4,7 @@ services:
     image: ${WLM_IMAGE:-ghcr.io/patrickbrandao/white-label-mcp:latest}
     restart: unless-stopped
     # Não use "init: true": o init do Docker deixaria os tokens legíveis pelas tools.
+    # Pelo mesmo motivo, não troque o healthcheck da imagem por um comando de shell.
     stop_grace_period: 15s
     # Publicada só na máquina local. Atrás de proxy reverso, remova "ports"
     # e use uma rede compartilhada com o proxy.

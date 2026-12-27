@@ -1,6 +1,16 @@
 //! Ponto de entrada: lê a configuração, liga os módulos e trata os sinais.
 
-use std::{fs, io, path::Path, process::ExitCode, time::Duration};
+use std::{
+    fs, io,
+    net::SocketAddr,
+    path::Path,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use axum::Router;
 use rustix::process::{Resource, getrlimit};
@@ -11,11 +21,15 @@ use tokio::{
 use white_label_mcp::{
     cache::CacheSource,
     config::Config,
-    observability::{health, log, requests::RequestLog},
+    observability::{
+        health, log,
+        metrics::{self, Metrics, Snapshot, ToolStats},
+        requests::RequestLog,
+    },
     protocol::NoProcesses,
     transport::{
         self,
-        server::{self, Limits},
+        server::{self, Limits, Shutdown},
     },
 };
 
@@ -25,9 +39,23 @@ const FINAL_GRACE: Duration = Duration::from_secs(2);
 /// requisições em andamento, o total é de 13 s.
 const LOG_GRACE: Duration = Duration::from_secs(1);
 
+/// Conexões simultâneas nas métricas. Quem consulta é um só, ou poucos.
+const METRICS_CONNECTIONS: usize = 8;
+/// Arquivos que uma tool em execução mantém abertos no servidor: as duas saídas,
+/// o processo e uma folga para o momento da criação.
+const FILES_PER_TOOL: u64 = 4;
+
 const USAGE: &str = "usage: white-label-mcp [healthcheck | --version]";
 
 fn main() -> ExitCode {
+    // Antes de tudo: o ambiente pode ter tokens.
+    if let Err(error) = hide_process() {
+        let _flush = FlushLog;
+        log::error("startup_failed")
+            .field("error", format!("cannot turn off `dumpable`: {error}"))
+            .emit();
+        return ExitCode::FAILURE;
+    }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {
         [] => start(std::convert::identity),
@@ -41,6 +69,20 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Impede que as tools, que rodam com o mesmo usuário, leiam o ambiente e a
+/// memória do servidor por `/proc` ou `ptrace` (006 RF-14). Vale só para este
+/// processo: a tool o recupera ao executar o próprio comando.
+///
+/// Sem isso, os tokens ficariam expostos; por isso a falha é fatal.
+fn hide_process() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    }
+    Ok(())
 }
 
 /// Escreve os últimos eventos ao sair de escopo, inclusive em um panic.
@@ -145,12 +187,11 @@ async fn serve(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Re
 
     // Antes de escutar: uma falha aqui também impede a inicialização.
     let source = CacheSource::new(config)?;
-    let listener = TcpListener::bind(config.listen).await.map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("WLM_LISTEN: cannot listen on {}: {error}", config.listen),
-        )
-    })?;
+    let listener = bind("WLM_LISTEN", config.listen).await?;
+    let metrics_listener = match config.metrics_listen {
+        Some(address) => Some(bind("WLM_METRICS_LISTEN", address).await?),
+        None => None,
+    };
     log::info("listening")
         .field("version", env!("CARGO_PKG_VERSION"))
         .field("address", listener.local_addr()?)
@@ -169,13 +210,38 @@ async fn serve(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Re
 
     // Até a fase 3, nenhuma tool do usuário é executada.
     let tools = |_client| NoProcesses;
-    let app = transport::service(config, source, tools, shutdown.clone(), RequestLog);
+    let metrics = metrics_listener.as_ref().map(|_| Arc::default());
+    let observer = RequestLog {
+        metrics: metrics.clone(),
+    };
+    let cache = source.clone();
+    let (app, sessions) =
+        transport::counted_service(config, source, tools, shutdown.clone(), observer);
     let app = extend(app);
+    let connections = Arc::new(AtomicUsize::new(0));
+    if let Some((listener, metrics)) = metrics_listener.zip(metrics) {
+        let connections = Arc::clone(&connections);
+        let snapshot = move || {
+            let (cache, sessions) = (cache.stats(), sessions());
+            Snapshot {
+                // Ponto de ligação da fase 3: os números do executor e do
+                // limitador de tools.
+                tools: ToolStats::default(),
+                cache_bytes: cache.bytes,
+                cache_items: cache.items,
+                cache_idle_releases: cache.releases,
+                streamable_sessions: sessions.streamable,
+                sse_sessions: sessions.sse,
+                connections: connections.load(Relaxed),
+            }
+        };
+        serve_metrics(listener, metrics, snapshot, shutdown.clone())?;
+    }
     let limits = Limits {
-        connections: connection_limit(config.connection_max),
+        connections: connection_limit(config),
         ..Limits::default()
     };
-    let interrupted = server::serve(listener, app, shutdown, limits).await;
+    let interrupted = server::serve_counted(listener, app, shutdown, limits, &connections).await;
     if interrupted > 0 {
         log::warn("requests_interrupted")
             .field("connections", interrupted)
@@ -184,10 +250,50 @@ async fn serve(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Re
     Ok(())
 }
 
-/// Conexões que o limite de arquivos abertos do processo comporta, até `wanted`.
-fn connection_limit(wanted: usize) -> usize {
+async fn bind(variable: &str, address: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(address).await.map_err(|error| {
+        let reason = format!("{variable}: cannot listen on {address}: {error}");
+        io::Error::new(error.kind(), reason)
+    })
+}
+
+/// Atende `/metrics` à parte, com as mesmas proteções e um teto próprio de
+/// conexões, até o encerramento.
+fn serve_metrics(
+    listener: TcpListener,
+    metrics: Arc<Metrics>,
+    snapshot: impl Fn() -> Snapshot + Clone + Send + Sync + 'static,
+    shutdown: Shutdown,
+) -> io::Result<()> {
+    let address = listener.local_addr()?;
+    log::info("metrics_listening")
+        .field("address", address)
+        .emit();
+    if !address.ip().to_canonical().is_loopback() {
+        log::warn("metrics_exposed")
+            .field("address", address)
+            .field("reason", "metrics have no authentication")
+            .emit();
+    }
+    let limits = Limits {
+        connections: METRICS_CONNECTIONS,
+        ..Limits::default()
+    };
+    let app = metrics::router(metrics, snapshot);
+    tokio::spawn(server::serve(listener, app, shutdown, limits));
+    Ok(())
+}
+
+/// Conexões que o limite de arquivos abertos do processo comporta, até
+/// `WLM_CONNECTION_MAX`, com lugar para as tools e as métricas.
+fn connection_limit(config: &Config) -> usize {
+    let wanted = config.connection_max;
     let open_files = getrlimit(Resource::Nofile).current;
-    let limit = server::connections_for(wanted, open_files);
+    let metrics = config
+        .metrics_listen
+        .map_or(0, |_| server::files_for(METRICS_CONNECTIONS));
+    let tools = FILES_PER_TOOL * config.tool_max_total as u64;
+    let limit = server::connections_for(wanted, open_files, tools + metrics);
     if limit < wanted {
         log::warn("connection_max_reduced")
             .field("configured", wanted)
@@ -216,7 +322,7 @@ mod tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::{SocketAddr, TcpStream},
+        net::TcpStream,
         os::unix::fs::PermissionsExt,
         process::{Child, ChildStdout, Command, Stdio},
         time::Instant,
@@ -451,6 +557,144 @@ mod tests {
             !rest.contains("s3cret") && !rest.contains(session),
             "{rest}"
         );
+    }
+
+    /// Envia uma requisição e devolve a resposta inteira.
+    fn exchange(address: SocketAddr, request: &str) -> String {
+        let mut stream = connect(address);
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn get(address: SocketAddr, path: &str) -> String {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        exchange(address, &request)
+    }
+
+    /// Valor de uma série. A conexão que a consulta usa outra porta.
+    fn metric(address: SocketAddr, series: &str) -> String {
+        let page = get(address, "/metrics");
+        let value = |line: &str| Some(line.strip_prefix(series)?.strip_prefix(' ')?.to_owned());
+        page.lines()
+            .find_map(value)
+            .unwrap_or_else(|| panic!("falta {series} em\n{page}"))
+    }
+
+    /// 010 RF-18 e RF-19.
+    #[test]
+    fn metrics_have_their_own_address_and_follow_the_server() {
+        let mut server = Server::start_with(&[
+            ("WLM_METRICS_LISTEN", "127.0.0.1:0"),
+            ("WLM_TOKEN", "s3cret"),
+        ]);
+        let address = server.wait_address();
+        let event = server.wait_event("metrics_listening");
+        let metrics: SocketAddr = event["address"].as_str().unwrap().parse().unwrap();
+
+        let page = get(metrics, "/metrics");
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+        assert!(page.contains("content-type: text/plain; version=0.0.4"));
+        assert!(get(metrics, "/healthz").starts_with("HTTP/1.1 404"));
+        assert!(get(address, "/metrics").starts_with("HTTP/1.1 404"));
+        assert_eq!(metric(metrics, "wlm_connections"), "0");
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Authorization: Bearer s3cret\r\nAccept: application/json, text/event-stream\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let response = exchange(address, &request);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let mut channel = connect(address);
+        channel
+            .write_all(b"GET /sse HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\r\n")
+            .unwrap();
+        assert!(channel.read(&mut [0; 16]).unwrap() > 0);
+
+        for (series, value) in [
+            (
+                r#"wlm_requests_total{method="initialize",result="success"}"#,
+                "1",
+            ),
+            (
+                r#"wlm_request_duration_seconds_count{method="initialize"}"#,
+                "1",
+            ),
+            // `/metrics` na porta principal não existe; `/healthz` não conta.
+            (
+                r#"wlm_requests_total{method="other",result="refused"}"#,
+                "1",
+            ),
+            (
+                r#"wlm_requests_total{method="other",result="accepted"}"#,
+                "1",
+            ),
+            (r#"wlm_sessions{transport="streamable-http"}"#, "1"),
+            (r#"wlm_sessions{transport="http+sse"}"#, "1"),
+            ("wlm_connections", "1"),
+            ("wlm_tools_running", "0"),
+        ] {
+            assert_eq!(metric(metrics, series), value, "{series}");
+        }
+        assert_ne!(metric(metrics, "wlm_cache_bytes"), "0");
+
+        // As proteções de 001 também valem aqui.
+        let mut stream = connect(metrics);
+        let _ = stream.write_all(format!("GET / HTTP/1.1\r\nA: {}", "a".repeat(17_000)).as_bytes());
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 431");
+
+        server.signal(Signal::TERM);
+        assert_eq!(server.exit_code(), Some(0));
+    }
+
+    /// Conexões paradas nas métricas não ocupam o teto da porta principal.
+    #[test]
+    fn metrics_connections_do_not_use_the_main_limit() {
+        let mut server = Server::start_with(&[
+            ("WLM_METRICS_LISTEN", "0.0.0.0:0"),
+            ("WLM_CONNECTION_MAX", "1"),
+        ]);
+        let address = server.wait_address();
+        let event = server.wait_event("metrics_exposed");
+        assert_eq!(event["level"], "warn");
+        let port = event["address"].as_str().unwrap().rsplit_once(':').unwrap();
+        let metrics = SocketAddr::from(([127, 0, 0, 1], port.1.parse().unwrap()));
+
+        // Teto e reserva de loopback, todos ocupados.
+        let _open: Vec<_> = (0..METRICS_CONNECTIONS + 8)
+            .map(|_| connect(metrics))
+            .collect();
+        assert!(get(metrics, "/metrics").starts_with("HTTP/1.1 503"));
+        health::check(address).unwrap();
+    }
+
+    #[test]
+    fn metrics_address_in_use_names_the_variable() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = taken
+            .local_addr()
+            .map(|it| (it.to_string(), taken))
+            .unwrap();
+        let mut server = Server::start_with(&[("WLM_METRICS_LISTEN", &taken.0)]);
+        let event = server.wait_event("startup_failed");
+        let error = event["error"].as_str().unwrap();
+        assert!(error.contains("WLM_METRICS_LISTEN"), "{error}");
+        assert_eq!(server.exit_code(), Some(1));
+    }
+
+    /// 006 RF-14. O efeito em `/proc` é conferido na imagem.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_is_hidden_from_others_of_the_same_user() {
+        use rustix::process::{DumpableBehavior, dumpable_behavior};
+        hide_process().unwrap();
+        assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
     }
 
     #[test]

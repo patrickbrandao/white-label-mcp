@@ -1,12 +1,17 @@
 # Imagens do white-label-mcp (specs/009-imagens-e-distribuicao.md).
 #
 #   docker build -t white-label-mcp:local .
+#   docker build --target full -t white-label-mcp:full .
 #
 # Cada variante é um alvo. O último é o padrão.
+#   full     a mínima, mais Python e Node
 #   minimal  Alpine, binário, sh, bash, curl e jq
 #
-# A variante completa entra como `runtime-full`, a partir de `runtime`, e
-# `full`, que copia o binário. Assim mudar o código não reinstala pacotes.
+# O binário é copiado por último em cada uma. Assim mudar o código não reinstala
+# pacotes. Ele pode ser executado, mas não lido, pelo usuário do container
+# (0711): só assim o Linux protege o processo desde o primeiro instante. Com
+# permissão de leitura, uma tool lia o token no ambiente do `healthcheck`, antes
+# de ele se proteger (specs/006-execucao-de-tools.md, RF-14).
 
 # A versão e o digest mudam juntos. O digest é o do índice, com todas as
 # plataformas: docker buildx imagetools inspect alpine:<versão>
@@ -73,5 +78,19 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=10s --start-i
 # Forma exec: o binário precisa ser o PID 1 (specs/006-execucao-de-tools.md).
 ENTRYPOINT ["/usr/local/bin/white-label-mcp"]
 
+FROM runtime AS runtime-full
+# Fixa a versão de cada linguagem, e o Alpine traz as correções dela. Fixar a
+# revisão do pacote quebraria a construção a cada correção: o repositório só
+# guarda a última. pip e npm ficam de fora: a raiz é somente leitura, e quem
+# estende a imagem os instala com `apk add py3-pip npm`.
+ARG PYTHON=3.14
+ARG NODE=26
+USER root
+RUN apk add --no-cache "python3~$PYTHON" "nodejs~$NODE"
+USER 10001:10001
+
+FROM runtime-full AS full
+COPY --from=build --chmod=0711 /white-label-mcp /usr/local/bin/white-label-mcp
+
 FROM runtime AS minimal
-COPY --from=build /white-label-mcp /usr/local/bin/white-label-mcp
+COPY --from=build --chmod=0711 /white-label-mcp /usr/local/bin/white-label-mcp

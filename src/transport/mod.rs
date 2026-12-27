@@ -92,12 +92,47 @@ where
     F: Fn(ClientIp) -> R + Send + Sync + 'static,
     R: ToolRunner<Active<S>>,
 {
+    counted_service(config, source, tools, shutdown, observer).0
+}
+
+/// Sessões abertas, para as métricas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenSessions {
+    /// Do Streamable HTTP, nas versões com `initialize`.
+    pub streamable: usize,
+    /// Do HTTP+SSE, em que a sessão é a própria conexão.
+    pub sse: usize,
+}
+
+/// Conta as sessões abertas no momento da chamada.
+pub type CountSessions = Arc<dyn Fn() -> OpenSessions + Send + Sync>;
+
+/// O mesmo que [`service`], com a contagem das sessões.
+pub fn counted_service<S, F, R>(
+    config: &Config,
+    source: S,
+    tools: F,
+    shutdown: Shutdown,
+    observer: impl RequestObserver,
+) -> (Router, CountSessions)
+where
+    S: ContentSource,
+    F: Fn(ClientIp) -> R + Send + Sync + 'static,
+    R: ToolRunner<Active<S>>,
+{
     let service = Service::new(config, source, tools, shutdown, Arc::new(observer));
+    let sessions = Arc::clone(&service.sessions);
+    let connections = Arc::clone(&service.connections);
+    let count = move || OpenSessions {
+        streamable: sessions.len(),
+        sse: connections.len(),
+    };
     let service = Arc::new(service);
-    router().fallback(move |request: Request| {
+    let router = router().fallback(move |request: Request| {
         let service = Arc::clone(&service);
         async move { service.handle(request).await }
-    })
+    });
+    (router, Arc::new(count))
 }
 
 type Active<S> = <<S as ContentSource>::Server as ServerHandle>::Active;

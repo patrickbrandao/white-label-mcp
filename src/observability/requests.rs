@@ -1,17 +1,28 @@
-//! Log das requisições: um evento `request` para cada uma (RF-14).
+//! Registro das requisições: um evento `request` para cada uma (RF-14) e, se
+//! ligadas, as métricas (RF-19).
 
-use super::log::{self, Event};
+use std::sync::Arc;
+
+use super::{
+    log::{self, Event},
+    metrics::Metrics,
+};
 use crate::{
     protocol::Outcome,
     transport::observer::{Ending, Record, RequestObserver},
 };
 
-/// Registra no log cada requisição terminada.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RequestLog;
+/// Registra no log cada requisição terminada, e a conta se houver métricas.
+#[derive(Clone, Debug, Default)]
+pub struct RequestLog {
+    pub metrics: Option<Arc<Metrics>>,
+}
 
 impl RequestObserver for RequestLog {
     fn request(&self, record: &Record<'_>) {
+        if let Some(metrics) = &self.metrics {
+            metrics.count(record);
+        }
         describe(log::info("request"), record).emit();
     }
 }

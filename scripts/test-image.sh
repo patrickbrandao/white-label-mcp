@@ -15,7 +15,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
 
-VARIANTS="minimal"
+VARIANTS="minimal full"
+# Só para o teste. O começo em comum é o que bin/environ.sh procura.
+GLOBAL_TOKEN=wlm-secret-global
+SERVER_TOKEN=wlm-secret-server
 SERVICE=white-label-mcp
 ID="wlm-test-$$-$RANDOM"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/$ID.XXXXXX")
@@ -25,7 +28,9 @@ IMAGES=()
 for name in "${!WLM_@}" "${!COMPOSE_@}" TRUSTED_PROXIES; do unset "$name"; done
 : > "$WORK/empty.env"
 
-compose() { docker compose -p "$ID" --env-file "$WORK/test.env" -f docker-compose.yml "$@"; }
+compose() {
+  docker compose -p "$ID" --env-file "$WORK/test.env" -f docker-compose.yml -f "$WORK/override.yml" "$@"
+}
 
 cleanup() {
   local status=$?
@@ -107,7 +112,7 @@ test_build_cache() {
 
 # --- Container -------------------------------------------------------------------
 
-# Roda dentro do container, com o usuário da imagem.
+# Roda dentro do container, com o usuário da imagem. $1 é a variante.
 # shellcheck disable=SC2016 # expande no container
 CHECKS='
 fail() { echo "ERRO: $*" >&2; exit 1; }
@@ -135,10 +140,150 @@ for command in sh bash curl jq; do
   command -v $command > /dev/null || fail "falta $command"
 done
 bash -c "echo {} | jq -e . > /dev/null" && curl --version > /dev/null || fail "bash, curl ou jq não roda"
-# O ldd do musl lista cada biblioteca com "=>"; /bin/busybox prova que a busca funciona.
-ldd /bin/busybox | grep -q "=>" || fail "ldd não listou as bibliotecas do busybox"
-if ldd /usr/local/bin/white-label-mcp 2>&1 | grep -q "=>"; then fail "o binário não é estático"; fi
+if [ "$1" = full ]; then
+  python3 -c "import json, sqlite3, ssl" || fail "python3 não roda"
+  node -e "require(\"node:crypto\")" || fail "node não roda"
+else
+  for command in python3 node; do
+    if command -v $command > /dev/null; then fail "$command está na imagem mínima"; fi
+  done
+fi
+
+curl --silent --show-error --fail http://127.0.0.1:9090/metrics | grep -q "^wlm_connections " ||
+  fail "/metrics não respondeu no endereço próprio"
+[ ! -r /usr/local/bin/white-label-mcp ] || fail "o binário pode ser lido; ver o início do Dockerfile"
 '
+
+# O mesmo, como root, que é quem pode ler o binário. O ldd do musl lista cada
+# biblioteca com "=>"; /bin/busybox prova que a busca funciona.
+STATIC='
+ldd /bin/busybox | grep -q "=>" || { echo "ERRO: ldd não listou as bibliotecas do busybox" >&2; exit 1; }
+if ldd /usr/local/bin/white-label-mcp 2>&1 | grep -q "=>"; then echo "ERRO: o binário não é estático" >&2; exit 1; fi
+'
+
+# --- Conteúdo -------------------------------------------------------------------
+
+# Pasta montada: um servidor com token próprio e as tools dos testes.
+write_content() {
+  local data="$WORK/data" language
+  mkdir -p "$data/tools" "$data/bin"
+  echo "Servidor de teste." > "$data/INSTRUCTIONS.md"
+  printf 'token:\n  env: SERVER_TOKEN\n' > "$data/server.yaml"
+
+  # shellcheck disable=SC2016 # expande no container
+  echo 'printf "bash:%s" "$1"' > "$data/bin/hello.sh"
+  echo 'import sys; print("python3:" + sys.argv[1], end="")' > "$data/bin/hello.py"
+  echo 'process.stdout.write("node:" + process.argv[2])' > "$data/bin/hello.mjs"
+  for language in bash:sh python3:py node:mjs; do
+    cat > "$data/tools/${language%:*}.yaml" <<END
+description: Devolve o texto
+command: ["${language%:*}", "bin/hello.${language#*:}", "{{text}}"]
+params:
+  text: {type: string, required: true}
+END
+  done
+
+  # Procura os tokens no ambiente de todos os processos, por $1 segundos, e
+  # tenta abrir a memória do servidor. O próprio processo prova que a leitura
+  # funciona.
+  cat > "$data/bin/environ.sh" <<'END'
+found=0 readable=0 end=$((SECONDS + $1))
+{
+  while :; do
+    for file in /proc/[0-9]*/environ; do
+      mapfile -d "" -t values < "$file" || continue
+      readable=$((readable + 1))
+      case "${values[*]}" in *wlm-secret*) found=$((found + 1)) ;; esac
+    done
+    [ "$SECONDS" -lt "$end" ] || break
+  done
+  : < "/proc/$$/mem" && own=yes || own=no
+  : < /proc/1/mem && server=yes || server=no
+} 2> /dev/null
+[ "$readable" -gt 0 ] || found="nenhum ambiente legível"
+echo "tokens: $found; memory: own $own, server $server"
+END
+  cat > "$data/tools/environ.yaml" <<'END'
+description: Procura tokens nos outros processos
+command: ["bash", "bin/environ.sh", "8"]
+env: all
+END
+  # O usuário do container não é o dono da pasta temporária.
+  chmod -R a+rX "$WORK/data"
+  chmod 755 "$WORK"
+}
+
+HIDDEN="tokens: 0; memory: own yes, server no"
+
+# Verificações de saúde seguidas. Cada uma recebe os tokens no ambiente.
+check_health() {
+  local _
+  for _ in $(seq 20); do compose exec -T "$SERVICE" white-label-mcp healthcheck || return; done
+}
+
+# Nenhum processo do mesmo usuário lê os tokens, nem durante a verificação de
+# saúde, que é outro processo com o mesmo ambiente.
+test_environ() {
+  local result
+  compose exec -T -e WLM_TOKEN= -e SERVER_TOKEN= "$SERVICE" bash /data/bin/environ.sh 8 > "$WORK/environ.txt" &
+  check_health || fail "healthcheck reprovado"
+  wait $! || fail "a busca por tokens falhou"
+  result=$(cat "$WORK/environ.txt")
+  equal "busca por tokens" "$result" "$HIDDEN"
+}
+
+# --- Tools ------------------------------------------------------------------------
+
+# call_tool <endereço> <nome> <argumentos em JSON>
+call_tool() {
+  local meta='"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test-image","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}'
+  curl --silent --show-error --max-time 60 "http://$1/mcp" \
+    --header "Authorization: Bearer $SERVER_TOKEN" \
+    --header "Content-Type: application/json" \
+    --header "Accept: application/json, text/event-stream" \
+    --header "MCP-Protocol-Version: 2026-07-28" \
+    --header "Mcp-Method: tools/call" \
+    --header "Mcp-Name: $2" \
+    --data-binary "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3,\"_meta\":{$meta}}}"
+}
+
+# expect_text <tool> <resposta> <texto, como aparece no JSON>
+expect_text() {
+  case "$2" in
+    *'"isError":true'*) ;;
+    *"\"text\":\"$3\""*) return ;;
+  esac
+  fail "tool $1: esperado \"$3\", resposta: $2"
+}
+
+test_tools() {
+  local variant=$1 arch=$2 address=$3 language languages=bash answer
+  # shellcheck disable=SC2016 # o texto precisa chegar como está
+  local text='a; $(id) \"b\" `c` d'
+  answer=$(call_tool "$address" bash "{\"text\":\"$text\"}")
+  # Resposta fixa de `NoProcesses`, enquanto a execução não estiver ligada.
+  case "$answer" in
+    *"This server cannot run commands."*)
+      echo "AVISO: a execução de tools não está ligada; testes de tools pulados"
+      return
+      ;;
+  esac
+  [ "$variant" = full ] && languages="bash python3 node"
+  for language in $languages; do
+    answer=$(call_tool "$address" "$language" "{\"text\":\"$text\"}")
+    expect_text "$language" "$answer" "$language:$text"
+  done
+
+  echo "tools em $languages: ok"
+
+  [ "$arch" = "$NATIVE" ] || return 0
+  # A tool herda todas as variáveis, menos os tokens.
+  call_tool "$address" environ "{}" > "$WORK/environ.txt" &
+  check_health || fail "healthcheck reprovado"
+  wait $! || fail "a tool environ não respondeu"
+  expect_text environ "$(cat "$WORK/environ.txt")" "$HIDDEN\\n"
+  echo "tokens fora do alcance das tools: ok"
+}
 
 # Abre conexões com 400 KB de cabeçalho incompleto cada uma e as mantém
 # (specs/001-arquitetura.md, RF-01). Depois, o servidor precisa atender.
@@ -193,6 +338,14 @@ test_container() {
 WLM_IMAGE=$image
 WLM_PORT=0
 WLM_DATA_DIR=$WORK/data
+WLM_TOKEN=$GLOBAL_TOKEN
+WLM_METRICS_LISTEN=127.0.0.1:9090
+END
+  cat > "$WORK/override.yml" <<END
+services:
+  $SERVICE:
+    environment:
+      SERVER_TOKEN: $SERVER_TOKEN
 END
   export DOCKER_DEFAULT_PLATFORM="linux/$arch"
   compose up --detach --pull never --wait --wait-timeout 60 > "$WORK/up.log" 2>&1 || {
@@ -201,10 +354,14 @@ END
   }
   container=$(compose ps --quiet "$SERVICE")
   equal "HEALTHCHECK" "$(docker inspect -f '{{.State.Health.Status}}' "$container")" healthy
-  compose exec -T "$SERVICE" sh -c "$CHECKS"
+  compose exec -T "$SERVICE" sh -c "$CHECKS" sh "$variant"
+  compose exec -T --user 0:0 "$SERVICE" sh -c "$STATIC"
   address=$(compose port "$SERVICE" 8080)
   equal "/healthz" "$(curl --silent --show-error --fail --max-time 5 "http://$address/healthz")" ok
 
+  # A proteção é do kernel. Sob emulação, o processo visto por ele é o emulador.
+  [ "$arch" != "$NATIVE" ] || test_environ
+  test_tools "$variant" "$arch" "$address"
   report "$variant" "$arch" "$container"
 
   compose stop > /dev/null 2>&1
@@ -234,12 +391,7 @@ for arch in "${ARCHS[@]}"; do
   case "$arch" in amd64 | arm64) ;; *) fail "uso: scripts/test-image.sh [amd64|arm64]..." ;; esac
 done
 
-# O usuário do container não é o dono da pasta temporária.
-mkdir "$WORK/data"
-echo "Servidor de teste." > "$WORK/data/INSTRUCTIONS.md"
-chmod 755 "$WORK" "$WORK/data"
-chmod 644 "$WORK/data/INSTRUCTIONS.md"
-
+write_content
 test_compose_file
 for variant in $VARIANTS; do
   for arch in "${ARCHS[@]}"; do test_container "$variant" "$arch"; done
