@@ -13,7 +13,6 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         local_origins_are_accepted_by_default,
         listed_origins_replace_the_default,

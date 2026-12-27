@@ -275,7 +275,7 @@ mod tests {
             // Nome e título.
             (server::load(&open, None).unwrap().heap(), 2),
             (prompts::load_instructions(&open, None).unwrap().heap(), 1),
-            (prompts::load(&open, None).unwrap().heap(), 1),
+            (prompts::load(&open, None, |_| None).unwrap().heap(), 1),
             (
                 prompts::load_body(&open, "a", None)
                     .unwrap()

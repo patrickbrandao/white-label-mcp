@@ -17,7 +17,6 @@ use rmcp::{
 use serde_json::{Value, json};
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         sdk_uses_the_newest_version,
         sdk_uses_a_session,

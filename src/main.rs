@@ -9,8 +9,10 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 use white_label_mcp::{
+    cache::CacheSource,
     config::Config,
-    observability::{health, log},
+    observability::{health, log, requests::RequestLog},
+    protocol::NoProcesses,
     transport::{
         self,
         server::{self, Limits},
@@ -28,7 +30,7 @@ const USAGE: &str = "usage: white-label-mcp [healthcheck | --version]";
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {
-        [] => start(transport::router()),
+        [] => start(std::convert::identity),
         [command] if command == "healthcheck" => healthcheck(),
         [command] if command == "--version" => {
             println!("white-label-mcp {}", env!("CARGO_PKG_VERSION"));
@@ -50,7 +52,8 @@ impl Drop for FlushLog {
     }
 }
 
-fn start(app: Router) -> ExitCode {
+/// `extend` recebe as rotas prontas. Só os testes acrescentam uma.
+fn start(extend: impl FnOnce(Router) -> Router) -> ExitCode {
     let _flush = FlushLog;
     log::install_panic_hook();
     let config = match Config::from_env() {
@@ -65,7 +68,7 @@ fn start(app: Router) -> ExitCode {
     };
     log::set_max_level(config.log_level);
     log_configuration(&config);
-    match check_root(&config.root).and_then(|()| run(&config, app)) {
+    match check_root(&config.root).and_then(|()| run(&config, extend)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::error("startup_failed")
@@ -119,11 +122,15 @@ fn check_root(root: &Path) -> io::Result<()> {
 }
 
 /// Atende até `SIGTERM` ou `SIGINT`.
-fn run(config: &Config, app: Router) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+///
+/// Uma só thread atende todas as conexões; as leituras de disco têm as suas. Nas
+/// medições com 200 clientes, várias threads atenderam menos requisições e
+/// gastaram mais CPU, mesmo com núcleos livres.
+fn run(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(serve(config, app));
+    let result = runtime.block_on(serve(config, extend));
     runtime.shutdown_timeout(FINAL_GRACE);
     if result.is_ok() {
         log::info("stopped").emit();
@@ -131,11 +138,13 @@ fn run(config: &Config, app: Router) -> io::Result<()> {
     result
 }
 
-async fn serve(config: &Config, app: Router) -> io::Result<()> {
+async fn serve(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Result<()> {
     // Antes de escutar: como PID 1, o processo ignoraria um sinal sem tratador.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
+    // Antes de escutar: uma falha aqui também impede a inicialização.
+    let source = CacheSource::new(config)?;
     let listener = TcpListener::bind(config.listen).await.map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -158,6 +167,10 @@ async fn serve(config: &Config, app: Router) -> io::Result<()> {
         log::info("stopping").field("signal", name).emit();
     });
 
+    // Até a fase 3, nenhuma tool do usuário é executada.
+    let tools = |_client| NoProcesses;
+    let app = transport::service(config, source, tools, shutdown.clone(), RequestLog);
+    let app = extend(app);
     let limits = Limits {
         connections: connection_limit(config.connection_max),
         ..Limits::default()
@@ -224,14 +237,11 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        let app = transport::router().route(
-            "/echo",
-            post(|body: Body| async {
-                log::info("echo_started").emit();
-                axum::body::to_bytes(body, 1024).await.unwrap()
-            }),
-        );
-        let success = start(app) == ExitCode::SUCCESS;
+        let echo = post(|body: Body| async {
+            log::info("echo_started").emit();
+            axum::body::to_bytes(body, 1024).await.unwrap()
+        });
+        let success = start(|app| app.route("/echo", echo)) == ExitCode::SUCCESS;
         std::process::exit(if success { 0 } else { 1 });
     }
 
@@ -388,7 +398,59 @@ mod tests {
         assert_eq!(event["global_token"], true);
         assert!(!event.to_string().contains("s3cret"));
         assert_eq!(server.wait_event("root_empty")["level"], "warn");
+        assert_eq!(server.wait_event("mode")["mode"], "single");
         health::check(server.wait_address()).unwrap();
+    }
+
+    /// 010 RF-14 e RF-15, com o que os testes por HTTP de `tests/` não cobrem:
+    /// tools e o identificador do HTTP+SSE, que vai na URL.
+    #[test]
+    fn requests_are_logged_without_parameters_or_session() {
+        let mut server = Server::start_with(&[("WLM_LOG_LEVEL", "debug")]);
+        let address = server.wait_address();
+        let mut channel = connect(address);
+        channel
+            .write_all(b"GET /sse HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")
+            .unwrap();
+        let mut channel = BufReader::new(channel);
+        let messages = loop {
+            let mut line = String::new();
+            assert!(channel.read_line(&mut line).unwrap() > 0);
+            if let Some(path) = line.strip_prefix("data: ") {
+                break path.trim().to_owned();
+            }
+        };
+        let session = messages.split_once('=').unwrap().1;
+        let event = server.wait_event("request");
+        assert_eq!(event["endpoint"], "/sse");
+        assert_eq!(event["result"], "accepted");
+        assert_eq!(event["client_ip"], "127.0.0.1");
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"absent","arguments":{"text":"s3cret"}}}"#;
+        let request = format!(
+            "POST {messages} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut response = String::new();
+        let mut stream = connect(address);
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        let event = server.wait_event("request");
+        assert_eq!(event["method"], "tools/call");
+        assert_eq!(event["item"], "absent");
+        assert_eq!(event["result"], "error");
+        assert_eq!(event["protocol_version"], "2024-11-05");
+
+        server.signal(Signal::TERM);
+        let mut rest = event.to_string();
+        server.output.read_to_string(&mut rest).unwrap();
+        assert!(rest.contains(r#""event":"stopped""#), "{rest}");
+        assert!(
+            !rest.contains("s3cret") && !rest.contains(session),
+            "{rest}"
+        );
     }
 
     #[test]

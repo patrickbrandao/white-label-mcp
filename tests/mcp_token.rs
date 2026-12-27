@@ -12,7 +12,6 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         no_token_opens_the_server_with_a_warning,
         global_token_alone,

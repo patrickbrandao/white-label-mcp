@@ -13,7 +13,6 @@ use reqwest::Method;
 use serde_json::json;
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         connection_goes_through_the_whole_cycle,
         endpoint_is_relative_and_random,

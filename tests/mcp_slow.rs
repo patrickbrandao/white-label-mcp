@@ -17,7 +17,6 @@ use common::{Content, Mode};
 use serde_json::json;
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     once: [
         slow_body_is_refused,
         refusals_do_not_wait_for_the_body,

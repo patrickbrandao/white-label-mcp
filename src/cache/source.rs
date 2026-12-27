@@ -272,14 +272,28 @@ impl Store {
     }
 
     async fn prompts(self: &Arc<Self>, name: &Name) -> Result<Arc<List<PromptInfo>>, LoadFailed> {
+        let (store, server) = (Arc::clone(self), Arc::clone(name));
         let load = self.fetch(
             name,
             Key::Prompts,
             |_| true,
-            |folder, previous: Option<&Prompts>| prompts::load(folder, previous).map(Some),
+            move |folder, previous: Option<&Prompts>| {
+                let served = |prompt: &str| store.served_prompt(&server, prompt);
+                prompts::load(folder, previous, served).map(Some)
+            },
         );
         let prompts = load.await?.ok_or(LoadFailed)?;
         Ok(self.publish(name, ListKind::Prompts, &prompts.list))
+    }
+
+    /// Prompt em cache, mesmo desatualizado: é o que um pedido por ele recebe
+    /// enquanto o arquivo estiver quebrado.
+    fn served_prompt(&self, name: &Name, prompt: &str) -> Option<Arc<PromptInfo>> {
+        let shelf = self.shelf();
+        match shelf.servers.get(name)?.peek(&Key::Prompt(prompt.into()))? {
+            Value::Body(body) => Some(Arc::clone(body.prompt.info())),
+            _ => None,
+        }
     }
 
     async fn resources(

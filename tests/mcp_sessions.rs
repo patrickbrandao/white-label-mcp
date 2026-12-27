@@ -17,7 +17,6 @@ use reqwest::Method;
 use serde_json::json;
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         initialize_describes_the_server,
         initialize_works_without_any_content,

@@ -166,7 +166,7 @@ impl Event {
         }
     }
 
-    fn render(&self, now: SystemTime) -> Vec<u8> {
+    pub(super) fn render(&self, now: SystemTime) -> Vec<u8> {
         let mut line = format!(
             r#"{{"ts":"{}","level":"{}","event":{},"server":{}"#,
             timestamp(now),

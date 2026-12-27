@@ -12,7 +12,6 @@ use common::{
 use serde_json::{Value, json};
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         lists_are_sorted_and_complete,
         long_lists_come_in_pages,

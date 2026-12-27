@@ -708,6 +708,27 @@ async fn broken_files_keep_the_previous_version_with_one_error_each() {
     );
 }
 
+/// 005 RF-16: quem está no ar está na lista, mesmo que ela só seja pedida depois
+/// de o arquivo quebrar.
+#[tokio::test(start_paused = true)]
+async fn prompt_served_from_the_previous_version_is_listed() {
+    let rig = Rig::new(&[("prompts/a.md", "one"), ("prompts/b.md", "x")]);
+    let active = rig.enter().await;
+    active.prompt("a").await.unwrap();
+    for path in ["prompts/a.md", "prompts/b.md"] {
+        rig.write(path, "{{broken}}");
+    }
+    for _ in 0..2 {
+        pass(INTERVAL).await;
+        // `b` nunca foi lido: não há versão anterior.
+        assert_eq!(keys(&active.prompts().await.unwrap()), ["a"]);
+        assert_eq!(active.prompt("a").await.unwrap().body().as_str(), "one");
+    }
+    rig.remove("prompts/a.md");
+    pass(INTERVAL).await;
+    assert!(active.prompts().await.unwrap().items().is_empty());
+}
+
 // --- Skills ------------------------------------------------------------------
 
 /// 007 RF-14: o digest nunca fica atrás do conteúdo entregue, nem o contrário.

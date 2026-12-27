@@ -11,7 +11,6 @@ use common::{
 use serde_json::{Value, json};
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     once: [
         root_items_choose_the_single_mode,
         folders_with_items_choose_the_multi_mode,

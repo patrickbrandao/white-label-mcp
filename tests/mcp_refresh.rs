@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         changes_appear_within_one_interval,
         created_and_removed_items_appear_and_disappear,

@@ -17,7 +17,6 @@ use common::{
 use serde_json::{Value, json};
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 015";
     both_modes: [
         discover_describes_the_server,
         results_are_complete_and_identified,

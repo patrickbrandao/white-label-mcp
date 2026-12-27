@@ -96,7 +96,14 @@ pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
 }
 
 /// Lê o que mudou desde `previous`. O corpo é validado e descartado.
-pub fn load(folder: &Folder, previous: Option<&Prompts>) -> Result<Prompts, DiskError> {
+///
+/// `served` devolve o prompt que está no ar por ter sido pedido antes da lista:
+/// se o arquivo dele quebrou, ele também continua nela (005 RF-16).
+pub fn load(
+    folder: &Folder,
+    previous: Option<&Prompts>,
+    served: impl Fn(&str) -> Option<Arc<PromptInfo>>,
+) -> Result<Prompts, DiskError> {
     let items = scan(folder)?;
     let mut pieces = Vec::with_capacity(items.len());
     for (name, item) in &items {
@@ -107,7 +114,7 @@ pub fn load(folder: &Folder, previous: Option<&Prompts>) -> Result<Prompts, Disk
             Some(old) if old.stamp.is_some() && old.stamp == item.version() => (old.stamp, kept),
             _ => match read(folder, name, item)? {
                 Ok((prompt, stamp)) => (Some(stamp), Some(Arc::clone(prompt.info()))),
-                Err(stamp) => (stamp, kept),
+                Err(stamp) => (stamp, kept.or_else(|| served(name))),
             },
         };
         let name = name.as_str().into();
@@ -246,7 +253,7 @@ mod tests {
             ("prompts/plain.md", "\nOnly {{ text }}\n\n"),
             ("prompts/notes.txt", "x"),
         ]);
-        let prompts = load(&folder.open(), None).unwrap();
+        let prompts = load(&folder.open(), None, |_| None).unwrap();
         assert_eq!(names(&prompts), ["plain", "review"]);
         let info = prompts.list.get("review").unwrap();
         assert_eq!(info.description.as_deref(), Some("Revisa um texto"));
@@ -278,27 +285,30 @@ mod tests {
         ] {
             let files = [("prompts/bad.md", text), ("prompts/ok.md", "x")];
             let folder = TestFolder::new(&files);
-            assert_eq!(names(&load(&folder.open(), None).unwrap()), ["ok"]);
+            assert_eq!(
+                names(&load(&folder.open(), None, |_| None).unwrap()),
+                ["ok"]
+            );
             assert!(body(&folder, "bad", None).is_none());
             assert_eq!(folder.log().len(), 1, "{text}");
         }
         let folder = TestFolder::new(&[("prompts/a b.md", "x")]);
-        assert!(names(&load(&folder.open(), None).unwrap()).is_empty());
+        assert!(names(&load(&folder.open(), None, |_| None).unwrap()).is_empty());
         assert!(folder.log()[0].contains("invalid prompt name"));
     }
 
     #[test]
     fn previous_version_is_kept_until_the_file_is_fixed() {
         let folder = TestFolder::new(&[("prompts/a.md", "one"), ("prompts/b.md", "x")]);
-        let first = load(&folder.open(), None).unwrap();
+        let first = load(&folder.open(), None, |_| None).unwrap();
         let first_body = body(&folder, "a", None).unwrap();
         assert!(first_body.is_current(&folder.open()).unwrap());
         folder.write("prompts/a.md", "{{broken}}");
         assert!(!first_body.is_current(&folder.open()).unwrap());
         assert_ne!(signature(&folder.open()).unwrap(), first.signature());
 
-        let second = load(&folder.open(), Some(&first)).unwrap();
-        let third = load(&folder.open(), Some(&second)).unwrap();
+        let second = load(&folder.open(), Some(&first), |_| None).unwrap();
+        let third = load(&folder.open(), Some(&second), |_| None).unwrap();
         assert_eq!(names(&third), ["a", "b"]);
         let second_body = body(&folder, "a", Some(&first_body)).unwrap();
         assert_eq!(second_body.prompt.body().as_str(), "one");
