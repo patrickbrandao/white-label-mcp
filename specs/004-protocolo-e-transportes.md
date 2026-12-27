@@ -35,7 +35,8 @@ Pasta inexistente responde 404.
 - Nomes de cabeçalhos são comparados sem diferenciar maiúsculas, como manda o HTTP.
 - RF-01: o conteúdo de `INSTRUCTIONS.md` é devolvido no campo `instructions` de `server/discover` e de `initialize`. Sem o arquivo, o campo é omitido.
 - RF-02: `Origin` presente e não permitido responde 403. A regra de permissão está em [008](008-acesso-ip-e-limites.md).
-- RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413.
+- RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413. Corpos acima de 16 KiB dividem um teto global de 8 MiB, para que muitos envios simultâneos não esgotem a RAM; sem espaço, esperam até 30 s e recebem 503.
+- RF-28: `Accept` que exclua JSON, ou SSE nos canais, responde 406; `Content-Type` que não seja JSON, 415. Cabeçalho MCP repetido é recusado. Na versão 2026-07-28, `GET` e `DELETE` respondem 405.
 - RF-04: `tools/list`, `prompts/list` e `resources/list` devolvem os itens em ordem alfabética estável, com paginação. `resources/templates/list` devolve sempre uma lista vazia, pois modelos de URI estão fora de escopo.
 - RF-26: uma página tem até 100 itens ou cerca de 64 KiB, o que vier primeiro. Cursor inválido responde `-32602`.
 - RF-27: o `id` de uma requisição é texto ou inteiro, com até 1024 bytes.
@@ -53,9 +54,9 @@ Pasta inexistente responde 404.
 ### Versões com `initialize`
 - RF-13: sem `MCP-Protocol-Version` e sem versão no corpo, uma requisição que não seja `initialize` usa a versão negociada na sessão; sem sessão, é tratada como 2025-03-26.
 - RF-14: `initialize` negocia a versão (versão não atendida resulta em 2025-11-25; 2024-11-05 também é aceita no Streamable HTTP), cria a sessão e devolve `Mcp-Session-Id` com valor aleatório de 128 bits ou mais.
-- RF-15: requisição sem o identificador responde 400; com identificador desconhecido ou expirado, 404, o que faz o cliente iniciar outra sessão.
-- RF-16: `GET` abre o canal de avisos do servidor; `DELETE` encerra a sessão e fecha o canal. Um canal aberto mantém a sessão viva. O `GET` e o `/sse` também enviam uma linha de comentário a cada 15 s.
-- RF-17: a sessão guarda apenas identificador, servidor, versão, IP de criação e instante do último uso.
+- RF-15: requisição sem o identificador responde 400; com identificador desconhecido ou expirado, 404, o que faz o cliente iniciar outra sessão. O corpo do erro é JSON-RPC, com `-32600`.
+- RF-16: `GET` abre o canal de avisos do servidor; `DELETE` responde 204, encerra a sessão, fecha o canal e cancela as chamadas. Há um canal por sessão: abrir outro fecha o anterior. Canal aberto ou chamada em andamento mantém a sessão viva. O `GET` e o `/sse` também enviam uma linha de comentário a cada 15 s.
+- RF-17: a sessão guarda apenas identificador, servidor, versão, IP de criação, instante do último uso e a referência ao canal aberto.
 - RF-18: ao atingir `WLM_SESSION_MAX`, a sessão sem uso há mais tempo é encerrada, começando pelas que não têm canal aberto. Conexões HTTP+SSE não entram nessa conta; quem as limita é `WLM_CONNECTION_MAX`.
 - RF-19: nestas versões, `resources/subscribe` não é oferecido, e a capacidade `subscribe` não é anunciada. Os avisos de mudança nas listas são.
 - RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens. Lote maior é recusado com 400 e `-32600`; o limite não existe na especificação e protege CPU e RAM. `initialize` dentro de lote é erro. As mensagens de um lote são atendidas em sequência.
@@ -65,6 +66,7 @@ Pasta inexistente responde 404.
 - RF-21: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
 - RF-22: respostas chegam como eventos `message` nessa conexão; o POST em `/messages` responde 202. Sem identificador, responde 400; com identificador desconhecido ou de outro servidor MCP, 404.
 - RF-23: a URL do evento `endpoint` é relativa à origem, para funcionar atrás de proxy reverso.
+- RF-29: cada conexão tem até 32 requisições pendentes; acima disso, 503. Lotes não são aceitos.
 - RF-24: fechar a conexão encerra a sessão e as tools que ela iniciou.
 
 ## Capacidades não oferecidas
