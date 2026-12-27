@@ -14,4 +14,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Imagem Docker mínima, para amd64 e arm64, com raiz somente leitura e sem privilégios.
 - CI no GitHub Actions com a verificação completa a cada push no `main`.
 - Proteção das conexões: limites de cabeçalho, prazos de leitura e escrita e `WLM_CONNECTION_MAX`.
+- Protocolo MCP nas cinco versões, Streamable HTTP, HTTP+SSE, sessões e avisos de mudança.
+- Leitura da pasta nos modos único e vários, com cache, atualização e liberação por ociosidade.
+- IP real do cliente, `Origin` e token.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.

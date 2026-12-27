@@ -17,11 +17,12 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 - RF-04: o teto de `WLM_CACHE_MAX_BYTES` é global, somando todos os servidores MCP do container.
 - RF-05: ao atingir o teto, sai o item usado há mais tempo, de qualquer servidor.
 - RF-06: arquivo maior que `WLM_CACHE_MAX_FILE` não entra no cache: é lido do disco a cada pedido e enviado em partes, sem ser carregado inteiro.
+- RF-18: cada pasta de conteúdo comporta até o teto do cache dividido por 512 itens, com mínimo de 1.024; acima disso, a lista responde com erro, nunca incompleta. Até quatro leituras de disco ocorrem ao mesmo tempo, e seus buffers temporários ficam fora do teto.
 - RF-07: arquivos de definição (`server`, `tools`, `resources`, `prompts/*.md`, `SKILL.md` e `INSTRUCTIONS.md`) acima de `WLM_CACHE_MAX_FILE` são inválidos.
 
 ### Atualização
 - RF-08: em `poll`, o servidor MCP em uso é checado a cada `WLM_REFRESH_INTERVAL`. A checagem compara data e tamanho e relê só o que mudou, quando for pedido.
-- RF-09: em `watch`, avisos do sistema operacional (inotify, no Linux) invalidam o item. Se o aviso não estiver disponível no volume, o servidor registra aviso e passa a usar `poll`.
+- RF-09: em `watch`, avisos do sistema operacional (inotify, no Linux) invalidam o item. Se o aviso não estiver disponível no volume, o servidor registra aviso e passa a usar `poll`, no processo inteiro. É o caso de volumes de rede, como NFS e SMB.
 - RF-10: em `off`, o conteúdo em cache não é checado; ele só é relido depois de liberado ou ao reiniciar.
 - RF-11: quando uma lista muda, clientes com canal de avisos aberto recebem a notificação correspondente.
 

@@ -27,7 +27,8 @@ Todos os itens são opcionais.
 - RF-01: se existirem as versões JSON e YAML do mesmo arquivo, o servidor emite um aviso e considera apenas o JSON, mesmo que o JSON seja inválido. A regra vale para todo o projeto.
 - RF-02: a extensão YAML aceita é `.yaml`. Um arquivo `.yml` é ignorado, com aviso.
 - RF-03: arquivos e pastas iniciados por ponto são ignorados.
-- RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada.
+- RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta.
+- RF-18: em arquivos de definição, campo desconhecido e chave repetida são erro. O limite é de 64 níveis e 100 mil elementos. O cabeçalho de uma skill aceita campos adicionais.
 
 ### Modo de operação
 - RF-05: com `WLM_MODE=single`, a raiz é um servidor MCP em `/mcp`.
@@ -56,7 +57,7 @@ limits:                     # opcional; substitui o padrão neste servidor
 skillTools: true            # publica as skills também como tools
 ```
 
-Mais de uma forma em `token` torna o arquivo inválido. As regras de acesso estão em [008](008-acesso-ip-e-limites.md).
+Mais de uma forma em `token` torna o arquivo inválido, e `file` exige caminho absoluto. As regras de acesso estão em [008](008-acesso-ip-e-limites.md).
 
 ## Variáveis de ambiente
 
