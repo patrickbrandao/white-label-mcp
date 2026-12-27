@@ -7,14 +7,14 @@ mod common;
 use std::{fs, time::Duration};
 
 use common::{
-    Mode, eventually,
+    Mode, Server, eventually,
     mcp::{Client, Endpoint, Reply, Session, Sse, message},
     tools::{self, Hold, KILL_LIMIT, hang_up, output, script, send, succeed},
 };
 use serde_json::{Value, json};
 use tokio::{
     task::JoinHandle,
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 
 mcp_tests! {
@@ -269,63 +269,147 @@ async fn cancelled_wait_leaves_the_queue(mode: Mode) {
     assert!(!hold.has_started("new") && !hold.has_started("old"));
 }
 
-/// Chama a tool `short`, que desiste em 400 ms. Se a recusa vier antes, não havia
-/// lugar na fila.
-async fn has_place_in_queue(endpoint: &Endpoint) -> bool {
-    let mut params = script(": > .late");
-    params["name"] = json!("short");
-    let started = Instant::now();
-    let result = call(endpoint, params).await.unwrap().result();
-    assert!(output(&result).1, "{result}");
-    started.elapsed() >= Duration::from_millis(400)
+/// Lugares da fila no container (006 RF-18).
+const QUEUE: usize = 100;
+/// Lugares que um cliente sozinho pode ocupar. Os demais são só para quem não
+/// tem outra chamada em espera.
+const QUEUE_SHARED: usize = 50;
+
+/// A fila de um servidor, vista pelos clientes e pela métrica dela.
+struct Queue {
+    endpoint: Endpoint,
+    metrics: String,
 }
 
-/// RF-18: cabem 100 chamadas na fila.
+impl Queue {
+    /// O servidor precisa de `WLM_METRICS_LISTEN`.
+    async fn new(server: &Server) -> Self {
+        let event = server.wait_event("metrics_listening").await;
+        let address = event["address"].as_str().unwrap();
+        Self {
+            endpoint: server.mcp(),
+            metrics: format!("http://{address}/metrics"),
+        }
+    }
+
+    /// Chamadas em espera (010 RF-19).
+    async fn len(&self) -> usize {
+        let reply = common::client().get(&self.metrics).send().await.unwrap();
+        let text = reply.text().await.unwrap();
+        let mut lines = text.lines();
+        let value = lines.find_map(|line| line.strip_prefix("wlm_tools_queued "));
+        value.unwrap_or_else(|| panic!("{text}")).parse().unwrap()
+    }
+
+    /// Envia ao mesmo tempo uma chamada de cada endereço. Exatamente `places`
+    /// ficam na fila, e são devolvidas; as outras são recusadas sem esperar.
+    async fn fill(&self, addresses: &[String], places: usize) -> Vec<JoinHandle<Reply>> {
+        let expected = (addresses.len() - places, self.len().await + places);
+        let started = Instant::now();
+        let calls = addresses.iter();
+        let calls = calls.map(|it| call(&from(&self.endpoint, it), script("echo ok")));
+        let calls: Vec<_> = calls.collect();
+        loop {
+            let refused = calls.iter().filter(|it| it.is_finished()).count();
+            let found = (refused, self.len().await);
+            if found == expected {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "(recusadas, na fila): {found:?}, e não {expected:?}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        let (refused, waiting): (Vec<_>, Vec<_>) =
+            calls.into_iter().partition(JoinHandle::is_finished);
+        for task in refused {
+            assert_refused(&task.await.unwrap());
+        }
+        waiting
+    }
+
+    /// Não há lugar para uma chamada deste endereço. A espera seria de 30 s.
+    async fn refuses(&self, address: &str) {
+        let call = call(&from(&self.endpoint, address), script(": > .late"));
+        let reply = timeout(Duration::from_secs(2), call).await;
+        assert_refused(&reply.expect("a recusa não foi imediata").unwrap());
+    }
+
+    /// Espera a fila ficar com `len` chamadas, depois de alguém desistir.
+    async fn shrinks_to(&self, len: usize) {
+        eventually(&format!("a fila não voltou a {len}"), async || {
+            (self.len().await == len).then_some(())
+        })
+        .await;
+    }
+}
+
+fn assert_refused(reply: &Reply) {
+    let result = reply.result();
+    let (text, is_error) = output(&result);
+    assert!(is_error && !text.is_empty(), "{result}");
+}
+
+/// RF-18: um cliente sozinho ocupa até 50 dos 100 lugares, e os outros 50 são de
+/// quem não tem outra chamada em espera. Quem desiste devolve o lugar.
 async fn full_queue_refuses_at_once() {
     const EXTRA: usize = 5;
     let mut short = tools::shell();
     short["timeout"] = json!("400ms");
     let content = tools::content().file("tools/short.json", short.to_string());
-    let builder = Mode::Single.builder(content);
-    let server = builder.env("WLM_TOOL_MAX_TOTAL", "1").start().await;
+    let server = Mode::Single
+        .builder(content)
+        .env("WLM_TOOL_MAX_TOTAL", "1")
+        .env("WLM_METRICS_LISTEN", "127.0.0.1:0")
+        .start()
+        .await;
     let (hold, endpoint) = (Hold::new(&server), server.mcp());
+    let queue = Queue::new(&server).await;
     let first = call(&endpoint, hold.params("first"));
     hold.started("first").await;
 
-    let fill = |count: usize| -> Vec<_> {
-        let calls = (0..count).map(|_| call(&endpoint, script("echo ok")));
-        calls.collect()
+    let same = vec![FIRST.to_owned(); QUEUE_SHARED + EXTRA];
+    // Um lugar fica para THIRD.
+    let others = 1..QUEUE - QUEUE_SHARED + EXTRA;
+    let others: Vec<_> = others.map(|it| format!("45.80.11.{it}")).collect();
+    let fill = async || {
+        let mut calls = queue.fill(&same, QUEUE_SHARED).await;
+        queue.refuses(FIRST).await;
+        calls.extend(queue.fill(&[THIRD.to_owned()], 1).await);
+        // Ainda há lugares, mas não para quem já espera, nem de outro endereço
+        // do mesmo /64.
+        queue.refuses(THIRD).await;
+        queue.refuses("2804:abc::2").await;
+        let places = QUEUE - QUEUE_SHARED - 1;
+        calls.extend(queue.fill(&others, places).await);
+        queue.refuses(SECOND).await;
+        assert_eq!(queue.len().await, QUEUE);
+        calls
     };
-    let finished = |calls: &[JoinHandle<Reply>]| {
-        let finished = calls.iter().filter(|it| it.is_finished());
-        finished.count()
-    };
-    let calls = fill(100 + EXTRA);
-    eventually("a fila não encheu", async || {
-        (finished(&calls) >= EXTRA).then_some(())
-    })
-    .await;
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(finished(&calls), EXTRA);
-    assert!(!has_place_in_queue(&endpoint).await);
 
-    // Quem desiste devolve o lugar.
+    let mut calls = fill().await;
+    // Com um lugar devolvido, entra só um cliente que não esteja esperando.
+    hang_up(calls.swap_remove(0)).await;
+    queue.shrinks_to(QUEUE - 1).await;
+    queue.refuses(FIRST).await;
+    // A espera vencida também devolve o lugar.
+    let mut params = script(": > .late");
+    params["name"] = json!("short");
+    let started = Instant::now();
+    let reply = call(&from(&endpoint, SECOND), params).await.unwrap();
+    assert_refused(&reply);
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+    queue.shrinks_to(QUEUE - 1).await;
+    calls.extend(queue.fill(&[SECOND.to_owned()], 1).await);
+    queue.refuses("45.80.12.1").await;
+
     for task in calls {
-        if task.is_finished() {
-            assert!(output(&task.await.unwrap().result()).1);
-        } else {
-            hang_up(task).await;
-        }
+        hang_up(task).await;
     }
-    eventually("a fila continua cheia", async || {
-        has_place_in_queue(&endpoint).await.then_some(())
-    })
-    .await;
-    sleep(Duration::from_millis(300)).await;
-    let calls = fill(100);
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(finished(&calls), 0);
-
+    queue.shrinks_to(0).await;
+    let calls = fill().await;
     hold.finish("first", first).await;
     for task in calls {
         assert_eq!(output(&task.await.unwrap().result()), ("ok\n", false));
