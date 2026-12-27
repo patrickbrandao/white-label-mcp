@@ -8,17 +8,20 @@
 //! let exit = server.stop().await;
 //! ```
 //!
-//! O cliente MCP dos testes está em [`mcp`], e [`mcp_tests!`] os declara.
+//! O cliente MCP dos testes está em [`mcp`], o apoio às tools em execução, em
+//! [`tools`], e [`mcp_tests!`] declara os testes.
 
 // Cada arquivo de tests/ compila este módulo e usa só parte dele.
 #![allow(dead_code)]
 
 pub mod mcp;
+pub mod tools;
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
@@ -150,12 +153,25 @@ impl Content {
         fs::rename(partial, target).unwrap();
     }
 
+    /// Acrescenta um script que pode ser executado diretamente.
+    pub fn script(self, path: &str, text: &str) -> Self {
+        let content = self.file(path, text);
+        let mode = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(content.base.join(path), mode).unwrap();
+        content
+    }
+
     /// Acrescenta um link simbólico ao montar a pasta.
     pub fn link(self, path: &str, target: impl AsRef<Path>) -> Self {
         let link = self.base.join(path);
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(target, link).unwrap();
         self
+    }
+
+    /// Se existe um arquivo, como os que as tools de teste criam.
+    pub fn has(&self, path: &str) -> bool {
+        self.base.join(path).exists()
     }
 
     pub fn remove(&self, path: &str) {
