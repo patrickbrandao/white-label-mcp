@@ -32,7 +32,7 @@ Quem acessa o servidor pode executar as tools. O MVP protege por token opcional 
 ## IP real do cliente
 O resultado é calculado uma vez por requisição e usado por limites, sessões e logs.
 
-- RF-13: com `TRUSTED_PROXIES` vazia, são confiáveis as faixas privadas da tabela abaixo. Com valor, valem somente os prefixos informados, separados por vírgula; IP isolado equivale a `/32` ou `/128`.
+- RF-13: com `TRUSTED_PROXIES` vazia, são confiáveis as faixas privadas da tabela abaixo. Com valor, valem somente os prefixos informados, separados por vírgula; IP isolado equivale a `/32` ou `/128`. Consequência do padrão: um cliente que chegue direto de uma faixa privada pode forjar o cabeçalho e escapar do limite por IP. Quem expõe a porta sem proxy, ou usa um Docker que entrega conexões externas com o IP do gateway, deve preencher `TRUSTED_PROXIES`.
 - RF-14: entrada inválida em `TRUSTED_PROXIES` impede a inicialização, com mensagem que cita a entrada. A lista efetiva vai para o log de inicialização.
 - RF-15: se o IP da conexão não for confiável, ele é o IP do cliente e os cabeçalhos são ignorados.
 - RF-16: se for confiável, todas as ocorrências de `X-Forwarded-For` são unidas e percorridas da direita para a esquerda; a primeira entrada não confiável é o cliente. Se todas forem confiáveis, vale a mais à esquerda. Limite de 2048 caracteres e 30 entradas, mantendo as da direita; uma entrada que não caiba inteira é descartada.

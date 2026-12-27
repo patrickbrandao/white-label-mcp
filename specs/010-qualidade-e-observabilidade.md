@@ -23,7 +23,7 @@ Depende de: 001, 002, 004, 005, 006
 - A cobertura conta só o código do produto: os módulos de teste ficam fora da conta.
 
 ## Conformidade MCP
-- RF-05: a suíte oficial `@modelcontextprotocol/conformance`, com versão fixada, roda contra o servidor em cada versão que ela cobre: 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28. A suíte só testa 2026-07-28 por padrão; as demais são pedidas com `--spec-version`.
+- RF-05: a suíte oficial `@modelcontextprotocol/conformance`, com versão fixada, roda contra o servidor em cada versão que ela cobre: 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28. A suíte só testa 2026-07-28 por padrão; as demais são pedidas com `--spec-version`. Cada versão roda nos dois modos, único e vários.
 - RF-06: o servidor é testado com uma pasta de exemplo em `tests/`, com os nomes e conteúdos que a suíte espera de tools e prompts. O produto não ganha recurso nem comportamento especial para a suíte.
 - RF-07: a lista de exceções é versionada, com o motivo de cada uma, e parte da tabela abaixo. A isenção é por cenário ou, quando só parte dele não se aplica, por verificação. Entrada nova exige que o recurso esteja fora de escopo nas specs.
 - Uma recomendação (SHOULD) não atendida também reprova, e uma exceção que deixe de falhar é denunciada.
