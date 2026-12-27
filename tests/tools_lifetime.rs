@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 025";
     both_modes: [
         time_limit_ends_the_whole_group,
         polite_processes_can_clean_up,

@@ -14,8 +14,9 @@ publish = false
 axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
-# `process` e `io-util`: criar as tools e ler a saída delas.
-tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+# `net` também lê a saída das tools. Quem cria os processos é a biblioteca
+# padrão, em src/tools: `process` recolheria os filhos por conta própria.
+tokio = { version = "1.55.0", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 # Sistema operacional: limite de arquivos abertos, opções de socket, sinais ao
 # grupo de processos, `dumpable` e, em `fs`, o inotify do modo `watch`. Por isso
 # não há biblioteca de avisos de arquivos: fora do Linux, `watch` vira `poll`.
@@ -43,12 +44,6 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 rmcp = { version = "3.17.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["io-util", "process", "rt-multi-thread", "test-util"] }
-
-[lints.cargo]
-# Provisório: as dependências das fases 2 e 3 entram antes do código que as usa,
-# para que as frentes paralelas não disputem este arquivo. Retirar no fim da
-# fase 3.
-unused_dependencies = "allow"
 
 [lints.rust]
 unsafe_code = "deny"

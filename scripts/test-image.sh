@@ -260,14 +260,6 @@ test_tools() {
   local variant=$1 arch=$2 address=$3 language languages=bash answer
   # shellcheck disable=SC2016 # o texto precisa chegar como está
   local text='a; $(id) \"b\" `c` d'
-  answer=$(call_tool "$address" bash "{\"text\":\"$text\"}")
-  # Resposta fixa de `NoProcesses`, enquanto a execução não estiver ligada.
-  case "$answer" in
-    *"This server cannot run commands."*)
-      echo "AVISO: a execução de tools não está ligada; testes de tools pulados"
-      return
-      ;;
-  esac
   [ "$variant" = full ] && languages="bash python3 node"
   for language in $languages; do
     answer=$(call_tool "$address" "$language" "{\"text\":\"$text\"}")

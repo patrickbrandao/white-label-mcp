@@ -2,14 +2,14 @@
 
 use std::{
     fs, io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::Router;
@@ -19,6 +19,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 use white_label_mcp::{
+    access::{self, ClientIp, ToolSlots},
     cache::CacheSource,
     config::Config,
     observability::{
@@ -26,7 +27,7 @@ use white_label_mcp::{
         metrics::{self, Metrics, Snapshot, ToolStats},
         requests::RequestLog,
     },
-    protocol::NoProcesses,
+    tools::{self, Slots, Tools},
     transport::{
         self,
         server::{self, Limits, Shutdown},
@@ -41,8 +42,9 @@ const LOG_GRACE: Duration = Duration::from_secs(1);
 
 /// Conexões simultâneas nas métricas. Quem consulta é um só, ou poucos.
 const METRICS_CONNECTIONS: usize = 8;
-/// Arquivos que uma tool em execução mantém abertos no servidor: as duas saídas,
-/// o processo e uma folga para o momento da criação.
+/// Arquivos reservados por tool simultânea. Em execução, ela ocupa dois: a saída
+/// padrão e a de erro. Durante a criação são até sete, mas só oito tools são
+/// criadas ao mesmo tempo; o que faltar cabe na reserva do próprio servidor.
 const FILES_PER_TOOL: u64 = 4;
 
 const USAGE: &str = "usage: white-label-mcp [healthcheck | --version]";
@@ -173,11 +175,28 @@ fn run(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Result<()>
         .enable_all()
         .build()?;
     let result = runtime.block_on(serve(config, extend));
-    runtime.shutdown_timeout(FINAL_GRACE);
+    // As tools que restarem e as threads do runtime dividem o mesmo prazo.
+    let end = Instant::now() + FINAL_GRACE;
+    tools::close(FINAL_GRACE);
+    runtime.shutdown_timeout(end.saturating_duration_since(Instant::now()));
     if result.is_ok() {
         log::info("stopped").emit();
     }
     result
+}
+
+/// Liga o limite de `access` ao executor de `tools`, que não se conhecem.
+struct ClientSlots(ToolSlots);
+
+impl Slots for ClientSlots {
+    type Permit = access::Permit;
+
+    async fn acquire(&self, ip: IpAddr, wait: Duration) -> Result<Self::Permit, tools::Busy> {
+        self.0.acquire(ip, wait).await.map_err(|busy| match busy {
+            access::Busy::QueueFull => tools::Busy::QueueFull,
+            access::Busy::TimedOut => tools::Busy::TimedOut,
+        })
+    }
 }
 
 async fn serve(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Result<()> {
@@ -208,25 +227,29 @@ async fn serve(config: &Config, extend: impl FnOnce(Router) -> Router) -> io::Re
         log::info("stopping").field("signal", name).emit();
     });
 
-    // Até a fase 3, nenhuma tool do usuário é executada.
-    let tools = |_client| NoProcesses;
+    let slots = ToolSlots::new(config.tool_max_per_ip, config.tool_max_total);
+    let tools = Tools::new(ClientSlots(slots));
+    let runners = tools.clone();
+    let runner = move |client: ClientIp| runners.runner(client.ip);
     let metrics = metrics_listener.as_ref().map(|_| Arc::default());
     let observer = RequestLog {
         metrics: metrics.clone(),
     };
     let cache = source.clone();
     let (app, sessions) =
-        transport::counted_service(config, source, tools, shutdown.clone(), observer);
+        transport::counted_service(config, source, runner, shutdown.clone(), observer);
     let app = extend(app);
     let connections = Arc::new(AtomicUsize::new(0));
     if let Some((listener, metrics)) = metrics_listener.zip(metrics) {
         let connections = Arc::clone(&connections);
         let snapshot = move || {
-            let (cache, sessions) = (cache.stats(), sessions());
+            let (cache, sessions, tools) = (cache.stats(), sessions(), tools.stats());
             Snapshot {
-                // Ponto de ligação da fase 3: os números do executor e do
-                // limitador de tools.
-                tools: ToolStats::default(),
+                tools: ToolStats {
+                    running: tools.running,
+                    queued: tools.queued,
+                    timeouts: tools.timeouts,
+                },
                 cache_bytes: cache.bytes,
                 cache_items: cache.items,
                 cache_idle_releases: cache.releases,
@@ -325,7 +348,6 @@ mod tests {
         net::TcpStream,
         os::unix::fs::PermissionsExt,
         process::{Child, ChildStdout, Command, Stdio},
-        time::Instant,
     };
 
     use axum::{body::Body, routing::post};
@@ -364,7 +386,11 @@ mod tests {
 
         /// Inicia só com as variáveis `WLM_*` informadas, em uma pasta vazia.
         fn start_with(variables: &[(&str, &str)]) -> Self {
-            let root = TempDir::new().unwrap();
+            Self::start_in(TempDir::new().unwrap(), variables)
+        }
+
+        /// O mesmo, com o conteúdo de `root`.
+        fn start_in(root: TempDir, variables: &[(&str, &str)]) -> Self {
             let mut command = Command::new(std::env::current_exe().unwrap());
             // Só as do servidor: a medição de cobertura depende das demais.
             for (name, _) in std::env::vars_os() {
@@ -651,6 +677,69 @@ mod tests {
 
         server.signal(Signal::TERM);
         assert_eq!(server.exit_code(), Some(0));
+    }
+
+    /// 006 RF-15, RF-17 e RF-18 nas métricas de 010 RF-19: o limite da
+    /// configuração, a fila e o tempo esgotado chegam ao executor e voltam.
+    #[test]
+    fn metrics_follow_the_tools() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("tools")).unwrap();
+        let tool = r#"{"description": "Waits", "command": ["sleep", "60"], "timeout": "2s"}"#;
+        fs::write(root.path().join("tools/wait.json"), tool).unwrap();
+        let mut server = Server::start_in(
+            root,
+            &[
+                ("WLM_METRICS_LISTEN", "127.0.0.1:0"),
+                ("WLM_TOOL_MAX_PER_IP", "1"),
+            ],
+        );
+        let address = server.wait_address();
+        let event = server.wait_event("metrics_listening");
+        let metrics: SocketAddr = event["address"].as_str().unwrap().parse().unwrap();
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"t","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             Content-Type: application/json\r\nMCP-Protocol-Version: 2026-07-28\r\n\
+             Mcp-Method: tools/call\r\nMcp-Name: wait\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                let mut stream = connect(address);
+                stream.write_all(request.as_bytes()).unwrap();
+                stream
+            })
+            .collect();
+        let wait_metrics = |expected: [&str; 3]| {
+            let started = Instant::now();
+            let series = [
+                "wlm_tools_running",
+                "wlm_tools_queued",
+                "wlm_tool_timeouts_total",
+            ];
+            loop {
+                let values = series.map(|series| metric(metrics, series));
+                if values == expected {
+                    break;
+                }
+                assert!(started.elapsed() < LIMIT, "{values:?}, e não {expected:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_metrics(["1", "1", "0"]);
+        for mut call in calls {
+            let mut response = String::new();
+            call.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains(r#""isError":true"#), "{response}");
+        }
+        let timeouts = metric(metrics, "wlm_tool_timeouts_total");
+        wait_metrics(["0", "0", &timeouts]);
+        assert_ne!(timeouts, "0");
     }
 
     /// Conexões paradas nas métricas não ocupam o teto da porta principal.

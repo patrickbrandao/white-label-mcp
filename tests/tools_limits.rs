@@ -18,7 +18,6 @@ use tokio::{
 };
 
 mcp_tests! {
-    ignore = "aguarda a tarefa 025";
     both_modes: [
         address_has_its_own_limit,
         address_limit_covers_every_transport,

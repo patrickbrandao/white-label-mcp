@@ -432,7 +432,7 @@ impl Running {
     /// Cria o processo, que deve liderar o próprio grupo. Bloqueia a thread até
     /// o programa começar.
     pub fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
-        let child = command.spawn()?;
+        let child = spawn_alone(command)?;
         let leader = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
         self.leader = leader;
         let mut state = self.supervisor.lock();
@@ -485,6 +485,16 @@ impl Drop for Running {
         drop(state);
         drop(held);
     }
+}
+
+/// Cria o processo. Fora do Linux, um de cada vez: lá, as pontas dos pipes só
+/// deixam de ser herdáveis depois de criadas, e uma tool criada nesse instante
+/// manteria aberta a saída da outra, que não terminaria.
+fn spawn_alone(command: &mut Command) -> io::Result<Child> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn =
+        (!cfg!(target_os = "linux")).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner));
+    command.spawn()
 }
 
 fn has_exited(leader: Pid) -> bool {
