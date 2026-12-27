@@ -43,21 +43,21 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - RF-06: elemento com parâmetro opcional não informado e sem `default` é omitido.
 - RF-07: os valores são validados contra `params` antes de criar o processo. Parâmetro desconhecido é erro. O erro de validação volta como resultado da tool, com `isError: true`, para que o agente possa corrigir a chamada. Tool desconhecida e `arguments` que não seja objeto são erros do protocolo, com `-32602`.
 - RF-08: texto iniciado por `-` é recusado, para não virar opção do comando, salvo com `allowLeadingDash: true` no parâmetro.
-- RF-09: o primeiro elemento de `command` é fixo, sem parâmetros. Se começar com `./`, é relativo à raiz do servidor MCP.
+- RF-09: o primeiro elemento de `command` é fixo, sem parâmetros. Se começar com `./`, é relativo à raiz do servidor MCP e não sai dela por `..`, nem da pasta montada por link simbólico. Programa inexistente devolve `isError: true`.
 - RF-10: o diretório de trabalho é a raiz do servidor MCP; a entrada padrão fica fechada.
 
 ### Ambiente e segredos
 - RF-11: por padrão, a tool não recebe variáveis do container. `env: all` herda todas, e uma lista herda só as citadas.
-- RF-12: um `PATH` fixo está sempre presente, para que os comandos sejam encontrados.
+- RF-12: um `PATH` fixo está sempre presente, para que os comandos sejam encontrados, inclusive com `env: all`.
 - RF-13: tokens nunca são repassados. `WLM_TOKEN`, `WLM_TOKEN_FILE` e toda variável citada em `token.env` são removidas, mesmo com `env: all` ou se listadas. No modo vários, valem as variáveis citadas por qualquer servidor MCP do container; se o arquivo de algum deles não puder ser lido, a tool que herda variáveis falha, para não expor um token alheio.
 - RF-14: o processo do servidor impede que tools leiam seu ambiente por `/proc`, desligando o atributo `dumpable` no Linux logo ao iniciar. Se não conseguir, encerra com erro. Isso inclui o subcomando `healthcheck`; como há um instante entre o início do processo e a proteção, o binário da imagem tem permissão 0711, que permite executar e impede a leitura desse instante por outro processo do mesmo usuário. A verificação de saúde não pode ser trocada por um comando de shell, que deixaria os tokens legíveis enquanto durasse. O binário precisa ser o PID 1 do container: um init como o do Docker manteria os tokens legíveis no próprio ambiente.
 
 ### Limites
-- RF-15: ao vencer o tempo limite, o grupo de processos inteiro recebe `SIGTERM` e, após 2 s, `SIGKILL`. O resultado é erro de tempo esgotado. O campo `timeout` da tool vale sobre o do servidor, e este sobre `WLM_TOOL_TIMEOUT`.
-- RF-16: a saída somada é cortada no limite e o resultado informa o corte. O processo segue até terminar ou vencer o tempo.
+- RF-15: ao vencer o tempo limite, o grupo de processos inteiro recebe `SIGTERM` e, após 2 s, `SIGKILL`. O resultado é erro de tempo esgotado, com o texto `timed out`. Se o processo principal sair e um filho mantiver a saída aberta, a chamada termina no máximo no tempo limite, e nada do grupo sobrevive a ela. Ao encerrar, o servidor também espera a parada das tools canceladas ou sem conexão. O campo `timeout` da tool vale sobre o do servidor, e este sobre `WLM_TOOL_TIMEOUT`.
+- RF-16: a saída somada é cortada no limite e o resultado informa o corte com o texto `truncated`. O processo segue até terminar ou vencer o tempo.
 - A especificação MCP manda limitar a taxa de chamadas, sem definir como. Aqui, o limite é a simultaneidade por IP e no container, com fila limitada.
 - RF-17: cada IP de cliente executa até `WLM_TOOL_MAX_PER_IP` tools ao mesmo tempo, e o container, até `WLM_TOOL_MAX_TOTAL`. Endereços IPv6 são agrupados por /64.
-- RF-18: chamadas acima desses limites esperam em fila por ordem de chegada, por até o tempo limite da tool. A fila comporta 100 chamadas no container; além disso, a resposta é erro imediato. As 50 vagas finais só aceitam clientes sem outra chamada em espera, para que um cliente não ocupe a fila inteira.
+- RF-18: chamadas acima desses limites esperam em fila por ordem de chegada, por até o tempo limite da tool. A fila comporta 100 chamadas no container; além disso, a resposta é erro imediato. Fila cheia e espera vencida são resultado da tool, com `isError: true`. As 50 vagas finais só aceitam clientes sem outra chamada em espera, para que um cliente não ocupe a fila inteira.
 
 ### Resultado
 - RF-19: saída com código 0 devolve a saída padrão como texto.
