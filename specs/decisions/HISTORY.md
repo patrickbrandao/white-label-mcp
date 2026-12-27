@@ -13,7 +13,8 @@
 | [0009](0009-token-opcional.md) | Token opcional e ordem de conferência | aceita |
 | [0010](0010-ip-real-do-cliente.md) | IP real atrás de proxy e limite por IP | aceita |
 | [0011](0011-publicacao-de-skills.md) | Skills pela extensão oficial e por tools | aceita |
-| [0012](0012-trabalho-direto-no-main.md) | Git direto no main, papéis e verificação | aceita |
+| [0012](0012-trabalho-direto-no-main.md) | Git direto no main, papéis e verificação | aceita; regra de parada substituída por 0014 |
 | [0013](0013-detalhes-provisorios.md) | Valores provisórios e gatilhos de revisão | provisória |
+| [0014](0014-execucao-automatica.md) | Execução automática até a 1.0.0 e fluxo de publicação | aceita |
 
 Consulte este índice antes de propor mudança de stack, arquitetura ou processo. Uma decisão aceita só é reaberta diante de um fato novo: cria-se outra ADR a partir de [TEMPLATE.md](TEMPLATE.md), e a anterior é marcada como substituída.

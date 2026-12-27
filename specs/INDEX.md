@@ -4,7 +4,7 @@
 |---|---|---|---|---|
 | [000-visao-geral.md](000-visao-geral.md) | Visão geral | Produto, metas e escopo | — | aprovada |
 | [001-arquitetura.md](001-arquitetura.md) | Arquitetura | Módulos, fluxo, falhas e stack | 000 | aprovada |
-| [002-organizacao-do-trabalho.md](002-organizacao-do-trabalho.md) | Organização do trabalho | Papéis, Git, tarefas e escalonamento | 000, 001 | aprovada |
+| [002-organizacao-do-trabalho.md](002-organizacao-do-trabalho.md) | Organização do trabalho | Papéis, Git, tarefas e autonomia | 000, 001 | aprovada |
 | [003-pasta-e-configuracao.md](003-pasta-e-configuracao.md) | Pasta e configuração | Formato dos arquivos, modos e variáveis | 000, 001 | aprovada |
 | [004-protocolo-e-transportes.md](004-protocolo-e-transportes.md) | Protocolo e transportes | Versões do MCP, rotas, sessões e SSE | 001, 003 | aprovada |
 | [005-cache-e-atualizacao.md](005-cache-e-atualizacao.md) | Cache e atualização | Leitura, limites, atualização e ociosidade | 003, 004 | aprovada |

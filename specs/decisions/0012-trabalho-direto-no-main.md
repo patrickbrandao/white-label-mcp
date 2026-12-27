@@ -1,6 +1,6 @@
 # 0012 — Trabalho direto no main com cinco papéis
 
-Status: aceita
+Status: aceita; regra de parada substituída por 0014
 Data: 2026-12-27
 
 ## Contexto

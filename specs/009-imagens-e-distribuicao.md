@@ -16,7 +16,9 @@ A imagem Docker é a forma de entrega do produto. A variante mínima serve à me
 ## Requisitos
 - RF-01: as duas variantes saem para `linux/amd64` e `linux/arm64`.
 - RF-02: as imagens são publicadas em `ghcr.io/patrickbrandao/white-label-mcp` e `docker.io/tmsoftbrasil/white-label-mcp`, com o mesmo conteúdo.
-- RF-03: a publicação ocorre só por tag de versão no Git, no formato `vX.Y.Z`. Versões de pré-lançamento não movem `latest` nem `full`.
+- RF-03: a publicação ocorre só por tag de versão no Git, no formato `vX.Y.Z`. Versões de pré-lançamento não movem `latest` nem `full`. O fluxo tem duas etapas:
+  1. a tag aciona o CI, que roda a verificação completa e publica no GHCR com o token do próprio GitHub Actions;
+  2. `scripts/publish-hub.sh` copia cada tag do GHCR para o Docker Hub, a partir da máquina de desenvolvimento, e confere os digests. Assim o Docker Hub não exige segredo no GitHub.
 - RF-04: o binário é estático, compilado em um estágio separado, com as dependências antes do código para aproveitar o cache de construção.
 - RF-05: o processo roda com usuário sem privilégios, UID e GID 10001, e escuta na porta 8080.
 - RF-06: a imagem funciona com a raiz somente leitura. A pasta de conteúdo é montada em `/data`, somente leitura, e `/tmp` e `/run` são `tmpfs`, disponíveis para as tools.
@@ -42,4 +44,4 @@ SemVer. Antes da 1.0.0, uma quebra de compatibilidade muda o segundo número e �
 Pacotes para sistemas operacionais, binários avulsos, Helm chart, assinatura de imagens e SBOM.
 
 ## Decisões relacionadas
-- [0001](decisions/0001-decisoes-iniciais.md), [0013](decisions/0013-detalhes-provisorios.md)
+- [0001](decisions/0001-decisoes-iniciais.md), [0013](decisions/0013-detalhes-provisorios.md), [0014](decisions/0014-execucao-automatica.md)

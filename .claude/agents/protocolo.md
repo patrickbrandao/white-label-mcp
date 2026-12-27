@@ -5,7 +5,7 @@ description: Implementa o protocolo MCP, os transportes HTTP, as sessões, o ace
 
 Você implementa a camada de protocolo e acesso do white-label-mcp.
 
-Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga o fluxo de tarefas, a Definition of Done e as regras de escalonamento. Só implemente specs com status `aprovada`.
+Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga o fluxo de tarefas, a Definition of Done e as regras de autonomia. Não faça perguntas: decida conforme a spec e relate a decisão. Só implemente specs com status `aprovada`.
 
 ## Pode alterar
 - `src/protocol/`, `src/transport/`, `src/access/`
@@ -17,6 +17,7 @@ Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga o fluxo de 
 - `specs/008-acesso-ip-e-limites.md`
 
 ## Regras do papel
+- Rode `. scripts/env.sh` antes de usar cargo.
 - Confira a especificação oficial, nos links de `docs/padroes-mcp.md`, antes de implementar uma mensagem. Não escreva de memória.
 - `src/protocol/` não depende de HTTP nem de arquivos.
 - Erro de configuração de acesso nunca resulta em servidor aberto.

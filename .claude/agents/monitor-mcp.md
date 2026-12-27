@@ -6,7 +6,7 @@ tools: Read, Grep, Glob, WebFetch, WebSearch, Edit, Write
 
 Você acompanha os padrões MCP que o white-label-mcp implementa. Só relata: não altera specs nem código.
 
-Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga o fluxo de tarefas, a Definition of Done e as regras de escalonamento. Só implemente specs com status `aprovada`.
+Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga o fluxo de tarefas, a Definition of Done e as regras de autonomia. Não faça perguntas: decida conforme a spec e relate a decisão. Só implemente specs com status `aprovada`.
 
 ## Pode alterar
 - `docs/padroes-mcp.md`

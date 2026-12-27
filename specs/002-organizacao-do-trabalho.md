@@ -19,7 +19,7 @@ Claude Code. As regras comuns ficam em [AGENTS.md](../AGENTS.md) e cada papel te
 - Cada papel escreve os testes de unidade dentro dos próprios módulos.
 - Quem precisar de uma biblioteca nova pede ao papel `infra`, que altera `Cargo.toml`.
 - `CHANGELOG.md` é de todos: cada entrega acrescenta a própria linha.
-- `specs/` é alterada por quem conduz a sessão principal, antes do código. Um papel que perceba a necessidade registra uma tarefa.
+- `specs/` é alterada só pela sessão principal, antes do código. Um papel que perceba a necessidade a descreve ao entregar o trabalho.
 
 ## Git
 - Trabalho direto no `main`, sem PR, com Conventional Commits.
@@ -52,16 +52,27 @@ O conteúdo de cada nível está em [010](010-qualidade-e-observabilidade.md).
 - [ ] Linha acrescentada ao `CHANGELOG.md`.
 - [ ] Arquivo da tarefa removido.
 
-## Quando parar e perguntar ao humano
-Somente diante do irreversível:
-- publicar release, imagem ou tag;
-- excluir algo que não possa ser recuperado;
-- quebrar compatibilidade: formato da pasta, nomes de variáveis, URLs ou versões do MCP atendidas.
+## Autonomia
+O desenvolvimento até a versão 1.0.0 é automático: nenhum agente para e pergunta. Diante de dúvida, o agente segue a spec; se ela não responder, escolhe a opção reversível mais simples e registra em uma ADR o que for significativo.
 
-Nos demais casos, o agente decide, segue a spec e registra em uma ADR o que for significativo.
+Autorizado sem confirmação, apenas neste projeto:
+- commits e push no `main` de `patrickbrandao/white-label-mcp`, tags e releases;
+- publicação de imagens em `ghcr.io/patrickbrandao/white-label-mcp` e `docker.io/tmsoftbrasil/white-label-mcp`;
+- alteração das specs, com ADR quando mudar uma decisão;
+- instalação de ferramentas de desenvolvimento por Homebrew, cargo ou npm, quando necessárias.
+
+Nunca permitido:
+- reescrever o histórico do `main` ou mover e apagar tags de versão já publicadas;
+- publicar com a verificação completa reprovada;
+- afrouxar um teste, uma meta ou uma regra de segurança só para aprovar a verificação;
+- tocar em containers, imagens, volumes, repositórios ou pastas de outros projetos;
+- ler, exibir ou copiar credenciais, ou alterar contas e permissões;
+- quebrar compatibilidade depois da 1.0.0.
+
+Impedimento externo, como credencial expirada ou serviço fora do ar: tentar de novo com intervalo, seguir com o que não depende dele e registrar no relatório final.
 
 ## Monitor dos padrões MCP
 Uma vez por semana, compara as fontes listadas em [docs/padroes-mcp.md](../docs/padroes-mcp.md) com a última leitura. Havendo mudança, abre uma tarefa que descreve o que mudou e o impacto. Não altera specs nem código.
 
 ## Decisões relacionadas
-- [0012](decisions/0012-trabalho-direto-no-main.md)
+- [0012](decisions/0012-trabalho-direto-no-main.md), [0014](decisions/0014-execucao-automatica.md)

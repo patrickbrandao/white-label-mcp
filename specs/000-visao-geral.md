@@ -40,7 +40,7 @@ A prioridade entre alternativas equivalentes é atender mais usuários com menos
 ## Critérios de aceite do MVP
 - [ ] RF-01 a RF-07 atendidos conforme as specs indicadas.
 - [ ] RNF-01 e RNF-02 comprovados pelo teste de carga de [010](010-qualidade-e-observabilidade.md).
-- [ ] RNF-03 cronometrado com alguém que não participou do desenvolvimento.
+- [ ] RNF-03 cronometrado por um agente sem acesso ao código nem às specs, só ao README e à imagem publicada.
 
 ## Fora de escopo
 - Painel web para criar ou editar conteúdo.

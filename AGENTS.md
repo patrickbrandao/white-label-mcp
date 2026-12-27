@@ -26,7 +26,10 @@ Consulte `specs/decisions/`, começando por `HISTORY.md`. Não reabra uma decis�
 - Não exponha segredos no Git.
 
 ## Comandos
-Disponíveis a partir da fase 1 do plano:
+- Preparar o shell: `. scripts/env.sh` (Rust e credenciais do Docker no PATH)
+- Copiar uma versão do GHCR para o Docker Hub: `./scripts/publish-hub.sh <tag>`
+
+A partir da fase 1 do plano:
 - Compilar: `cargo build`
 - Verificação rápida: `./scripts/verify.sh quick`
 - Verificação completa: `./scripts/verify.sh full`

@@ -7,7 +7,7 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
 ## Fase 1 — Fundação
 - **Objetivo:** projeto que compila, é verificado e sobe em container, ainda sem MCP.
 - **Specs:** 001, 002, 003, 009, 010.
-- **Depende de:** autorização humana para instalar o Rust, iniciar o Git e criar o repositório no GitHub.
+- **Depende de:** nada. Rust, Git, repositório no GitHub e acesso aos dois registros já foram preparados e testados em 2026-12-27.
 - **Frentes:** `infra` cria o esqueleto. Depois, em paralelo: configuração, imagem e verificação com CI (`infra`), e estrutura dos testes de integração (`revisor`).
 - **Critério de saída:**
   - [ ] A imagem mínima sobe com raiz somente leitura e responde em `/healthz`.
@@ -42,7 +42,7 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - [ ] Conformidade aprovada em todos os cenários aplicáveis.
 
 ## Fase 4 — Versão 0.1.0
-- **Objetivo:** primeira versão pública.
+- **Objetivo:** primeira versão pública, para uso inicial.
 - **Specs:** 000, 009, 010.
 - **Depende de:** fase 3.
 - **Frentes em paralelo:**
@@ -52,4 +52,22 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
 - **Critério de saída:**
   - [ ] Critérios de aceite do MVP em 000 atendidos.
   - [ ] Valores de 0013 marcados "antes da versão 0.1.0" revistos.
-  - [ ] Publicação autorizada pelo humano.
+  - [ ] Imagens publicadas nos dois registros, com digests iguais.
+
+## Fase 5 — Versão 1.0.0
+- **Objetivo:** software maduro, pronto para produção.
+- **Specs:** todas.
+- **Depende de:** fase 4.
+- **Frentes em paralelo:**
+  - `revisor`: auditoria requisito a requisito de todas as specs, guias de implantação e operação;
+  - agente independente: revisão de segurança, sem ter participado do código;
+  - `infra`: teste de resistência, testes de entrada aleatória (fuzzing) e atualização de dependências;
+  - `monitor-mcp`: leitura final das fontes oficiais.
+- **Critério de saída:**
+  - [ ] Todo critério de aceite das specs está marcado, com o teste ou a evidência que o comprova.
+  - [ ] Conformidade aprovada nas quatro versões da suíte e testes do HTTP+SSE aprovados.
+  - [ ] Teste de resistência de 1 hora sob carga, sem erro e sem crescimento de RAM acima de 10% após o aquecimento.
+  - [ ] Fuzzing de 10 minutos por alvo (JSON-RPC, YAML/JSON de definição, cabeçalhos de IP e montagem de comando), sem falha.
+  - [ ] Nenhum achado de segurança alto ou crítico em aberto; os demais registrados.
+  - [ ] As imagens publicadas, baixadas dos dois registros, passam pelo roteiro do README nas duas variantes e plataformas.
+  - [ ] Valores de 0013 confirmados ou alterados, e nenhuma ADR provisória restante.
