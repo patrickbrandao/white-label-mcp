@@ -1,0 +1,47 @@
+# Regras do cargo-deny, rodadas por `scripts/verify.sh full` (specs/010).
+# Exceção nova exige o motivo ao lado, no próprio arquivo.
+
+[graph]
+# Plataformas das imagens e das máquinas de desenvolvimento.
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilidade conhecida sempre reprova; não há nível a configurar.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Só licenças permissivas, compatíveis com a Apache-2.0 do projeto.
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "MIT",
+  "Unicode-3.0",
+]
+confidence-threshold = 0.9
+# As dependências de teste seguem a mesma regra.
+include-dev = true
+unused-allowed-license = "deny"
+
+[bans]
+wildcards = "deny"
+# Versão repetida pesa no binário, mas costuma vir de terceiros: só avisa.
+multiple-versions = "warn"
+deny = [
+  # O TLS fica com o proxy reverso, e o binário é estático (specs/001 e 009).
+  { crate = "openssl-sys" },
+  { crate = "native-tls" },
+]
+
+[sources]
+# Só o crates.io.
+unknown-registry = "deny"
+unknown-git = "deny"
