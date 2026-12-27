@@ -212,6 +212,10 @@ impl ActiveServer for Active {
 }
 
 impl ToolHost for Active {
+    fn label(&self) -> &str {
+        &self.opened.label
+    }
+
     fn working_dir(&self) -> &Path {
         &self.opened.path
     }

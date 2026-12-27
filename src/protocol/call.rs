@@ -1,7 +1,7 @@
 //! `tools/call`: o ponto de extensão que o módulo `tools` implementa e as tools
 //! automáticas de skills, que não criam processos (007 RF-16 a RF-19).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use serde::Deserialize;
 
@@ -44,7 +44,9 @@ pub trait ToolRunner<A: ActiveServer>: Send + Sync + 'static {
 /// Chamada de uma tool do usuário.
 #[derive(Clone, Copy, Debug)]
 pub struct ToolCall<'a> {
-    pub tool: &'a Tool,
+    /// Contado, para que a conferência de um corpo grande possa ir para outra
+    /// thread.
+    pub tool: &'a Arc<Tool>,
     pub command: &'a Command,
     /// Objeto JSON enviado pelo cliente; `{}` se ele não enviou nada. A sintaxe
     /// já foi conferida; nomes, tipos e aninhamento, não. Interprete campo a

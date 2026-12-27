@@ -1,0 +1,201 @@
+//! Preparo do processo: programa, ambiente e criação.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs, io,
+    os::{
+        fd::OwnedFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use super::{
+    arguments::{TOO_LONG, Texts},
+    supervisor::Running,
+};
+use crate::content::model::Environment;
+
+/// Sempre presente, no lugar do `PATH` do container (006 RF-12).
+const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Nunca repassadas (006 RF-13).
+const SECRETS: [&str; 2] = ["WLM_TOKEN", "WLM_TOKEN_FILE"];
+
+/// Tudo o que a criação do processo usa, para ir a outra thread.
+pub struct Launch {
+    pub root: PathBuf,
+    pub program: Box<str>,
+    pub arguments: Texts,
+    pub environment: Vec<(OsString, OsString)>,
+}
+
+/// Processo criado, com as pontas de leitura da saída padrão e da de erro.
+pub struct Launched {
+    pub running: Running,
+    pub stdout: OwnedFd,
+    pub stderr: OwnedFd,
+}
+
+impl Launch {
+    /// Bloqueia a thread até o programa começar.
+    pub fn start(self, mut running: Running) -> io::Result<Launched> {
+        // Com um caminho, a biblioteca padrão usa `posix_spawn`, que não copia a
+        // memória do servidor nem para as outras threads.
+        let path = resolve(&self.root, &self.program)?;
+        let mut command = Command::new(path);
+        command
+            .arg0(&*self.program)
+            .args(self.arguments.iter())
+            .env_clear()
+            .envs(self.environment)
+            .current_dir(&self.root)
+            // Fim de arquivo imediato. Fechada de fato, o primeiro arquivo que o
+            // programa abrisse viraria a entrada padrão.
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let child = running.spawn(&mut command)?;
+        match (child.stdout, child.stderr) {
+            (Some(stdout), Some(stderr)) => Ok(Launched {
+                running,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            }),
+            _ => Err(io::Error::other("the output was not captured")),
+        }
+    }
+}
+
+/// Acha o programa. Um caminho relativo parte da raiz do servidor MCP e não sai
+/// dela, nem por links simbólicos; um nome é procurado no [`PATH`].
+fn resolve(root: &Path, program: &str) -> io::Result<PathBuf> {
+    if program.starts_with('/') {
+        return Ok(program.into());
+    }
+    if !program.contains('/') {
+        let candidates = PATH.split(':').map(|dir| Path::new(dir).join(program));
+        let found = candidates.into_iter().find(|path| {
+            let metadata = fs::metadata(path);
+            metadata.is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
+        });
+        return found.ok_or_else(|| io::ErrorKind::NotFound.into());
+    }
+    let path = root.join(program.trim_start_matches("./"));
+    if !path.canonicalize()?.starts_with(root.canonicalize()?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the program is outside the server folder",
+        ));
+    }
+    // O caminho declarado, e não o destino do link: scripts usam o próprio nome.
+    Ok(path)
+}
+
+/// Variáveis da tool. `secrets` são as citadas em `token.env` por qualquer
+/// servidor MCP; elas saem mesmo que a tool as peça (006 RF-11 a RF-13).
+pub fn environment(
+    declared: &Environment,
+    secrets: &[Box<str>],
+    container: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let is_wanted = |name: &OsStr| match declared {
+        Environment::None => false,
+        Environment::All => true,
+        Environment::Only(names) => names.iter().any(|it| **it == *name),
+    };
+    let is_secret = |name: &OsStr| {
+        SECRETS.iter().any(|it| *it == name) || secrets.iter().any(|it| **it == *name)
+    };
+    let mut variables: Vec<_> = container
+        .into_iter()
+        .filter(|(name, _)| is_wanted(name) && !is_secret(name) && name != "PATH")
+        .collect();
+    variables.push(("PATH".into(), PATH.into()));
+    variables
+}
+
+/// Motivo de o processo não ter começado, para o agente. Sem caminhos.
+pub fn explain(error: &io::Error) -> &'static str {
+    const NO_FORMAT: i32 = rustix::io::Errno::NOEXEC.raw_os_error();
+    match error.kind() {
+        io::ErrorKind::ArgumentListTooLong => TOO_LONG,
+        io::ErrorKind::NotFound => "the program was not found",
+        io::ErrorKind::PermissionDenied => "the program cannot be executed",
+        _ if error.raw_os_error() == Some(NO_FORMAT) => {
+            "the program has no known format; a script must start with #!"
+        }
+        _ => "the operating system refused to start it",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::site::testing::TestFolder;
+
+    #[test]
+    fn programs_are_found_in_the_fixed_path() {
+        let root = Path::new("/");
+        assert_eq!(resolve(root, "sh").unwrap(), Path::new("/bin/sh"));
+        assert_eq!(resolve(root, "/any/x").unwrap(), Path::new("/any/x"));
+        let missing = resolve(root, "no-such-program").unwrap_err();
+        assert_eq!(explain(&missing), "the program was not found");
+    }
+
+    #[test]
+    fn relative_programs_stay_in_the_server_folder() {
+        let outside = TestFolder::new(&[("x.sh", "")]);
+        let folder = TestFolder::new(&[("bin/a.sh", "")]);
+        folder.link("a.sh", "bin/link.sh");
+        folder.link(outside.path().join("x.sh"), "bin/out.sh");
+        let root = folder.path().canonicalize().unwrap();
+        for program in [
+            "./bin/a.sh",
+            "bin/a.sh",
+            "./bin/../bin/a.sh",
+            "././bin/link.sh",
+        ] {
+            let path = resolve(&root, program).unwrap();
+            assert!(path.starts_with(&root), "{program}");
+        }
+        assert!(
+            resolve(&root, "./bin/link.sh")
+                .unwrap()
+                .ends_with("link.sh")
+        );
+        for program in ["./bin/out.sh", "./../../../../../../../bin/sh", "../x"] {
+            assert!(resolve(&root, program).is_err(), "{program}");
+        }
+    }
+
+    #[test]
+    fn no_declaration_exposes_a_token() {
+        let container = [
+            ("WLM_TOKEN", "s3cret"),
+            ("WLM_TOKEN_FILE", "s3cret"),
+            ("OTHER_SERVER", "s3cret"),
+            ("OTHER_SERVER", "s3cret"),
+            ("API_URL", "url"),
+            ("PATH", "/evil"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let secrets = ["OTHER_SERVER".into()];
+        let all = container
+            .iter()
+            .map(|(name, _)| name.to_str().unwrap().into());
+        for (declared, expected) in [
+            (Environment::None, vec!["PATH"]),
+            (Environment::All, vec!["API_URL", "PATH"]),
+            (Environment::Only(all.collect()), vec!["API_URL", "PATH"]),
+            (Environment::Only(["ABSENT".into()].into()), vec!["PATH"]),
+        ] {
+            let variables = environment(&declared, &secrets, container.clone());
+            let names: Vec<_> = variables.iter().map(|it| it.0.to_str().unwrap()).collect();
+            assert_eq!(names, expected);
+            assert_eq!(variables.last().unwrap().1, PATH);
+            assert!(variables.iter().all(|(_, value)| value != "s3cret"));
+        }
+    }
+}

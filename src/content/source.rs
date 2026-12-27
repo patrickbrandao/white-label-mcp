@@ -145,6 +145,9 @@ pub trait ActiveServer: Send + Sync + 'static {
 /// O que só `tools` precisa saber para criar um processo. Fica fora de
 /// [`ActiveServer`] para que `protocol` não veja caminhos.
 pub trait ToolHost: ActiveServer {
+    /// Campo `server` dos logs, como em [`ServerHandle::label`].
+    fn label(&self) -> &str;
+
     /// Raiz do servidor MCP, absoluta e com os links simbólicos resolvidos.
     fn working_dir(&self) -> &Path;
 

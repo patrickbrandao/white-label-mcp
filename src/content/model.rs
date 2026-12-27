@@ -627,10 +627,10 @@ impl Param {
     /// da recusa não traz o valor, para poder ir ao log.
     pub fn check(&self, value: &Value) -> Result<(), String> {
         match (self.kind, value) {
-            (ParamType::One(scalar), value) => self.check_one(scalar, value),
-            (ParamType::List(scalar), Value::Array(items)) => {
+            (ParamType::One(_), value) => self.check_one(value),
+            (ParamType::List(_), Value::Array(items)) => {
                 items.iter().enumerate().try_for_each(|(index, item)| {
-                    let result = self.check_one(scalar, item);
+                    let result = self.check_one(item);
                     result.map_err(|reason| format!("item {}: {reason}", index + 1))
                 })
             }
@@ -638,7 +638,9 @@ impl Param {
         }
     }
 
-    fn check_one(&self, scalar: Scalar, value: &Value) -> Result<(), String> {
+    /// Como [`Self::check`], para um valor que não é lista ou um item de uma.
+    pub fn check_one(&self, value: &Value) -> Result<(), String> {
+        let (ParamType::One(scalar) | ParamType::List(scalar)) = self.kind;
         match (scalar, value) {
             (Scalar::Boolean, Value::Bool(_)) => Ok(()),
             (Scalar::Number, Value::Number(number)) => self.check_range(number),
