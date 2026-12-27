@@ -35,7 +35,7 @@ Pasta inexistente responde 404.
 - Nomes de cabeçalhos são comparados sem diferenciar maiúsculas, como manda o HTTP.
 - RF-01: o conteúdo de `INSTRUCTIONS.md` é devolvido no campo `instructions` de `server/discover` e de `initialize`. Sem o arquivo, o campo é omitido.
 - RF-02: `Origin` presente e não permitido responde 403. A regra de permissão está em [008](008-acesso-ip-e-limites.md).
-- RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413. Corpos acima de 16 KiB dividem um teto global de 8 MiB, para que muitos envios simultâneos não esgotem a RAM; sem espaço, esperam até 30 s e recebem 503.
+- RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413. Corpos acima de 16 KiB dividem um teto global de 8 MiB, para que muitos envios simultâneos não esgotem a RAM; sem espaço, esperam até 30 s e recebem 503. O espaço é ocupado conforme os bytes chegam, e um corpo sem progresso por 5 s responde 408.
 - RF-28: `Accept` que exclua JSON, ou SSE nos canais, responde 406; `Content-Type` que não seja JSON, 415. Cabeçalho MCP repetido é recusado. Na versão 2026-07-28, `GET` e `DELETE` respondem 405.
 - RF-04: `tools/list`, `prompts/list` e `resources/list` devolvem os itens em ordem alfabética estável, com paginação. `resources/templates/list` devolve sempre uma lista vazia, pois modelos de URI estão fora de escopo.
 - RF-26: uma página tem até 100 itens ou cerca de 64 KiB, o que vier primeiro. Cursor inválido responde `-32602`.
@@ -48,7 +48,7 @@ Pasta inexistente responde 404.
 - RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`), com `data.supported` (versões atendidas) e `data.requested` (versão pedida).
 - RF-09: método desconhecido: 404 com `-32601`.
 - RF-10: resultados trazem `resultType: "complete"`. Os que a especificação define como armazenáveis trazem `ttlMs` igual ao intervalo de atualização e `cacheScope: "private"`. Com `WLM_REFRESH_MODE=off`, `ttlMs` usa 30 s. Todo resultado traz a identidade do servidor no `_meta`, em `serverInfo`, com a chave definida pela especificação.
-- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão. A primeira mensagem é `notifications/subscriptions/acknowledged`, e todo aviso traz `io.modelcontextprotocol/subscriptionId` no `_meta`. Cada assinatura aceita até 256 URIs de resources; acima disso, `-32602`. URI que nunca poderia existir fica fora da confirmação, sem erro. Quando o servidor encerra a assinatura, envia a resposta final da requisição.
+- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão. A primeira mensagem é `notifications/subscriptions/acknowledged`, e todo aviso traz `io.modelcontextprotocol/subscriptionId` no `_meta`. Cada assinatura aceita até 256 URIs de resources, com 64 KiB no total; acima disso, `-32602`. URI que nunca poderia existir fica fora da confirmação, sem erro. Quando o servidor encerra a assinatura, envia a resposta final da requisição.
 - RF-12: fechar a conexão de uma chamada cancela a tool em execução.
 
 ### Versões com `initialize`
@@ -66,7 +66,7 @@ Pasta inexistente responde 404.
 - RF-21: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
 - RF-22: respostas chegam como eventos `message` nessa conexão; o POST em `/messages` responde 202. Sem identificador, responde 400; com identificador desconhecido ou de outro servidor MCP, 404.
 - RF-23: a URL do evento `endpoint` é relativa à origem, para funcionar atrás de proxy reverso.
-- RF-29: cada conexão tem até 32 requisições pendentes; acima disso, 503. Lotes não são aceitos.
+- RF-29: cada conexão tem até 32 requisições pendentes; acima disso, 503. Requisições e respostas que esperam o cliente ler têm teto de bytes, por conexão e global; no teto, a próxima resposta só é gerada quando houver espaço. Lotes não são aceitos.
 - RF-24: fechar a conexão encerra a sessão e as tools que ela iniciou.
 
 ## Capacidades não oferecidas

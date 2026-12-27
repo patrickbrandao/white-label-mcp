@@ -27,7 +27,7 @@ Todos os itens são opcionais.
 - RF-01: se existirem as versões JSON e YAML do mesmo arquivo, o servidor emite um aviso e considera apenas o JSON, mesmo que o JSON seja inválido. A regra vale para todo o projeto.
 - RF-02: a extensão YAML aceita é `.yaml`. Um arquivo `.yml` é ignorado, com aviso.
 - RF-03: arquivos e pastas iniciados por ponto são ignorados.
-- RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta.
+- RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. A RF-03 vale para o nome publicado, não para o destino do link: volumes do Kubernetes publicam arquivos por links para uma pasta iniciada por ponto.
 - RF-18: em arquivos de definição, campo desconhecido e chave repetida são erro. O limite é de 64 níveis e 100 mil elementos. O cabeçalho de uma skill aceita campos adicionais.
 
 ### Modo de operação
