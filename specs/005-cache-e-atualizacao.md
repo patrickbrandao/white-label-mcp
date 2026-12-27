@@ -9,7 +9,7 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 ## Requisitos
 
 ### Leitura
-- RF-01: nenhum arquivo de conteúdo é lido na inicialização. Ela apenas verifica quais nomes existem, para escolher o modo.
+- RF-01: nenhum arquivo de conteúdo é lido na inicialização. Ela apenas verifica quais nomes existem, para escolher o modo. A exceção é o arquivo central de cada servidor (`server.json` ou `server.yaml`): ele é lido para conhecer as variáveis que guardam tokens e saber quais servidores os exigem, sem ficar em cache.
 - RF-02: na primeira requisição que precise de um item, o arquivo é lido, validado e guardado.
 - RF-03: requisições simultâneas do mesmo item ausente fazem uma única leitura.
 
@@ -34,7 +34,7 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 ### Conteúdo inválido
 - RF-15: um item inválido sai do ar sozinho; o erro vai para o log com arquivo e motivo, uma vez por versão do arquivo.
 - RF-16: se havia versão válida em cache, ela continua valendo até a correção do arquivo ou a liberação da RAM.
-- RF-17: `server.json/yaml` inválido, sem versão válida em cache, deixa aquele servidor MCP indisponível, com 503. Ele define o acesso, e ignorá-lo poderia abrir um servidor protegido. A ausência anterior do arquivo não conta como versão válida. Se o arquivo de um servidor com token sumir, a ausência precisa durar 5 s antes de o acesso abrir, porque editores e o Git apagam e recriam arquivos; até lá vale a versão anterior ou, se ela já saiu do cache, a resposta é 503. O servidor guarda na RAM, fora do teto, que aquele servidor MCP tinha token, nunca o token.
+- RF-17: `server.json/yaml` inválido, sem versão válida em cache, deixa aquele servidor MCP indisponível, com 503. Ele define o acesso, e ignorá-lo poderia abrir um servidor protegido. A ausência anterior do arquivo não conta como versão válida. Se o arquivo de um servidor com token sumir, a ausência precisa durar 5 s antes de o acesso abrir, porque editores e o Git apagam e recriam arquivos; até lá vale a versão anterior ou, se ela já saiu do cache, a resposta é 503. O servidor guarda na RAM, fora do teto, que aquele servidor MCP tinha token, nunca o token. Isso vale também para um servidor que ainda não recebeu acesso.
 
 ## Critérios de aceite
 - [ ] Com o servidor ocioso, nenhuma leitura de disco ocorre após a liberação.
