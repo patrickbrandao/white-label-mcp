@@ -14,14 +14,28 @@ publish = false
 axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
-tokio = { version = "1.55.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-# Sistema operacional: limite de arquivos abertos e opções de socket.
-rustix = { version = "1.1.7", features = ["net", "process"] }
+# `process` e `io-util`: criar as tools e ler a saída delas.
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+# Sistema operacional: limite de arquivos abertos, opções de socket, sinais ao
+# grupo de processos, `dumpable` e, em `fs`, o inotify do modo `watch`. Por isso
+# não há biblioteca de avisos de arquivos: fora do Linux, `watch` vira `poll`.
+rustix = { version = "1.1.7", features = ["fs", "net", "process"] }
 # Leitura de configuração e conteúdo.
 ipnet = "2.12.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = { version = "3.2.0", default-features = false, features = ["deserialize"] }
-serde_json = "1.0.157"
+# `raw_value`: esquemas e cabeçalhos ficam em JSON pronto, menor que a árvore.
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+# `pattern` dos parâmetros: tempo linear e uma fração do tamanho de `regex`.
+regex-lite = "0.1.9"
+# Digest dos arquivos de skill, calculado em partes.
+sha2 = { version = "0.11.3", default-features = false }
+# Resources binários e o cabeçalho `Mcp-Name`.
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+# Acesso: comparação do token em tempo constante.
+subtle = { version = "2.6.1", default-features = false }
+# Identificadores de sessão, direto do sistema operacional.
+getrandom = "0.4.4"
 
 [dev-dependencies]
 # O servidor só fala HTTP; sem TLS nos clientes de teste.
@@ -31,8 +45,9 @@ tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["io-util", "process", "test-util"] }
 
 [lints.cargo]
-# Provisório: `ipnet` e `serde-saphyr` entram antes do código que as usa. Retirar
-# esta exceção quando as duas estiverem em uso.
+# Provisório: as dependências das fases 2 e 3 entram antes do código que as usa,
+# para que as frentes paralelas não disputem este arquivo. Retirar no fim da
+# fase 3.
 unused_dependencies = "allow"
 
 [lints.rust]

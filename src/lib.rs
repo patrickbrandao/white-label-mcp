@@ -59,8 +59,12 @@ mod tests {
                 "hyper",
                 "crate::transport",
                 "crate::access",
+                "crate::cache",
                 "std::fs",
+                "std::path",
                 "tokio::fs",
+                // Dá a pasta do servidor; é só para `tools`.
+                "ToolHost",
             ],
         );
     }
@@ -69,7 +73,13 @@ mod tests {
     fn content_does_not_know_the_protocol() {
         assert_absent(
             "content",
-            &["axum", "hyper", "crate::protocol", "crate::transport"],
+            &[
+                "axum",
+                "hyper",
+                "crate::protocol",
+                "crate::transport",
+                "crate::cache",
+            ],
         );
     }
 }
