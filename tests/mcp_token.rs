@@ -4,9 +4,12 @@
 #[macro_use]
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::{
-    Builder, Content, Mode,
-    mcp::{Endpoint, Session, Sse, message},
+    Builder, Content, Mode, eventually,
+    mcp::{Client, Endpoint, Session, Sse, message},
+    tools::succeed,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -22,8 +25,12 @@ mcp_tests! {
         only_the_header_carries_the_token,
         missing_secret_makes_the_server_unavailable,
         invalid_token_declaration_makes_the_server_unavailable,
+        removed_file_does_not_open_a_server_never_used,
     ]
-    once: [tokens_belong_to_one_server]
+    once: [
+        tokens_belong_to_one_server,
+        removed_file_does_not_open_a_new_server,
+    ]
 }
 
 const GLOBAL: &str = "global-token-1";
@@ -271,4 +278,57 @@ async fn tokens_belong_to_one_server() {
         ];
         assert_eq!(found, expected, "{folder}");
     }
+}
+
+/// O arquivo acabou de sumir: indisponível por 5 s, e depois aberto (005 RF-17).
+async fn assert_opens_only_in_the_end(endpoint: &Endpoint) {
+    let removed = Instant::now();
+    eventually("o acesso não abriu", async || {
+        let found = status(endpoint).await;
+        if found == 200 {
+            return Some(());
+        }
+        assert_eq!(found, 503);
+        None
+    })
+    .await;
+    assert!(removed.elapsed() > Duration::from_secs(4));
+}
+
+/// 005 RF-17: a leitura inicial basta para saber que havia um token.
+async fn removed_file_does_not_open_a_server_never_used(mode: Mode) {
+    let secret = Content::new().file("token", LOCAL);
+    let path = secret.path().join("token");
+    let check = async |file: String| {
+        let builder = mode.builder(content(&file)).env("TOKEN_ACME", LOCAL);
+        let server = builder.start().await;
+        server.content().remove("server.yaml");
+        assert_opens_only_in_the_end(&server.mcp()).await;
+    };
+    tokio::join!(
+        check(format!("token:\n  value: {LOCAL}\n")),
+        check(format!("token:\n  file: {}\n", path.display())),
+        check("token:\n  env: TOKEN_ACME\n".to_owned()),
+    );
+    // Sem token, nada espera.
+    let server = mode.builder(content("name: acme\n")).start().await;
+    server.content().remove("server.yaml");
+    assert_eq!(status(&server.mcp()).await, 200);
+}
+
+/// O mesmo para uma pasta criada com o processo no ar, lida para uma tool de
+/// outro servidor que herda variáveis.
+async fn removed_file_does_not_open_a_new_server() {
+    let tools = "tools:\n- {name: all, command: [env], env: all}\n";
+    let content = Content::new().file("a/tools.yaml", tools);
+    let server = common::Server::builder(content).env("WLM_MODE", "multi");
+    let server = server.start().await;
+    let files = server.content();
+    files.write("new/server.yaml", format!("token:\n  value: {LOCAL}\n"));
+    files.write("open/prompts/hello.md", "Hello.");
+    let mut client = Client::Modern(server.folder("a"));
+    succeed(&mut client, "all", json!({})).await;
+    files.remove("new/server.yaml");
+    assert_eq!(status(&server.folder("open")).await, 200);
+    assert_opens_only_in_the_end(&server.folder("new")).await;
 }

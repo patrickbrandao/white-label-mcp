@@ -21,7 +21,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rustix::{
@@ -121,12 +121,20 @@ impl Stamp {
         Some(Self::of_metadata(place_of(&path), &metadata))
     }
 
+    /// Mudou depois de `moment`? Vale o instante que ninguém pode ajustar.
+    pub fn is_after(&self, moment: SystemTime) -> bool {
+        let changed = Duration::from_nanos(u64::try_from(self.changed).unwrap_or_default());
+        moment
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|moment| changed > moment)
+    }
+
     /// Mudou há menos de `age`? Um arquivo tão novo pode ainda estar sendo
     /// escrito.
     pub fn is_newer_than(&self, age: Duration) -> bool {
         let modified = Duration::from_nanos(u64::try_from(self.modified).unwrap_or_default());
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .is_ok_and(|now| now.checked_sub(modified).is_some_and(|it| it < age))
     }
 }

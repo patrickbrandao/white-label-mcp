@@ -8,7 +8,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use tokio::{
@@ -78,8 +78,9 @@ impl Store {
     }
 
     /// Lê o arquivo de cada servidor MCP, só para conhecer as variáveis que
-    /// guardam tokens: um arquivo pode sumir antes do primeiro acesso, e a
-    /// variável continuaria no ambiente (006 RF-13). Nada fica em cache.
+    /// guardam tokens e os servidores que os pedem: um arquivo pode sumir antes
+    /// do primeiro acesso, a variável continuaria no ambiente (006 RF-13) e o
+    /// servidor abriria (005 RF-17). Nada fica em cache.
     ///
     /// Com muitas pastas, continua em uma thread depois de [`FIRST_READ_WAIT`]; só
     /// as tools que herdam variáveis esperam por ela. Não precisa do runtime.
@@ -87,6 +88,7 @@ impl Store {
         let store = Arc::clone(self);
         let permit = Arc::clone(&self.disk).try_acquire_owned();
         let (sender, is_over) = mpsc::channel::<()>();
+        self.site.guards.set_first_read(Some(SystemTime::now()));
         let work = move || {
             // Uma falha já está no log, e cada tool que herda variáveis confere
             // tudo de novo.
@@ -96,6 +98,7 @@ impl Store {
                 Err(error) => drop(store.site.journal(&label).disk("", None, &error)),
             }
             drop(permit);
+            store.site.guards.set_first_read(None);
             // Sem isto, em um panic, as tools que herdam variáveis falham.
             over.send_replace(true);
             drop(sender);

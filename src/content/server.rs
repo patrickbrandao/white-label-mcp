@@ -67,9 +67,10 @@ struct Declaration {
 /// inválido (005 RF-16), mas não se o segredo faltar (008 RF-05).
 pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskError> {
     let guards = &folder.site.guards;
+    forget_removed(folder);
     let (item, is_settled) = settled(folder)?;
-    let found = item.as_ref().map(|it| &*it.file);
-    let file = found.unwrap_or(FILE);
+    let file = item.as_ref().map_or(FILE, |it| &it.file);
+    let format = item.as_ref().map(|it| it.format);
     // Servidor sem arquivo não é uma versão válida (005 RF-17).
     let previous = previous.filter(|it| it.is_declared);
     let keep_previous = |recheck_at| {
@@ -86,11 +87,14 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
         Ok(Ok(read)) => read,
         // Sumiu depois de achado, ou falhou, já com o registro no log. A versão
         // anterior sem arquivo não serve: este pode pedir um token.
-        Err(_) => return Ok(keep_previous(Some(Instant::now() + RECHECK))),
+        Err(_) => {
+            guards.protect(folder.name(), format);
+            return Ok(keep_previous(Some(Instant::now() + RECHECK)));
+        }
         Ok(Err((stamp, reason))) => {
             folder.journal().invalid(file, stamp, &reason);
             // Ele pode ter sido escrito para proteger o servidor.
-            guards.protect(folder.name(), file);
+            guards.protect(folder.name(), format);
             return Ok(keep_previous(None));
         }
     };
@@ -99,9 +103,13 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
         _ => None,
     };
     if declaration.secret.is_some() {
-        guards.protect(folder.name(), file);
-    } else if !is_settled || !guards.may_open(folder.name(), found, folder.stamp().ok()) {
-        return Ok(keep_previous(Some(Instant::now() + RECHECK)));
+        guards.protect(folder.name(), format);
+    } else {
+        let stamp = folder.stamp().ok();
+        guards.suspect(folder.name(), stamp);
+        if !is_settled || !guards.may_open(folder.name(), format, stamp) {
+            return Ok(keep_previous(Some(Instant::now() + RECHECK)));
+        }
     }
     if let Some(path) = &token_file {
         settle_secret(path);
@@ -324,17 +332,29 @@ pub struct Secrets {
 }
 
 /// Lê o arquivo de todos os servidores. `None` se algum não pôde ser lido: a
-/// variável que ele cita é desconhecida. As dos demais ficam registradas.
+/// variável que ele cita é desconhecida. As dos demais ficam registradas, e
+/// também os servidores que pedem um token (005 RF-17).
 pub fn load_secrets(folder: &Folder) -> Option<Secrets> {
     let checked_at = std::time::Instant::now();
     let mut variables = Vec::new();
     let mut seen = Vec::new();
     let mut is_complete = true;
+    let guards = &folder.site.guards;
+    forget_removed(folder);
     let all_visited = for_each_server(folder, |server| {
         // Um arquivo ainda em escrita pode não ter chegado ao token.
         let (item, is_settled) = settle(server, server.stamp()?.is_newer_than(SETTLE))?;
         is_complete &= is_settled;
-        match read(server, item.as_ref())? {
+        let format = item.as_ref().map(|it| it.format);
+        let read = read(server, item.as_ref());
+        // O que não pôde ser lido, ou ainda está sendo escrito, pode pedir um.
+        let has_no_token = matches!(&read, Ok(Ok((it, _))) if it.secret.is_none());
+        if has_no_token && is_settled {
+            guards.suspect(server.name(), server.stamp().ok());
+        } else {
+            guards.protect(server.name(), format);
+        }
+        match read? {
             Ok((declaration, _)) => {
                 if let Some(Secret::Variable(name)) = declaration.secret {
                     variables.push(name);
@@ -376,6 +396,12 @@ impl Secrets {
             ..self.clone()
         })
     }
+}
+
+/// Limita o registro de servidores. Quase sempre não consulta o disco.
+fn forget_removed(folder: &Folder) {
+    let is_gone = |name: &str| matches!(folder.root().find_dir(name), Err(DiskError::Missing));
+    folder.site.guards.forget_removed(is_gone);
 }
 
 fn server_signature(server: &Folder, item: Option<&Item>) -> u64 {
@@ -731,6 +757,77 @@ mod tests {
         assert!(load(&folder.open(), None).unwrap().server.is_none());
         folder.write("a/server.yaml", TOKEN);
         assert_eq!(token(&load(&folder.open(), None).unwrap()), Some("s3cret"));
+    }
+
+    fn opens(folder: &TestFolder, name: &str) -> bool {
+        let open = folder.site.open(name, &name.into(), None).ok().unwrap();
+        load(&open, None).unwrap().server.is_some()
+    }
+
+    /// 005 RF-17, antes do primeiro acesso, seja qual for a forma do token.
+    #[tokio::test(start_paused = true)]
+    async fn removed_file_protects_a_server_that_was_only_read() {
+        let files = [
+            ("value/server.yaml", TOKEN),
+            ("file/server.yaml", "token: {file: /nonexistent/x}"),
+            ("env/server.json", r#"{"token": {"env": "TOKEN_A"}}"#),
+            ("broken/server.yaml", "token: ["),
+            ("open/server.yaml", "name: a"),
+            ("bare/tools/x", ""),
+        ];
+        let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]).named("bare");
+        load_secrets(&folder.open());
+        for (file, _) in &files[..5] {
+            remove(&folder, file);
+        }
+        // Uma pasta criada depois, lida por causa de uma tool de outro servidor.
+        folder.write("new/server.yaml", TOKEN);
+        load_secrets(&folder.open());
+        remove(&folder, "new/server.yaml");
+        let protected = ["value", "file", "env", "broken", "new"];
+        for name in protected {
+            assert!(!opens(&folder, name), "{name}");
+        }
+        assert!(opens(&folder, "open") && opens(&folder, "bare"));
+        advance(ABSENCE - Duration::from_millis(1)).await;
+        for name in protected {
+            assert!(!opens(&folder, name), "{name}");
+        }
+        advance(Duration::from_millis(1)).await;
+        for name in protected {
+            assert!(opens(&folder, name), "{name}");
+        }
+    }
+
+    /// Enquanto a leitura inicial não chega a um servidor, só abre o que não
+    /// mudou desde o início do processo.
+    #[tokio::test(start_paused = true)]
+    async fn unread_server_does_not_open_if_its_folder_changed() {
+        let files = [
+            ("still/prompts/a.md", "x"),
+            ("late/server.yaml", TOKEN),
+            ("read/server.yaml", TOKEN),
+            ("after/server.yaml", TOKEN),
+        ];
+        let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]).named("still");
+        thread::sleep(SETTLE);
+        let guards = &folder.site.guards;
+        guards.set_first_read(Some(std::time::SystemTime::now()));
+        // O relógio dos arquivos pode andar em passos de alguns milissegundos.
+        thread::sleep(SETTLE);
+        assert!(opens(&folder, "still"));
+        remove(&folder, "late/server.yaml");
+        assert!(!opens(&folder, "late"));
+        // Quem percebe a mudança é a própria leitura inicial.
+        remove(&folder, "read/server.yaml");
+        load_secrets(&folder.open()).unwrap();
+        guards.set_first_read(None);
+        assert!(!opens(&folder, "read"));
+        advance(ABSENCE).await;
+        assert!(opens(&folder, "late") && opens(&folder, "read"));
+        // Depois dela, um servidor novo sem token abre na hora.
+        folder.write("new/prompts/a.md", "x");
+        assert!(opens(&folder, "new"));
     }
 
     /// 005 RF-17: a falta do arquivo não é uma versão válida.
