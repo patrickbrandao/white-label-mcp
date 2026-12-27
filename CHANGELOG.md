@@ -12,4 +12,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Configuração por variáveis de ambiente, com validação e limites.
 - Base dos testes de integração e execução da suíte oficial de conformidade 0.2.0.
 - Imagem Docker mínima, para amd64 e arm64, com raiz somente leitura e sem privilégios.
+- CI no GitHub Actions com a verificação completa a cada push no `main`.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
