@@ -1,6 +1,6 @@
 //! Ponto de entrada: lê a configuração, liga os módulos e trata os sinais.
 
-use std::{io, process::ExitCode, time::Duration};
+use std::{fs, io, path::Path, process::ExitCode, time::Duration};
 
 use axum::Router;
 use tokio::{
@@ -49,7 +49,8 @@ fn start(app: Router) -> ExitCode {
         }
     };
     log::set_max_level(config.log_level);
-    match run(&config, app) {
+    log_configuration(&config);
+    match check_root(&config.root).and_then(|()| run(&config, app)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::error("startup_failed")
@@ -58,6 +59,48 @@ fn start(app: Router) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Registra o que ajuda a conferir o acesso. Do token, só se existe.
+fn log_configuration(config: &Config) {
+    let proxies: Vec<_> = config
+        .trusted_proxies
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    log::info("configuration")
+        .field("root", config.root.to_string_lossy())
+        .field("global_token", config.token.is_some())
+        .field("allowed_origins", &config.allowed_origins)
+        .field("trusted_proxies", proxies)
+        .emit();
+}
+
+/// Confere se a pasta montada pode ser lida. Vazia, só gera aviso.
+fn check_root(root: &Path) -> io::Result<()> {
+    let is_empty = || {
+        // Listar exige permissão de leitura; abrir o que há dentro, de acesso.
+        fs::metadata(root.join("."))?;
+        for entry in fs::read_dir(root)? {
+            // Itens iniciados por ponto são ignorados em todo o projeto.
+            if !entry?.file_name().as_encoded_bytes().starts_with(b".") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let empty = is_empty().map_err(|error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!("WLM_ROOT: cannot read {}: {error}", root.display()),
+        )
+    })?;
+    if empty {
+        log::warn("root_empty")
+            .field("path", root.to_string_lossy())
+            .emit();
+    }
+    Ok(())
 }
 
 /// Atende até `SIGTERM` ou `SIGINT`.
@@ -109,9 +152,9 @@ async fn serve(config: &Config, app: Router) -> io::Result<()> {
 }
 
 fn healthcheck() -> ExitCode {
-    let result = Config::from_env()
+    let result = Config::listen_from_env()
         .map_err(|error| error.to_string())
-        .and_then(|config| health::check(config.listen).map_err(|error| error.to_string()));
+        .and_then(|listen| health::check(listen).map_err(|error| error.to_string()));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -127,6 +170,7 @@ mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{SocketAddr, TcpStream},
+        os::unix::fs::PermissionsExt,
         process::{Child, ChildStdout, Command, Stdio},
         time::Instant,
     };
@@ -134,6 +178,7 @@ mod tests {
     use axum::{body::Body, routing::post};
     use rustix::process::{Pid, Signal, kill_process};
     use serde_json::Value;
+    use tempfile::TempDir;
 
     const CHILD: &str = "WLM_TEST_CHILD";
     const LIMIT: Duration = Duration::from_secs(5);
@@ -159,20 +204,40 @@ mod tests {
     struct Server {
         process: Child,
         output: BufReader<ChildStdout>,
+        _root: TempDir,
     }
 
     impl Server {
         fn start(listen: &str) -> Self {
-            let mut process = Command::new(std::env::current_exe().unwrap())
+            Self::start_with(&[("WLM_LISTEN", listen)])
+        }
+
+        /// Inicia só com as variáveis `WLM_*` informadas, em uma pasta vazia.
+        fn start_with(variables: &[(&str, &str)]) -> Self {
+            let root = TempDir::new().unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            // Só as do servidor: a medição de cobertura depende das demais.
+            for (name, _) in std::env::vars_os() {
+                let text = name.to_string_lossy();
+                if text.starts_with("WLM_") || text == "TRUSTED_PROXIES" {
+                    command.env_remove(&name);
+                }
+            }
+            let mut process = command
                 .args(["--exact", "tests::child_server", "--nocapture"])
                 .env(CHILD, "1")
-                .env("WLM_LISTEN", listen)
-                .env_remove("WLM_LOG_LEVEL")
+                .env("WLM_ROOT", root.path())
+                .env("WLM_LISTEN", "127.0.0.1:0")
+                .envs(variables.iter().copied())
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
             let output = BufReader::new(process.stdout.take().unwrap());
-            Self { process, output }
+            Self {
+                process,
+                output,
+                _root: root,
+            }
         }
 
         /// Lê a saída até o evento pedido.
@@ -273,6 +338,56 @@ mod tests {
             "WLM_LISTEN"
         );
         assert_eq!(server.exit_code(), Some(1));
+    }
+
+    #[test]
+    fn startup_logs_the_effective_proxies_and_warns_about_the_empty_root() {
+        let mut server = Server::start_with(&[
+            ("TRUSTED_PROXIES", "172.30.0.2, 10.1.0.0/16"),
+            ("WLM_TOKEN", "s3cret"),
+        ]);
+        let event = server.wait_event("configuration");
+        assert_eq!(
+            event["trusted_proxies"],
+            serde_json::json!(["172.30.0.2/32", "10.1.0.0/16"])
+        );
+        assert_eq!(event["global_token"], true);
+        assert!(!event.to_string().contains("s3cret"));
+        assert_eq!(server.wait_event("root_empty")["level"], "warn");
+        health::check(server.wait_address()).unwrap();
+    }
+
+    #[test]
+    fn missing_root_stops_the_startup_and_cites_the_path() {
+        let mut server = Server::start_with(&[("WLM_ROOT", "/nonexistent/mcp")]);
+        let event = server.wait_event("startup_failed");
+        assert!(
+            event["error"]
+                .as_str()
+                .unwrap()
+                .contains("/nonexistent/mcp")
+        );
+        assert_eq!(server.exit_code(), Some(1));
+    }
+
+    #[test]
+    fn root_must_be_a_readable_folder() {
+        let root = TempDir::new().unwrap();
+        assert!(check_root(root.path()).is_ok());
+        let file = root.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert!(check_root(root.path()).is_ok());
+        assert!(check_root(&file).is_err());
+
+        // O usuário root lê mesmo sem permissão.
+        if !rustix::process::geteuid().is_root() {
+            for mode in [0o000, 0o300, 0o400] {
+                fs::set_permissions(root.path(), fs::Permissions::from_mode(mode)).unwrap();
+                let error = check_root(root.path()).unwrap_err().to_string();
+                assert!(error.contains(root.path().to_str().unwrap()), "{error}");
+            }
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]
