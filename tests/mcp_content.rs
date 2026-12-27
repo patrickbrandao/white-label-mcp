@@ -234,7 +234,9 @@ async fn resource_descriptions_come_from_the_file(mode: Mode) {
     for mut client in Client::every(&server.mcp()).await {
         let list = client.list("resources").await;
         assert_eq!(list.len(), 2, "{list:?}");
-        assert_eq!(list[1]["title"], "Setup manual");
+        // `title` só existe a partir de 2025-06-18.
+        let title = (client.version() >= "2025-06-18").then_some("Setup manual");
+        assert_eq!(list[1]["title"].as_str(), title);
         assert_eq!(list[1]["description"], "Step by step");
         assert_eq!(list[0]["mimeType"], "application/json");
         let content = client.read(&uri("data.zzz")).await.unwrap();
