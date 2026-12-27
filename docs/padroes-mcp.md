@@ -35,3 +35,4 @@ Mantido pelo papel `monitor-mcp`. Registra as fontes oficiais e o que foi visto 
 |---|---|
 | 2026-12-27 | Leitura inicial, feita ao escrever as specs |
 | 2026-12-27 | Início da fase 1: as 14 fontes abriram; nenhuma mudança em relação à situação registrada |
+| 2026-12-27 | Início da fase 3, segunda leitura de acompanhamento do dia: as 14 fontes abriram; nenhuma mudança em relação à situação registrada. Lidas também as páginas de tools das cinco versões atendidas |

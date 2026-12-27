@@ -35,13 +35,13 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 ### Descoberta
 - RF-01: as tools do arquivo central e as da pasta `tools/` se somam. Para o mesmo nome, vale o arquivo de `tools/`, mesmo inválido, com aviso no log.
 - RF-02: o nome da tool e o de cada parâmetro casam com `^[A-Za-z0-9_-]{1,64}$`. `{{nome}}` se escreve sem espaços; com espaços, é texto comum. Uma tool tem até 256 parâmetros. Tipos aceitos em `params`: `string`, `integer`, `number`, `boolean` e lista desses tipos. Uma lista se declara com `type: array` e `items: <tipo>`; nela, `pattern`, `minimum`, `maximum` e `allowLeadingDash` valem para cada item. Campo desconhecido na declaração torna a tool inválida.
-- RF-03: `params` é publicado ao cliente como JSON Schema em `inputSchema`.
+- RF-03: `params` é publicado ao cliente como JSON Schema em `inputSchema`, sempre com `type: object`, a lista `required` na raiz e `additionalProperties: false`.
 
 ### Montagem do comando
 - RF-04: o processo é criado sem shell. Cada elemento de `command` é um argumento, e o valor de um parâmetro nunca se divide em dois.
 - RF-05: um parâmetro do tipo lista, sozinho em um elemento, vira um argumento por item. Dentro de um elemento maior, é inválido.
 - RF-06: elemento com parâmetro opcional não informado e sem `default` é omitido.
-- RF-07: os valores são validados contra `params` antes de criar o processo. Parâmetro desconhecido é erro. O erro de validação volta como resultado da tool, com `isError: true`, para que o agente possa corrigir a chamada.
+- RF-07: os valores são validados contra `params` antes de criar o processo. Parâmetro desconhecido é erro. O erro de validação volta como resultado da tool, com `isError: true`, para que o agente possa corrigir a chamada. Tool desconhecida e `arguments` que não seja objeto são erros do protocolo, com `-32602`.
 - RF-08: texto iniciado por `-` é recusado, para não virar opção do comando, salvo com `allowLeadingDash: true` no parâmetro.
 - RF-09: o primeiro elemento de `command` é fixo, sem parâmetros. Se começar com `./`, é relativo à raiz do servidor MCP.
 - RF-10: o diretório de trabalho é a raiz do servidor MCP; a entrada padrão fica fechada.
@@ -55,6 +55,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 ### Limites
 - RF-15: ao vencer o tempo limite, o grupo de processos inteiro recebe `SIGTERM` e, após 2 s, `SIGKILL`. O resultado é erro de tempo esgotado. O campo `timeout` da tool vale sobre o do servidor, e este sobre `WLM_TOOL_TIMEOUT`.
 - RF-16: a saída somada é cortada no limite e o resultado informa o corte. O processo segue até terminar ou vencer o tempo.
+- A especificação MCP manda limitar a taxa de chamadas, sem definir como. Aqui, o limite é a simultaneidade por IP e no container, com fila limitada.
 - RF-17: cada IP de cliente executa até `WLM_TOOL_MAX_PER_IP` tools ao mesmo tempo, e o container, até `WLM_TOOL_MAX_TOTAL`.
 - RF-18: chamadas acima desses limites esperam em fila por ordem de chegada, por até o tempo limite da tool. A fila comporta 100 chamadas no container; além disso, a resposta é erro imediato.
 
