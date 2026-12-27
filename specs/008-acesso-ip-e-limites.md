@@ -54,12 +54,12 @@ Quando clientes reais chegam de rede privada, VPN ou CGNAT, `TRUSTED_PROXIES` de
 O limite de tools simultâneas por IP está em [006](006-execucao-de-tools.md). Clientes atrás do mesmo endereço público dividem esse limite. Em IPv6, o cliente é o bloco /64; quem controla um bloco maior obtém vários limites.
 
 ## Critérios de aceite
-- [ ] As quatro linhas da tabela de tokens têm teste, com token certo, errado e ausente.
-- [ ] Segredo inexistente resulta em 503, nunca em acesso aberto.
-- [ ] Com o proxy em `172.18.0.5` e `X-Forwarded-For: 6.6.6.6, 45.80.10.20`, o cliente é `45.80.10.20`.
-- [ ] Com conexão direta de `45.80.10.20` e `X-Forwarded-For: 6.6.6.6`, o cliente é `45.80.10.20`.
-- [ ] Com `TRUSTED_PROXIES=172.30.0.2/32`, cabeçalhos vindos de `172.18.0.5` são ignorados.
-- [ ] `TRUSTED_PROXIES=10.0.0.0/33` impede a inicialização e a mensagem cita o valor.
+- [x] As quatro linhas da tabela de tokens têm teste, com token certo, errado e ausente. Evidência: `token_table` e `either_token_is_enough`.
+- [x] Segredo inexistente resulta em 503, nunca em acesso aberto. Evidência: `missing_secret_makes_the_server_unavailable`.
+- [x] Com o proxy em `172.18.0.5` e `X-Forwarded-For: 6.6.6.6, 45.80.10.20`, o cliente é `45.80.10.20`. Evidência: testes de `src/access/client_ip.rs`.
+- [x] Com conexão direta de `45.80.10.20` e `X-Forwarded-For: 6.6.6.6`, o cliente é `45.80.10.20`. Evidência: testes de `src/access/client_ip.rs`.
+- [x] Com `TRUSTED_PROXIES=172.30.0.2/32`, cabeçalhos vindos de `172.18.0.5` são ignorados. Evidência: `untrusted_peer_headers_are_ignored`.
+- [x] `TRUSTED_PROXIES=10.0.0.0/33` impede a inicialização e a mensagem cita o valor. Evidência: `invalid_proxy_is_cited`.
 
 ## Fora de escopo
 OAuth, usuários, papéis, permissão por tool, TLS no próprio servidor e bloqueio por excesso de tentativas.

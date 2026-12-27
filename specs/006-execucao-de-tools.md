@@ -53,12 +53,12 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - RF-14: o processo do servidor impede que tools leiam seu ambiente por `/proc`, desligando o atributo `dumpable` no Linux logo ao iniciar. Se não conseguir, encerra com erro. Isso inclui o subcomando `healthcheck`; como há um instante entre o início do processo e a proteção, o binário da imagem tem permissão 0711, que permite executar e impede a leitura desse instante por outro processo do mesmo usuário. A verificação de saúde não pode ser trocada por um comando de shell, que deixaria os tokens legíveis enquanto durasse. O binário precisa ser o PID 1 do container: um init como o do Docker manteria os tokens legíveis no próprio ambiente.
 
 ### Limites
-- RF-15: ao vencer o tempo limite, o grupo de processos inteiro recebe `SIGTERM` e, após 2 s, `SIGKILL`. O resultado é erro de tempo esgotado, com o texto `timed out`. Se o processo principal sair e um filho mantiver a saída aberta, a chamada termina no máximo no tempo limite. Processos deixados em segundo plano são encerrados quando a tool termina, mesmo que tenham saído do grupo com `setsid`. A resposta de tempo esgotado sai na hora, com a saída parcial, e a vaga da tool só é devolvida quando os processos terminam. Isso inclui os que saíram do grupo: cada um continua ligado à tool que o criou, é encerrado no prazo dela e ocupa a vaga dela, mesmo com outras tools em andamento. No Linux, o vínculo é uma marca herdada pelos processos da tool (`RLIMIT_RTTIME`), que resiste a `setsid` e à troca de ambiente. Um órfão sem marca não ocupa vaga e é encerrado em cerca de 1 s. Ao encerrar, o servidor também espera a parada das tools canceladas ou sem conexão. O campo `timeout` da tool vale sobre o do servidor, e este sobre `WLM_TOOL_TIMEOUT`. Processos terminados são recolhidos logo, sem se acumular até o limite de processos do container.
+- RF-15: ao vencer o tempo limite, o grupo de processos inteiro recebe `SIGTERM` e, após 2 s, `SIGKILL`. O resultado é erro de tempo esgotado, com o texto `timed out`. Se o processo principal sair e um filho mantiver a saída aberta, a chamada termina no máximo no tempo limite. Processos deixados em segundo plano são encerrados quando a tool termina, mesmo que tenham saído do grupo com `setsid`. A resposta de tempo esgotado sai na hora, com a saída parcial, e a vaga da tool só é devolvida quando os processos terminam. Isso inclui os que saíram do grupo: cada um continua ligado à tool que o criou, é encerrado no prazo dela e ocupa a vaga dela, mesmo com outras tools em andamento. No Linux, o vínculo é uma marca herdada pelos processos da tool (`RLIMIT_RTTIME`), que resiste a `setsid` e à troca de ambiente. Um órfão sem marca não ocupa vaga e é encerrado em cerca de 1 s. Ao encerrar, o servidor também espera a parada das tools canceladas ou sem conexão. O campo `timeout` da tool vale sobre o do servidor, e este sobre `WLM_TOOL_TIMEOUT`. Processos terminados são recolhidos em cerca de 10 ms, sem se acumular até o limite de processos do container.
 - RF-16: a saída somada é cortada no limite e o resultado informa o corte com o texto `truncated`. O processo segue até terminar ou vencer o tempo.
 - A especificação MCP manda limitar a taxa de chamadas, sem definir como. Aqui, o limite é a simultaneidade por IP e no container, com fila limitada.
 - RF-17: cada IP de cliente executa até `WLM_TOOL_MAX_PER_IP` tools ao mesmo tempo, e o container, até `WLM_TOOL_MAX_TOTAL`. Endereços IPv6 são agrupados por /64.
 - RF-18: chamadas acima desses limites esperam em fila por ordem de chegada, por até o tempo limite da tool. A fila comporta 100 chamadas no container; além disso, a resposta é erro imediato. Fila cheia e espera vencida são resultado da tool, com `isError: true`. As 50 vagas finais só aceitam clientes sem outra chamada em espera, para que um cliente não ocupe a fila inteira.
-- RF-22: no Linux, os processos das tools são os primeiros candidatos quando falta memória (`oom_score_adj` em 1000), para que o servidor continue no ar.
+- RF-22: no Linux, os processos das tools são os primeiros candidatos quando falta memória (`oom_score_adj` em 1000), para que o servidor continue no ar. Um filho criado no instante da partida pode levar até cerca de 1 s para receber o valor.
 
 ### Resultado
 - RF-19: saída com código 0 devolve a saída padrão como texto.
@@ -66,6 +66,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - RF-21: bytes que não são UTF-8 são substituídos, sem falhar a chamada.
 
 ## Riscos conhecidos
+- Uma tool que mantém muitos processos vivos ainda pode esgotar o limite de processos do container e fazer falhar as demais.
 - Com 32 MB e uma centena de tools de vários processos, o servidor sobrevive, mas pode ficar dezenas de segundos sem responder. O padrão do compose, 256 MB, evita isso.
 - No Docker Desktop para macOS, a pasta compartilhada pode entregar dados antigos por instantes após uma troca de arquivo.
 - As tools rodam com o usuário do servidor: uma delas pode encerrá-lo com `kill`. Quem escreve as tools é o dono do container.
@@ -77,11 +78,11 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - Com `file`, o arquivo do token também é legível pela tool. A forma mais protegida é `env`.
 
 ## Critérios de aceite
-- [ ] Parâmetros com `;`, `$()`, aspas, espaços e quebras de linha chegam intactos como um único argumento.
-- [ ] Um processo que cria filhos é encerrado por completo no tempo limite.
-- [ ] Nenhuma combinação de `env` expõe um token, nem a leitura de todo `/proc/*/environ` do container, testada na imagem com o compose de exemplo.
-- [ ] A 31ª chamada simultânea do mesmo IP espera; a de outro IP executa.
-- [ ] Saída acima do limite volta cortada e sinalizada.
+- [x] Parâmetros com `;`, `$()`, aspas, espaços e quebras de linha chegam intactos como um único argumento. Evidência: `text_arrives_intact_as_one_argument`.
+- [x] Um processo que cria filhos é encerrado por completo no tempo limite. Evidência: `time_limit_ends_the_whole_group`.
+- [x] Nenhuma combinação de `env` expõe um token, nem a leitura de todo `/proc/*/environ` do container, testada na imagem com o compose de exemplo. Evidência: `tests/tools_secrets.rs`, `tests/tools_environment.rs` e a busca de tokens de `scripts/test-image.sh`, nas duas plataformas.
+- [x] A 31ª chamada simultânea do mesmo IP espera; a de outro IP executa. Evidência: `thirty_calls_of_one_address_run_by_default`.
+- [x] Saída acima do limite volta cortada e sinalizada. Evidência: `output_is_cut_at_the_limit`.
 
 ## Fora de escopo
 Tools via HTTP, execução em outro container, sessões interativas e saída parcial durante a execução.

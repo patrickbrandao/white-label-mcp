@@ -60,10 +60,10 @@ Uma skill é uma pasta em `skills/` com `SKILL.md`, no formato Agent Skills.
 - RF-19: elas não criam processos nem contam nos limites de execução. A saída respeita o limite de tamanho de tools.
 
 ## Critérios de aceite
-- [ ] O digest de cada arquivo confere com o conteúdo devolvido por `resources/read`.
-- [ ] Listar skills não deixa o conteúdo dos arquivos auxiliares no cache.
-- [ ] Tentativas de sair de `resources/` e `skills/` falham, inclusive com codificação de URL e links simbólicos.
-- [ ] Um cliente sem a extensão lista e lê uma skill pelas tools automáticas.
+- [x] O digest de cada arquivo confere com o conteúdo devolvido por `resources/read`. Evidência: `digests_match_the_content`.
+- [x] Listar skills não deixa o conteúdo dos arquivos auxiliares no cache. Evidência: teste de cache em `tests/mcp_skills.rs`.
+- [x] Tentativas de sair de `resources/` e `skills/` falham, inclusive com codificação de URL e links simbólicos. Evidência: `paths_outside_the_folder_do_not_exist`, `paths_outside_the_skill_do_not_exist` e `symbolic_links_stay_inside_the_folder`.
+- [x] Um cliente sem a extensão lista e lê uma skill pelas tools automáticas. Evidência: `clients_without_the_extension_use_the_tools`.
 
 ## Fora de escopo
 Prompts com várias mensagens ou imagens, modelos de URI e `resources/directory/read`.
