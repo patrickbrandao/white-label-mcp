@@ -13,8 +13,9 @@
 #        as escolhidas, e o resumo diz que foi parcial: é como o CI as divide
 #        entre máquinas. `--list` mostra os nomes.
 #
-# Os arquivos de teste rodam em paralelo, cada um em um `cargo test`, depois de
-# compilados todos juntos. No `full`, dependências, imagens e conformidade também
+# Os arquivos de teste são compilados todos juntos e rodam em paralelo, cada um
+# direto do seu executável: no macOS, `cargo test` recria o binário do servidor,
+# que os outros estão usando. No `full`, dependências, imagens e conformidade também
 # rodam juntas: não disputam a trava de target/. A cobertura tem os testes com
 # prazo, e a carga mede o servidor; por isso rodam sozinhas.
 #
@@ -294,6 +295,30 @@ PASSED=0
 FAILURES=0
 IGNORED=0
 
+# build_tests <opções do cargo>...
+# Compila sem rodar e anota o tipo, o nome e o caminho de cada executável de
+# teste em $WORK/executables. Os erros de compilação saem como de costume.
+build_tests() {
+  local status
+  cargo test --locked --no-run --message-format=json-render-diagnostics "$@" >"$WORK/build.json"
+  status=$?
+  # O `"test":true` do perfil deixa de fora o próprio binário do servidor.
+  sed -n 's/^{"reason":"compiler-artifact",.*"target":{"kind":\["\([a-z]*\)"\],.*"name":"\([^"]*\)","src_path":.*"test":true},"features":.*"executable":"\([^"]*\)".*/\1 \2 \3/p' \
+    "$WORK/build.json" >"$WORK/executables"
+  return "$status"
+}
+
+# Executáveis de uma parte, um por linha.
+test_executables() {
+  local kind name path
+  while read -r kind name path; do
+    case "$1:$kind" in
+      lib:lib | bins:bin) echo "$path" ;;
+      *:test) [ "$1" != "$name" ] || echo "$path" ;;
+    esac
+  done <"$WORK/executables"
+}
+
 # Opções do cargo que escolhem uma parte.
 part_options() {
   case "$1" in
@@ -303,7 +328,7 @@ part_options() {
 }
 
 start_test() {
-  local arguments=()
+  local arguments=() executables executable status=0
   if [ "${#FILTER[@]}" -gt 0 ]; then
     arguments=("${FILTER[@]}")
   elif [ "$1" = lib ] && [ "${#LIB_ARGUMENTS[@]}" -gt 0 ]; then
@@ -313,8 +338,21 @@ start_test() {
   fi
   # shellcheck source=/dev/null
   [ -z "$COVERAGE" ] || . "$WORK/coverage.env"
-  # shellcheck disable=SC2046 # as opções são separadas por espaços
-  cargo test --locked $(part_options "$1") -- ${arguments[@]+"${arguments[@]}"}
+  # Os exemplos da documentação não têm executável; o cargo não recria o binário
+  # do servidor ao rodá-los.
+  if [ "$1" = doc ]; then
+    cargo test --locked --doc -- ${arguments[@]+"${arguments[@]}"}
+    return
+  fi
+  executables=$(test_executables "$1")
+  if [ -z "$executables" ]; then
+    fail "$1 não compilou; o erro está na etapa de compilação"
+    return
+  fi
+  while IFS= read -r executable; do
+    "$executable" ${arguments[@]+"${arguments[@]}"} </dev/null || status=$?
+  done <<<"$executables"
+  return "$status"
 }
 
 finish_test() {
@@ -379,7 +417,7 @@ step_compile() {
   # compilar: refazer o binário do servidor com testes em execução os derrubaria.
   # É o que `--no-fail-fast` faz ao compilar.
   [ "$LEVEL" = full ] || options+=(--no-fail-fast)
-  cargo test --locked --no-run "${options[@]}" && return
+  build_tests "${options[@]}" && return
   BROKEN=yes
   return 1
 }
@@ -387,9 +425,10 @@ step_compile() {
 # Escolhe os testes de unidade dos módulos alterados. Vão junto os da raiz
 # (`tests::`), que conferem as dependências entre módulos.
 select_unit_tests() {
-  local list name module
-  # Se não compilar, a própria parte `lib` falha e mostra o erro.
-  list=$(cargo test --locked --lib -- --list 2>/dev/null) || return 0
+  local executable list name module
+  # Se não compilou, a própria parte `lib` falha.
+  executable=$(test_executables lib)
+  [ -n "$executable" ] && list=$("$executable" --list) || return 0
   LIB_ARGUMENTS=(--exact)
   while IFS= read -r name; do
     case "$name" in *": test") name=${name%: test} ;; *) continue ;; esac
@@ -436,7 +475,7 @@ step_coverage() {
   CARGO_TARGET_DIR=$target cargo llvm-cov show-env --sh >"$WORK/coverage.env" || return
   printf 'export CARGO_TARGET_DIR=%q\n' "$target" >>"$WORK/coverage.env"
   with_coverage cargo llvm-cov clean --workspace || return
-  with_coverage cargo test --locked --no-run --tests || return
+  with_coverage build_tests --tests || return
   for part in "${PARTS[@]}"; do [ "$part" = doc ] || parts+=("$part"); done
   COVERAGE=yes
   run_tests "${parts[@]}"

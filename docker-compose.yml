@@ -38,9 +38,12 @@ services:
     # quantidade de arquivos e pastas: cada um ocupa até 1,5 KB além do conteúdo,
     # mesmo vazio. É um a cada 4 KB do tamanho padrão, o mínimo que um arquivo
     # com conteúdo ocupa; por isso, nesse tamanho, só arquivos vazios o atingem.
+    # /dev/shm existe em todo container, com 64 MB e sem teto de arquivos; o
+    # multiprocessing do Python o usa.
     tmpfs:
       - /tmp:size=${WLM_TMP_SIZE:-64m},nr_inodes=16384,mode=1777
       - /run:size=${WLM_RUN_SIZE:-16m},nr_inodes=4096,mode=1777
+      - /dev/shm:size=16m,nr_inodes=4096,mode=1777
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true

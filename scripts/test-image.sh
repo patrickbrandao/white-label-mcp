@@ -164,7 +164,7 @@ tr "\0" " " < /proc/1/cmdline | grep -q "/usr/local/bin/white-label-mcp *$" ||
 for path in / /data; do
   case ",$(options $path)," in *,ro,*) ;; *) fail "$path aceita escrita" ;; esac
 done
-for path in /tmp /run; do
+for path in /tmp /run /dev/shm; do
   echo ok > $path/wlm-test && rm $path/wlm-test || fail "$path não aceita escrita"
 done
 [ -r /data/INSTRUCTIONS.md ] || fail "o conteúdo montado não é legível"
@@ -176,6 +176,16 @@ bash -c "echo {} | jq -e . > /dev/null" && curl --version > /dev/null || fail "b
 if [ "$1" = full ]; then
   python3 -c "import json, sqlite3, ssl" || fail "python3 não roda"
   node -e "require(\"node:crypto\")" || fail "node não roda"
+  # Os semáforos e a memória compartilhada do Python ficam em /dev/shm.
+  python3 -c "
+from multiprocessing import Pool, shared_memory
+memory = shared_memory.SharedMemory(create=True, size=8 << 20)
+memory.buf[-1] = 1
+memory.close()
+memory.unlink()
+with Pool(4) as pool:
+    assert pool.map(abs, range(-100, 0)) == list(range(100, 0, -1))
+" || fail "o multiprocessing do Python não funciona"
   if python3 -c "import pip" 2> /dev/null; then fail "o módulo pip está na imagem"; fi
 else
   for command in python3 node; do
@@ -220,15 +230,15 @@ params:
 END
   done
 
-  # Enche /tmp e /run, primeiro com dados e depois com arquivos vazios, que só
+  # Enche /tmp, /run e /dev/shm, primeiro com dados e depois com arquivos vazios, que só
   # ocupam memória do kernel, e deixa tudo lá. Sem os tetos do compose, a memória
   # do container acaba.
   cat > "$data/bin/fill.sh" <<'END'
-for path in /tmp /run; do
+for path in /tmp /run /dev/shm; do
   mkdir "$path/wlm-fill"
   dd if=/dev/zero of="$path/wlm-fill/data" bs=1M 2>&1 | grep -o "No space left on device" | sed "s|^|$path: |"
 done
-for path in /tmp /run; do
+for path in /tmp /run /dev/shm; do
   for ((count = 0; count < 400000; count++)); do
     : 2> /dev/null > "$path/wlm-fill/$count" || break
   done
@@ -354,8 +364,8 @@ test_full_disk() {
   local address=$1 container=$2 answer state path
   answer=$(call_tool "$address" fill "{}") || answer="sem resposta"
   state=$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$container")
-  equal "container (ativo, sem memória, reinícios) após encher /tmp e /run" "$state" "true false 0"
-  for path in /tmp /run; do
+  equal "container (ativo, sem memória, reinícios) após encher as pastas temporárias" "$state" "true false 0"
+  for path in /tmp /run /dev/shm; do
     case "$answer" in
       *"$path: No space left on device"*) ;;
       *) fail "$path não tem tamanho máximo; resposta: $answer" ;;
@@ -369,9 +379,9 @@ test_full_disk() {
   # Os arquivos continuam lá, como os que uma tool esquece.
   answer=$(call_tool "$address" bash '{"text":"cheio"}')
   expect_text bash "$answer" "bash:cheio"
-  compose exec -T "$SERVICE" sh -c 'white-label-mcp healthcheck && rm -r /tmp/wlm-fill /run/wlm-fill' ||
-    fail "healthcheck reprovado com /tmp e /run cheios"
-  echo "/tmp e /run cheios de dados e de arquivos: ok"
+  compose exec -T "$SERVICE" sh -c 'white-label-mcp healthcheck && rm -r /tmp/wlm-fill /run/wlm-fill /dev/shm/wlm-fill' ||
+    fail "healthcheck reprovado com as pastas temporárias cheias"
+  echo "/tmp, /run e /dev/shm cheios de dados e de arquivos: ok"
 }
 
 # A imagem que um usuário monta com FROM (specs/009, RF-08) roda uma tool com o
