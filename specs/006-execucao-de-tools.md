@@ -34,7 +34,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 
 ### Descoberta
 - RF-01: as tools do arquivo central e as da pasta `tools/` se somam. Para o mesmo nome, vale o arquivo de `tools/`, com aviso no log.
-- RF-02: o nome casa com `^[A-Za-z0-9_-]{1,64}$`. Tipos aceitos em `params`: `string`, `integer`, `number`, `boolean` e lista desses tipos. Uma lista se declara com `type: array` e `items: <tipo>`; nela, `pattern`, `minimum`, `maximum` e `allowLeadingDash` valem para cada item. Campo desconhecido na declaração torna a tool inválida.
+- RF-02: o nome da tool e o de cada parâmetro casam com `^[A-Za-z0-9_-]{1,64}$`. `{{nome}}` se escreve sem espaços; com espaços, é texto comum. Tipos aceitos em `params`: `string`, `integer`, `number`, `boolean` e lista desses tipos. Uma lista se declara com `type: array` e `items: <tipo>`; nela, `pattern`, `minimum`, `maximum` e `allowLeadingDash` valem para cada item. Campo desconhecido na declaração torna a tool inválida.
 - RF-03: `params` é publicado ao cliente como JSON Schema em `inputSchema`.
 
 ### Montagem do comando
@@ -49,7 +49,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 ### Ambiente e segredos
 - RF-11: por padrão, a tool não recebe variáveis do container. `env: all` herda todas, e uma lista herda só as citadas.
 - RF-12: um `PATH` fixo está sempre presente, para que os comandos sejam encontrados.
-- RF-13: tokens nunca são repassados. `WLM_TOKEN`, `WLM_TOKEN_FILE` e toda variável citada em `token.env` são removidas, mesmo com `env: all` ou se listadas.
+- RF-13: tokens nunca são repassados. `WLM_TOKEN`, `WLM_TOKEN_FILE` e toda variável citada em `token.env` são removidas, mesmo com `env: all` ou se listadas. No modo vários, valem as variáveis citadas por qualquer servidor MCP do container; se o arquivo de algum deles não puder ser lido, a tool que herda variáveis falha, para não expor um token alheio.
 - RF-14: o processo do servidor impede que tools leiam seu ambiente por `/proc`, desligando o atributo `dumpable` no Linux logo ao iniciar. Isso inclui o subcomando `healthcheck`. O binário precisa ser o PID 1 do container: um init como o do Docker manteria os tokens legíveis no próprio ambiente.
 
 ### Limites

@@ -23,11 +23,13 @@ Revise o texto a seguir: {{texto}}
 - RF-02: o corpo vira uma mensagem de texto do papel `user`.
 - RF-03: `{{argumento}}` é trocado pelo valor informado, uma única vez; o valor não é interpretado de novo.
 - RF-04: argumento obrigatório ausente é erro. Argumento opcional ausente vira texto vazio.
+- RF-21: o nome de um argumento casa com `^[A-Za-z0-9_-]{1,64}$`. `{{nome}}` se escreve sem espaços; com espaços, é texto comum.
 - RF-05: `{{nome}}` no corpo sem argumento declarado torna o prompt inválido.
 
 ## Resources
 - RF-06: todo arquivo em `resources/`, inclusive em subpastas, é publicado com URI `wlm://resources/<caminho>`, com os caracteres especiais codificados.
 - RF-07: o tipo vem da extensão; sem extensão conhecida, `text/plain` para UTF-8 válido e `application/octet-stream` nos demais.
+- RF-22: `resources/list` segue a ordem da URI e omite `mimeType` quando ele só pode ser conhecido lendo o arquivo.
 - RF-08: conteúdo UTF-8 é devolvido em `text`; o restante, em `blob` Base64.
 - RF-09: `resources.json/yaml` acrescenta título, descrição e tipo por caminho. Caminho inexistente gera aviso.
 

@@ -45,7 +45,7 @@ Pasta inexistente responde 404.
 - RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`), com `data.supported` (versões atendidas) e `data.requested` (versão pedida).
 - RF-09: método desconhecido: 404 com `-32601`.
 - RF-10: resultados trazem `resultType: "complete"`. Os que a especificação define como armazenáveis trazem `ttlMs` igual ao intervalo de atualização e `cacheScope: "private"`. Com `WLM_REFRESH_MODE=off`, `ttlMs` usa 30 s. Todo resultado traz a identidade do servidor no `_meta`, em `serverInfo`, com a chave definida pela especificação.
-- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão. A primeira mensagem é `notifications/subscriptions/acknowledged`, e todo aviso traz `io.modelcontextprotocol/subscriptionId` no `_meta`. Quando o servidor encerra a assinatura, envia a resposta final da requisição.
+- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão. A primeira mensagem é `notifications/subscriptions/acknowledged`, e todo aviso traz `io.modelcontextprotocol/subscriptionId` no `_meta`. Cada assinatura aceita até 256 URIs de resources; acima disso, `-32602`. Quando o servidor encerra a assinatura, envia a resposta final da requisição.
 - RF-12: fechar a conexão de uma chamada cancela a tool em execução.
 
 ### Versões com `initialize`
