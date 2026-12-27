@@ -99,7 +99,7 @@ pub fn prepare(command: &Command, arguments: &str) -> Result<Texts, String> {
     };
     let mut texts = Texts::default();
     for template in &command.arguments {
-        push_element(&mut texts, template, &value_of)?;
+        push_element(&mut texts, params, template, &value_of)?;
     }
     Ok(texts)
 }
@@ -107,6 +107,7 @@ pub fn prepare(command: &Command, arguments: &str) -> Result<Texts, String> {
 /// Um elemento de `command`: nenhum, um ou, com uma lista, vários argumentos.
 fn push_element<'v>(
     texts: &mut Texts,
+    params: &[Param],
     template: &Template,
     value_of: &impl Fn(&str) -> Option<&'v Given>,
 ) -> Result<(), String> {
@@ -130,6 +131,22 @@ fn push_element<'v>(
                 }
             },
         });
+    }
+    // O valor do primeiro parâmetro já foi conferido. Se for vazio, o começo do
+    // argumento é o que vem depois, e pode virar uma opção (RF-08).
+    if let Some(Piece::Param(name)) = template.pieces().next()
+        && pieces[0].is_empty()
+        && pieces
+            .iter()
+            .find(|it| !it.is_empty())
+            .is_some_and(|it| it.starts_with('-'))
+        && !params
+            .iter()
+            .any(|it| *it.name == *name && it.allow_leading_dash)
+    {
+        return Err(format!(
+            "{name}: must not be empty, because the argument would start with a dash"
+        ));
     }
     texts.push(pieces)
 }
@@ -418,6 +435,41 @@ mod tests {
         let tool = "command: [x, '{{a}}']\nparams: {a: {type: array, items: string, \
                     allowLeadingDash: true}}";
         assert_eq!(build(tool, r#"{"a":["-n","b"]}"#).unwrap(), ["-n", "b"]);
+    }
+
+    #[test]
+    fn an_empty_text_does_not_let_a_dash_lead() {
+        let tool = |elements: &str, dash: bool| {
+            format!(
+                "command: [x, {elements}]\nparams:\n  \
+                 a: {{type: string, default: '', allowLeadingDash: {dash}}}\n  \
+                 b: {{type: string, default: ''}}\n  c: {{type: integer, default: -5}}"
+            )
+        };
+        let refusal = "a: must not be empty, because the argument would start with a dash";
+        for (elements, arguments) in [
+            ("'{{a}}-{{b}}'", r#"{"a":"","b":"rf"}"#),
+            // O valor padrão também conta.
+            ("'{{a}}-{{b}}'", "{}"),
+            ("'{{a}}{{b}}-x'", "{}"),
+            ("'{{a}}{{c}}'", "{}"),
+        ] {
+            let result = build(&tool(elements, false), arguments);
+            assert_eq!(result, Err(refusal.to_owned()), "{elements} {arguments}");
+            // Com a permissão, o começo já é escolha do agente.
+            let result = build(&tool(elements, true), arguments).unwrap();
+            assert!(result[0].starts_with('-'), "{result:?}");
+        }
+        for (elements, arguments, expected) in [
+            ("'{{a}}-{{b}}'", r#"{"a":"x"}"#, "x-"),
+            ("'{{c}}-{{b}}'", "{}", "-5-"),
+            // O começo é de quem declarou a tool.
+            ("'-{{a}}{{b}}'", "{}", "-"),
+            ("'{{a}}{{b}}'", "{}", ""),
+        ] {
+            let result = build(&tool(elements, false), arguments);
+            assert_eq!(result.unwrap(), [expected], "{elements} {arguments}");
+        }
     }
 
     #[test]

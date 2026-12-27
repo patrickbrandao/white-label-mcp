@@ -3,7 +3,9 @@
 
 use std::{collections::HashSet, fs, io::Read};
 
-use rustix::process::{Pid, RawPid};
+use rustix::process::{Pid, RawPid, getpid};
+
+use super::mark;
 
 /// Identidade de um processo: o número pode ser reaproveitado, mas não com o
 /// mesmo início.
@@ -20,13 +22,18 @@ pub struct Process {
     pub group: RawPid,
     /// Falso para o que já terminou e espera ser recolhido.
     pub is_alive: bool,
+    /// Tool que o criou. Só para os filhos deste processo, entre os quais estão
+    /// os que perderam o pai.
+    pub tool: Option<u64>,
 }
 
-/// Retrato de todos os processos. Bloqueia a thread: um arquivo por processo.
+/// Retrato de todos os processos. Bloqueia a thread: um arquivo por processo e
+/// mais um por filho.
 pub fn processes() -> Option<Vec<Process>> {
     if !cfg!(target_os = "linux") {
         return None;
     }
+    let own = getpid();
     let mut stat = Vec::new();
     let mut processes = Vec::new();
     for entry in fs::read_dir("/proc").ok()? {
@@ -39,8 +46,12 @@ pub fn processes() -> Option<Vec<Process>> {
         // Um processo pode sumir entre a listagem e a leitura.
         let read = fs::File::open(path.join("stat")).and_then(|mut it| it.read_to_end(&mut stat));
         if read.is_ok()
-            && let Some(process) = parse(&stat)
+            && let Some(mut process) = parse(&stat)
         {
+            if process.parent == own.as_raw_pid() && process.is_alive {
+                let limits = fs::read_to_string(path.join("limits"));
+                process.tool = limits.ok().and_then(|it| mark::parse(&it, own));
+            }
             processes.push(process);
         }
     }
@@ -67,6 +78,7 @@ fn parse(stat: &[u8]) -> Option<Process> {
         parent,
         group,
         is_alive: !matches!(state, "Z" | "X"),
+        tool: None,
     })
 }
 

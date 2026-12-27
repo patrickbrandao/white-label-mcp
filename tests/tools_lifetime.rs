@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    Mode, Server,
+    Content, Mode, Server,
     mcp::{Client, Session, Sse, message, notification},
     tools::{self, Hold, KILL_LIMIT, Mark, fail, hang_up, no_children, output, script, send},
 };
@@ -78,9 +78,7 @@ async fn time_limit_ends_the_whole_group(mode: Mode) {
                     let elapsed = started.elapsed();
                     assert!(elapsed >= Duration::from_millis(500), "{elapsed:?}");
                     assert!(elapsed < KILL_LIMIT, "{elapsed:?}");
-                    let text = text.to_lowercase();
-                    let words = ["timed out", "timeout", "time limit"];
-                    assert!(words.iter().any(|it| text.contains(it)), "{text}");
+                    assert!(text.contains("timed out"), "{text}");
                     mark.vanish(KILL_LIMIT).await;
                 }
             })
@@ -91,14 +89,58 @@ async fn time_limit_ends_the_whole_group(mode: Mode) {
     assert_free(&server).await;
 }
 
+/// Tempos limite em segundos, para os testes em que a tool precisa fazer algo
+/// antes de ele vencer. Em uma máquina ocupada, o primeiro pode não bastar; a
+/// tentativa então não prova nada, e a seguinte dá mais tempo.
+const TRIES: [u64; 3] = [1, 3, 9];
+
+/// A tool `sh`, também com o nome `sh-<segundos>` e cada um dos [`TRIES`].
+fn content_with_limits() -> Content {
+    TRIES.iter().fold(tools::content(), |content, seconds| {
+        let mut tool = tools::shell();
+        tool["timeout"] = json!(format!("{seconds}s"));
+        content.file(&format!("tools/sh-{seconds}.json"), tool.to_string())
+    })
+}
+
+/// Roda `text` com cada tempo limite, até que `is_ready` aceite a saída.
+async fn call_until_ready(
+    server: &Server,
+    text: &str,
+    is_ready: impl Fn(&str, bool) -> bool,
+) -> (String, bool) {
+    for seconds in TRIES {
+        let mut params = script(text);
+        params["name"] = json!(format!("sh-{seconds}"));
+        let started = Instant::now();
+        let result = server
+            .mcp()
+            .call("tools/call", params)
+            .send()
+            .await
+            .result();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(seconds) + KILL_LIMIT,
+            "{elapsed:?}"
+        );
+        let (text, is_error) = output(&result);
+        if is_ready(text, is_error) {
+            return (text.to_owned(), is_error);
+        }
+        assert!(text.contains("timed out"), "{text}");
+    }
+    panic!("a tool não ficou pronta em nenhuma tentativa");
+}
+
 /// RF-15: `SIGTERM` vem antes, com tempo para reagir.
 async fn polite_processes_can_clean_up(mode: Mode) {
-    let builder = mode.builder(tools::content());
-    let server = builder.env("WLM_TOOL_TIMEOUT", "500ms").start().await;
+    let server = mode.builder(content_with_limits()).start().await;
     let mark = Mark::new();
-    let text = format!("trap 'sleep 0.3; : > .cleaned; exit 0' TERM; sleep {mark} & wait");
-    let reply = server.mcp().call("tools/call", script(&text)).send().await;
-    assert!(output(&reply.result()).1);
+    let text =
+        format!("trap 'sleep 0.3; : > .cleaned; exit 0' TERM; echo ready; sleep {mark} & wait");
+    let (text, is_error) = call_until_ready(&server, &text, |text, _| text.contains("ready")).await;
+    assert!(is_error && text.contains("timed out"), "{text}");
     mark.vanish(KILL_LIMIT).await;
     common::eventually("sem tempo para reagir", async || {
         server.content().has(".cleaned").then_some(())
@@ -109,32 +151,25 @@ async fn polite_processes_can_clean_up(mode: Mode) {
 /// A spec não diz se a chamada termina com o pai ou no tempo limite; nos dois
 /// casos ela termina, e nada fica para trás.
 async fn child_that_keeps_the_output_open_does_not_hold_the_call(mode: Mode) {
-    let builder = mode.builder(tools::content());
-    let server = builder.env("WLM_TOOL_TIMEOUT", "1s").start().await;
+    let server = mode.builder(content_with_limits()).start().await;
     let mark = Mark::new();
     for child in [
         format!("sleep {mark} &"),
         format!("(trap '' TERM; sleep {mark}) &"),
     ] {
-        let started = Instant::now();
-        let request = server
-            .mcp()
-            .call("tools/call", script(&format!("{child} echo done")));
-        let result = request.send().await.result();
-        assert!(started.elapsed() < Duration::from_secs(1) + KILL_LIMIT);
-        assert!(output(&result).0.contains("done"), "{result}");
+        let text = format!("{child} echo done");
+        call_until_ready(&server, &text, |text, _| text.contains("done")).await;
         mark.vanish(Duration::from_secs(1) + KILL_LIMIT).await;
     }
     assert_free(&server).await;
 }
 
 async fn background_child_does_not_outlive_the_time_limit(mode: Mode) {
-    let builder = mode.builder(tools::content());
-    let server = builder.env("WLM_TOOL_TIMEOUT", "1s").start().await;
+    let server = mode.builder(content_with_limits()).start().await;
     let mark = Mark::new();
     let text = format!("sleep {mark} > /dev/null 2>&1 & echo done");
-    let reply = server.mcp().call("tools/call", script(&text)).send().await;
-    assert_eq!(output(&reply.result()), ("done\n", false));
+    let ended = call_until_ready(&server, &text, |_, is_error| !is_error).await;
+    assert_eq!(ended, ("done\n".to_owned(), false));
     mark.vanish(Duration::from_secs(1) + KILL_LIMIT).await;
     assert_free(&server).await;
 }

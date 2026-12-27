@@ -28,6 +28,7 @@ mod arguments;
 mod descriptors;
 mod family;
 mod launch;
+mod mark;
 mod output;
 mod slots;
 mod supervisor;
@@ -72,8 +73,9 @@ use crate::{
 /// Argumentos maiores que isto são conferidos em outra thread: um `pattern`
 /// sobre 1 MiB ocuparia a de atendimento por muito tempo.
 const INLINE_ARGUMENTS: usize = 4 * 1024;
-/// Processos criados ao mesmo tempo. Cada criação ocupa uma thread.
-const SPAWNS: usize = 8;
+/// Processos em preparo ao mesmo tempo. Cada um ocupa uma thread, e a criação em
+/// si é de um por vez.
+const SPAWNS: usize = 2;
 
 /// Encerra todas as tools e espera que terminem, por até `limit`: `SIGTERM` na
 /// hora e `SIGKILL` pouco antes do fim. Nenhuma outra começa depois disso.
@@ -250,7 +252,7 @@ impl<A: ToolHost, S: Slots> ToolRunner<A> for Runner<S> {
             Err(_) => {
                 shared.counters.timeouts.fetch_add(1, Ordering::Relaxed);
                 record.result = "timeout";
-                let reason = format!("The command exceeded the time limit of {limit:?}.");
+                let reason = format!("The command timed out after {limit:?}.");
                 ToolOutput::error(capture.into_failure(&reason))
             }
             Ok(Err(Failure::Start(error))) => {
@@ -311,6 +313,7 @@ impl<S: Slots> Shared<S> {
             }
         };
         let launch = Launch {
+            mount: server.mounted_dir().to_owned(),
             root: server.working_dir().to_owned(),
             program: command.program.clone(),
             arguments,

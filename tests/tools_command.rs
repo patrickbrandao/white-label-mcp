@@ -281,7 +281,7 @@ fn count(text: &str, wanted: char) -> usize {
 }
 
 fn is_marked_as_cut(text: &str) -> bool {
-    text.to_lowercase().contains("truncated")
+    text.contains("truncated")
 }
 
 /// RF-16.

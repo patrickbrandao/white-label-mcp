@@ -33,7 +33,8 @@ const ITEMS_MIN: usize = 1024;
 
 /// O que vale para todos os servidores MCP do container.
 pub struct Site {
-    root: PathBuf,
+    /// Pasta montada, com os links simbólicos resolvidos.
+    pub root: PathBuf,
     pub multi: bool,
     pub max_file: u64,
     /// Itens de uma lista. Acima disso ela não caberia no cache.

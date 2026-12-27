@@ -7,7 +7,7 @@ use std::{
         fd::OwnedFd,
         unix::{fs::PermissionsExt, process::CommandExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -24,6 +24,7 @@ const SECRETS: [&str; 2] = ["WLM_TOKEN", "WLM_TOKEN_FILE"];
 
 /// Tudo o que a criação do processo usa, para ir a outra thread.
 pub struct Launch {
+    pub mount: PathBuf,
     pub root: PathBuf,
     pub program: Box<str>,
     pub arguments: Texts,
@@ -42,7 +43,7 @@ impl Launch {
     pub fn start(self, mut running: Running) -> io::Result<Launched> {
         // Com um caminho, a biblioteca padrão usa `posix_spawn`, que não copia a
         // memória do servidor nem para as outras threads.
-        let path = resolve(&self.root, &self.program)?;
+        let path = resolve(&self.mount, &self.root, &self.program)?;
         let mut command = Command::new(path);
         command
             .arg0(&*self.program)
@@ -68,22 +69,37 @@ impl Launch {
     }
 }
 
-/// Acha o programa. Um caminho relativo parte da raiz do servidor MCP e não sai
-/// dela, nem por links simbólicos; um nome é procurado no [`PATH`].
-fn resolve(root: &Path, program: &str) -> io::Result<PathBuf> {
+/// Acha o programa. Um caminho relativo parte da raiz do servidor MCP, não sai
+/// dela por `..` nem da pasta montada por links simbólicos; um nome é procurado
+/// no [`PATH`].
+fn resolve(mount: &Path, root: &Path, program: &str) -> io::Result<PathBuf> {
     if program.starts_with('/') {
         return Ok(program.into());
     }
     if !program.contains('/') {
         return search(PATH, program).ok_or_else(|| io::ErrorKind::NotFound.into());
     }
-    let path = root.join(program.trim_start_matches("./"));
-    if !path.canonicalize()?.starts_with(root.canonicalize()?) {
-        return Err(io::Error::new(
+    let require_inside = |path: &Path, folder: &Path| {
+        if path.canonicalize()?.starts_with(folder.canonicalize()?) {
+            return Ok(());
+        }
+        Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the program is outside the server folder",
-        ));
+        ))
+    };
+    let mut path = root.to_owned();
+    for part in Path::new(program).components() {
+        if part == Component::CurDir {
+            continue;
+        }
+        path.push(part);
+        // Depois de um link, `..` é a pasta acima do destino dele.
+        if part == Component::ParentDir {
+            require_inside(&path, root)?;
+        }
     }
+    require_inside(&path, mount)?;
     // O caminho declarado, e não o destino do link: scripts usam o próprio nome.
     Ok(path)
 }
@@ -154,9 +170,10 @@ mod tests {
         assert_eq!(PATH, dirs.join(":"));
         let mut shells = dirs.iter().map(|dir| Path::new(dir).join("sh"));
         let shell = shells.find(|path| path.exists()).unwrap();
-        assert_eq!(resolve(root, "sh").unwrap(), shell);
-        assert_eq!(resolve(root, "/any/x").unwrap(), Path::new("/any/x"));
-        let missing = resolve(root, "no-such-program").unwrap_err();
+        let find = |program: &str| resolve(root, root, program);
+        assert_eq!(find("sh").unwrap(), shell);
+        assert_eq!(find("/any/x").unwrap(), Path::new("/any/x"));
+        let missing = find("no-such-program").unwrap_err();
         assert_eq!(explain(&missing), "the program was not found");
     }
 
@@ -186,28 +203,50 @@ mod tests {
     }
 
     #[test]
-    fn relative_programs_stay_in_the_server_folder() {
+    fn relative_programs_stay_in_the_mounted_folder() {
         let outside = TestFolder::new(&[("x.sh", "")]);
-        let folder = TestFolder::new(&[("bin/a.sh", "")]);
-        folder.link("a.sh", "bin/link.sh");
-        folder.link(outside.path().join("x.sh"), "bin/out.sh");
-        let root = folder.path().canonicalize().unwrap();
+        let folder = TestFolder::new(&[
+            ("a/bin/a.sh", ""),
+            ("shared/x.sh", ""),
+            ("shared/deep/y.sh", ""),
+        ]);
+        folder.link("a.sh", "a/bin/link.sh");
+        folder.link("../../shared/x.sh", "a/bin/shared.sh");
+        folder.link("../shared/deep", "a/deep");
+        folder.link(outside.path().join("x.sh"), "a/bin/out.sh");
+        folder.link(outside.path(), "a/out");
+        let mount = folder.path().canonicalize().unwrap();
+        let root = mount.join("a");
         for program in [
             "./bin/a.sh",
             "bin/a.sh",
             "./bin/../bin/a.sh",
             "././bin/link.sh",
+            // Para outro ponto da pasta montada.
+            "./bin/shared.sh",
+            "./deep/y.sh",
         ] {
-            let path = resolve(&root, program).unwrap();
+            let path = resolve(&mount, &root, program).unwrap();
             assert!(path.starts_with(&root), "{program}");
         }
         assert!(
-            resolve(&root, "./bin/link.sh")
+            resolve(&mount, &root, "./bin/link.sh")
                 .unwrap()
                 .ends_with("link.sh")
         );
-        for program in ["./bin/out.sh", "./../../../../../../../bin/sh", "../x"] {
-            assert!(resolve(&root, program).is_err(), "{program}");
+        for program in [
+            "./bin/out.sh",
+            "./out/x.sh",
+            "./../../../../../../../../bin/sh",
+            "../shared/x.sh",
+            "./bin/../../shared/x.sh",
+            // Sai da raiz e volta a ela.
+            "./../a/bin/a.sh",
+            // `..` a partir do destino do link.
+            "./deep/../x.sh",
+        ] {
+            let error = resolve(&mount, &root, program).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{program}");
         }
     }
 

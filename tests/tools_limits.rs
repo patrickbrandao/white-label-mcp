@@ -9,7 +9,7 @@ use std::{fs, time::Duration};
 use common::{
     Metrics, Mode, Server, eventually,
     mcp::{Client, Endpoint, Reply, Session, Sse, message},
-    tools::{self, Hold, KILL_LIMIT, hang_up, output, script, send, succeed},
+    tools::{self, Hold, KILL_LIMIT, Mark, hang_up, output, script, send, succeed},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -33,6 +33,7 @@ mcp_tests! {
         headers_of_untrusted_peers_do_not_raise_the_limit,
         full_queue_refuses_at_once,
         servers_share_the_container_limits,
+        detached_processes_count_in_the_limits,
         large_output_limit_does_not_block_http_sse,
     ]
 }
@@ -189,6 +190,43 @@ async fn servers_share_the_container_limits() {
         hold.finish("a", a).await;
         assert_eq!(output(&b.await.unwrap().result()), ("b\n", false));
     }
+}
+
+/// RF-15: um processo que saiu do grupo ocupa a vaga da tool até ser encerrado,
+/// mesmo com outra em andamento. Só no Linux: nos demais sistemas, não há como
+/// achá-lo.
+async fn detached_processes_count_in_the_limits() {
+    const CALLS: usize = 60;
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let builder = Mode::Single.builder(tools::content());
+    let server = builder.env("WLM_TOOL_MAX_TOTAL", "4").start().await;
+    let (hold, endpoint) = (Hold::new(&server), server.mcp());
+    let long = call(&endpoint, hold.params("long"));
+    hold.started("long").await;
+
+    let mark = Mark::new();
+    let text = format!("(setsid sleep {mark} > /dev/null 2>&1 &); echo ok");
+    let calls: Vec<_> = (0..CALLS)
+        .map(|index| {
+            let address = format!("45.80.13.{}", index + 1);
+            call(&from(&endpoint, &address), script(&text))
+        })
+        .collect();
+    let mut most = 0;
+    while calls.iter().any(|it| !it.is_finished()) {
+        most = most.max(mark.processes().len());
+        sleep(Duration::from_millis(5)).await;
+    }
+    most = most.max(mark.processes().len());
+    for task in calls {
+        assert_eq!(output(&task.await.unwrap().result()), ("ok\n", false));
+    }
+    // Três vagas, cada uma com o `sh`, o filho dele e o que se soltou.
+    assert!(most <= 9, "{most}");
+    mark.vanish(KILL_LIMIT).await;
+    hold.finish("long", long).await;
 }
 
 /// RF-18.

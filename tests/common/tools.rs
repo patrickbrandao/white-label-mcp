@@ -5,6 +5,8 @@
 //! pasta do servidor MCP, que o servidor ignora.
 
 use std::{
+    fs,
+    path::Path,
     process::Command,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
@@ -113,14 +115,10 @@ impl Mark {
 
     /// Processos vivos com o número entre os argumentos.
     pub fn processes(&self) -> Vec<Pid> {
-        let list = processes("pid=,args=");
-        let marked = list.lines().filter(|line| {
-            let mut words = line.split_whitespace().skip(1);
-            words.any(|word| word == self.0)
-        });
-        let pid = |line: &str| line.split_whitespace().next()?.parse().ok();
-        marked
-            .map(|line| pid(line).and_then(Pid::from_raw).unwrap())
+        let mut list = processes();
+        list.retain(|it| it.arguments.split_whitespace().any(|word| word == self.0));
+        list.iter()
+            .map(|it| Pid::from_raw(it.pid).unwrap())
             .collect()
     }
 
@@ -156,22 +154,64 @@ impl Drop for Mark {
     }
 }
 
-/// Todos os processos da máquina, um por linha, com as colunas pedidas.
-fn processes(columns: &str) -> String {
+struct Process {
+    pid: i32,
+    parent: i32,
+    /// Separados por espaços; vazio para o que espera ser recolhido.
+    arguments: String,
+}
+
+/// Todos os processos da máquina. No Linux, por `/proc`: o `ps` do busybox não
+/// aceita as opções dos outros, e há imagens sem nenhum.
+fn processes() -> Vec<Process> {
+    if cfg!(target_os = "linux") {
+        let entries = fs::read_dir("/proc").unwrap();
+        // Um processo pode sumir durante a leitura.
+        return entries
+            .filter_map(|entry| listed(&entry.ok()?.path()))
+            .collect();
+    }
     let mut command = Command::new("ps");
-    let result = command.args(["-A", "-ww", "-o", columns]).output().unwrap();
+    let result = command
+        .args(["-A", "-ww", "-o", "pid=,ppid=,args="])
+        .output()
+        .unwrap();
     assert!(result.status.success(), "{result:?}");
-    String::from_utf8_lossy(&result.stdout).into_owned()
+    let text = String::from_utf8_lossy(&result.stdout);
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let (pid, rest) = line.trim_start().split_once(' ').unwrap();
+        let (parent, arguments) = rest.trim_start().split_once(' ').unwrap();
+        list.push(Process {
+            pid: pid.parse().unwrap(),
+            parent: parent.parse().unwrap(),
+            arguments: arguments.to_owned(),
+        });
+    }
+    list
+}
+
+/// O processo de uma pasta de `/proc`.
+fn listed(path: &Path) -> Option<Process> {
+    let pid = path.file_name()?.to_str()?.parse().ok()?;
+    // `pid (nome) estado pai ...`, e o nome pode ter parênteses.
+    let stat = fs::read(path.join("stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
+    let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+    let arguments = fs::read(path.join("cmdline")).ok()?;
+    Some(Process {
+        pid,
+        parent: parent.parse().ok()?,
+        arguments: String::from_utf8_lossy(&arguments).replace('\0', " "),
+    })
 }
 
 /// Espera o servidor não ter nenhum processo filho, nem terminado à espera de ser
 /// recolhido.
 pub async fn no_children(server: &Server) {
-    let parent = server.pid().as_raw_nonzero().to_string();
+    let parent = server.pid().as_raw_pid();
     eventually("restou um processo filho", async || {
-        let list = processes("ppid=,stat=");
-        let mut parents = list.lines().map(|it| it.split_whitespace().next());
-        (!parents.any(|it| it == Some(&*parent))).then_some(())
+        (!processes().iter().any(|it| it.parent == parent)).then_some(())
     })
     .await;
 }

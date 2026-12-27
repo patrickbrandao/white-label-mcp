@@ -221,6 +221,10 @@ impl ToolHost for Active {
         &self.opened.path
     }
 
+    fn mounted_dir(&self) -> &Path {
+        &self.store().site.root
+    }
+
     async fn secret_variables(&self) -> Result<Arc<[Box<str>]>, LoadFailed> {
         self.store().secret_variables(self.name()).await
     }

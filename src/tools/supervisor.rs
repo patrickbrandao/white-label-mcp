@@ -11,9 +11,12 @@
 //!
 //! Órfãos chegam aqui porque o servidor é o PID 1 do container ou, fora dele, um
 //! "subreaper". Uma varredura de `/proc`, no máximo uma por segundo e só enquanto
-//! houver tools, recolhe os que terminaram e encerra os que sobraram. Como não há
-//! registro de qual tool criou um órfão, ele só é encerrado depois que terminam
-//! todas as que estavam em andamento quando foi visto pela primeira vez.
+//! houver tools, recolhe os que terminaram e encerra os que sobraram.
+//!
+//! # De quem é um órfão
+//! Todo processo herda a marca da tool que o criou (ver `mark`). Um órfão segue a
+//! sorte dela: é encerrado quando ela termina e, até sumir, segura a vaga. Sem
+//! marca, não há como saber de quem ele é, e a varredura o encerra.
 //!
 //! # Encerramento
 //! Uma thread própria envia os sinais e conta os prazos. Assim o encerramento não
@@ -36,6 +39,7 @@ use rustix::process::{
 use super::{
     descriptors,
     family::{Member, Process, processes, relatives},
+    mark,
 };
 use crate::observability::log;
 
@@ -90,10 +94,28 @@ struct State {
 }
 
 struct Call {
-    /// Ausente enquanto o processo está sendo criado.
-    leader: Option<Pid>,
+    leader: Leader,
     held: Held,
     ending: Option<Ending>,
+}
+
+/// O primeiro processo da tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leader {
+    /// Está sendo criado.
+    Starting,
+    Running(Pid),
+    /// Terminou e foi recolhido. O número já pode ser de outro processo.
+    Reaped,
+}
+
+impl Leader {
+    fn pid(self) -> Option<Pid> {
+        match self {
+            Self::Running(pid) => Some(pid),
+            Self::Starting | Self::Reaped => None,
+        }
+    }
 }
 
 struct Ending {
@@ -147,7 +169,7 @@ impl Supervisor {
         let id = state.next;
         state.next += 1;
         let call = Call {
-            leader: None,
+            leader: Leader::Starting,
             held,
             ending: None,
         };
@@ -268,16 +290,18 @@ impl Supervisor {
             let mut next = state.sweep_at;
             let mut looks = Vec::new();
             for (id, call) in &mut state.calls {
-                // Sem líder, a tool ainda está sendo criada; `Running::spawn` a
-                // encerra.
-                let (Some(leader), Some(ending)) = (call.leader, &mut call.ending) else {
+                let Some(ending) = &mut call.ending else {
                     continue;
                 };
+                // `Running::spawn` a encerra.
+                if call.leader == Leader::Starting {
+                    continue;
+                }
                 if ending.look_at <= now {
                     let is_final = ending.kill_at <= now;
                     looks.push(Look {
                         id: *id,
-                        leader,
+                        leader: call.leader.pid(),
                         is_final,
                         strays: ending.strays.clone(),
                     });
@@ -318,7 +342,11 @@ impl Supervisor {
     /// Cuida dos filhos diretos que não são líderes de uma tool.
     fn sweep(&self, state: &mut State, table: &[Process]) {
         let own = getpid().as_raw_pid();
-        let leaders: HashSet<Pid> = state.calls.values().filter_map(|it| it.leader).collect();
+        let leaders: HashSet<Pid> = state
+            .calls
+            .values()
+            .filter_map(|it| it.leader.pid())
+            .collect();
         let known = state.orphans.take().unwrap_or_default();
         let mut orphans = HashMap::new();
         let mut doomed = HashSet::new();
@@ -328,13 +356,15 @@ impl Supervisor {
                 continue;
             }
             let barrier = known.get(&member).copied().unwrap_or(state.next);
+            // Pode ser o líder de uma tool que ainda está sendo criada.
             let mut older = state.calls.range(..barrier);
+            let is_settled = older.all(|(_, call)| call.leader != Leader::Starting);
             if process.is_alive {
-                if older.next().is_none() {
+                let is_owned = process.tool.is_some_and(|it| state.calls.contains_key(&it));
+                if is_settled && !is_owned {
                     doomed.insert(member);
                 }
-            } else if older.all(|(_, call)| call.leader.is_some()) {
-                // Não é o líder de uma tool que ainda está sendo criada.
+            } else if is_settled {
                 let _ = reap(member.pid);
                 continue;
             }
@@ -353,10 +383,11 @@ impl Supervisor {
     }
 }
 
-/// Consulta a um grupo que está sendo encerrado.
+/// Consulta a uma tool que está sendo encerrada.
 struct Look {
     id: u64,
-    leader: Pid,
+    /// Ausente se já foi recolhido.
+    leader: Option<Pid>,
     /// O prazo de `SIGTERM` acabou.
     is_final: bool,
     strays: HashSet<Member>,
@@ -370,18 +401,27 @@ enum Seen {
 
 impl Look {
     fn act(self, table: Option<&[Process]>) -> (u64, Seen) {
-        if self.is_final {
-            let _ = kill_process_group(self.leader, Signal::KILL);
+        if self.is_final
+            && let Some(leader) = self.leader
+        {
+            let _ = kill_process_group(leader, Signal::KILL);
         }
+        let has_exited = || self.leader.is_none_or(has_exited);
         let mut strays = self.strays;
         let is_gone = match table {
             // Sem `/proc`, só o fim do prazo garante que o grupo acabou.
-            None => self.is_final && has_exited(self.leader),
+            None => self.is_final && has_exited(),
             Some(table) => {
-                let alive = relatives(table, Some(self.leader), &strays);
+                let mut roots = strays.clone();
+                let own = table.iter().filter(|it| it.tool == Some(self.id));
+                roots.extend(own.map(|it| it.member));
+                let alive = relatives(table, self.leader, &roots);
                 for process in &alive {
                     let member = process.member;
-                    if process.group == self.leader.as_raw_pid() {
+                    if self
+                        .leader
+                        .is_some_and(|it| process.group == it.as_raw_pid())
+                    {
                         continue;
                     }
                     if self.is_final {
@@ -393,11 +433,11 @@ impl Look {
                 }
                 // O retrato pode ter perdido um processo recém-criado, mas não
                 // o líder, que só termina uma vez.
-                alive.is_empty() && has_exited(self.leader)
+                alive.is_empty() && has_exited()
             }
         };
         if is_gone {
-            finish_group(self.leader);
+            self.leader.and_then(finish_group);
             (self.id, Seen::Gone)
         } else {
             (self.id, Seen::Alive(strays))
@@ -411,8 +451,11 @@ impl Call {
     fn end(&mut self, grace: Duration) {
         match &mut self.ending {
             Some(ending) => {
-                ending.kill_at = ending.kill_at.min(Instant::now() + grace);
-                ending.look_at = ending.look_at.min(ending.kill_at);
+                let kill_at = Instant::now() + grace;
+                if kill_at < ending.kill_at {
+                    ending.kill_at = kill_at;
+                    ending.look_at = ending.look_at.min(kill_at);
+                }
             }
             None => {
                 self.ending = Some(Ending::new(grace));
@@ -422,7 +465,7 @@ impl Call {
     }
 
     fn terminate(&self) {
-        if let Some(leader) = self.leader {
+        if let Some(leader) = self.leader.pid() {
             let _ = kill_process_group(leader, Signal::TERM);
         }
     }
@@ -432,12 +475,12 @@ impl Running {
     /// Cria o processo, que deve liderar o próprio grupo. Bloqueia a thread até
     /// o programa começar.
     pub fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
-        let child = spawn_alone(command)?;
-        let leader = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
-        self.leader = leader;
+        let child = spawn_alone(self.id, command)?;
+        let leader = Pid::from_child(&child);
+        self.leader = Some(leader);
         let mut state = self.supervisor.lock();
         if let Some(call) = state.calls.get_mut(&self.id) {
-            call.leader = leader;
+            call.leader = Leader::Running(leader);
             // O servidor começou a parar durante a criação.
             if call.ending.is_some() {
                 call.terminate();
@@ -452,13 +495,17 @@ impl Running {
         self.leader.is_some_and(has_exited)
     }
 
-    /// Recolhe o líder, que já terminou, e encerra o que ele deixou no grupo.
+    /// Recolhe o líder, que já terminou, e encerra o que ele deixou. O que saiu
+    /// do grupo é encerrado pela thread, que só então devolve a vaga.
     pub fn finish(self) -> io::Result<Exit> {
         let status = self.leader.and_then(finish_group);
         let mut state = self.supervisor.lock();
-        let held = self.supervisor.remove(&mut state, self.id);
+        if let Some(call) = state.calls.get_mut(&self.id) {
+            call.leader = Leader::Reaped;
+            call.ending = Some(Ending::new(Duration::ZERO));
+            self.supervisor.changed.notify_one();
+        }
         drop(state);
-        drop(held);
         let status = status.ok_or_else(|| io::Error::other("the exit status was lost"))?;
         match (status.exit_status(), status.terminating_signal()) {
             (Some(code), _) => Ok(Exit::Code(code)),
@@ -475,7 +522,7 @@ impl Drop for Running {
             // Nenhum processo chegou a existir.
             self.supervisor.remove(&mut state, self.id)
         } else {
-            // Depois de `finish`, não há mais registro.
+            // Depois de `finish`, a tool já está sendo encerrada.
             if let Some(call) = state.calls.get_mut(&self.id) {
                 call.end(GRACE);
                 self.supervisor.changed.notify_one();
@@ -487,14 +534,26 @@ impl Drop for Running {
     }
 }
 
-/// Cria o processo. Fora do Linux, um de cada vez: lá, as pontas dos pipes só
-/// deixam de ser herdáveis depois de criadas, e uma tool criada nesse instante
-/// manteria aberta a saída da outra, que não terminaria.
-fn spawn_alone(command: &mut Command) -> io::Result<Child> {
+/// Cria o processo, um de cada vez. A marca é do servidor inteiro, e o processo a
+/// copia ao nascer. Fora do Linux, há outro motivo: as pontas dos pipes só deixam
+/// de ser herdáveis depois de criadas, e uma tool criada nesse instante manteria
+/// aberta a saída da outra, que não terminaria.
+fn spawn_alone(id: u64, command: &mut Command) -> io::Result<Child> {
     static TURN: Mutex<()> = Mutex::new(());
-    let _turn =
-        (!cfg!(target_os = "linux")).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner));
-    command.spawn()
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    mark::put(id);
+    let child = command.spawn()?;
+    drop(turn);
+    #[cfg(target_os = "linux")]
+    prefer_for_oom(&child);
+    Ok(child)
+}
+
+/// Quando falta memória, o sistema encerra primeiro quem tem o maior valor (006
+/// RF-22). Os filhos o herdam. Se não der, a tool roda assim mesmo.
+#[cfg(target_os = "linux")]
+fn prefer_for_oom(child: &Child) {
+    let _ = std::fs::write(format!("/proc/{}/oom_score_adj", child.id()), "1000");
 }
 
 fn has_exited(leader: Pid) -> bool {

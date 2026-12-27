@@ -112,16 +112,33 @@ impl Rig {
 
     /// Números que os processos escreveram em `pids`, quando houver `count`.
     async fn pids(&self, count: usize) -> Vec<Pid> {
-        let started = Instant::now();
-        loop {
-            let text = fs::read_to_string(self.file("pids")).unwrap_or_default();
-            let pids: Vec<_> = text.lines().map(|it| it.trim().parse().unwrap()).collect();
-            if pids.len() >= count {
-                return pids.into_iter().filter_map(Pid::from_raw).collect();
+        let file = self.file("pids");
+        let work = spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            loop {
+                let text = fs::read_to_string(&file).unwrap_or_default();
+                let pids: Vec<_> = text.lines().map(|it| it.trim().parse().unwrap()).collect();
+                if pids.len() >= count {
+                    return pids.into_iter().filter_map(Pid::from_raw).collect();
+                }
+                assert!(started.elapsed() < PATIENCE, "{text:?}");
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(started.elapsed() < PATIENCE, "{text:?}");
-            sleep(Duration::from_millis(5)).await;
-        }
+        });
+        work.await.unwrap()
+    }
+
+    /// Roda uma tool que não termina sozinha até o tempo limite, que só vence
+    /// depois de haver `count` números em `pids`. Com o tempo de verdade, em uma
+    /// máquina ocupada, ele venceria antes de os processos existirem.
+    async fn expire(&self, count: usize) -> (ToolOutput, Vec<Pid>) {
+        // Parado, o relógio só salta para o próximo prazo quando não há mais nada
+        // a fazer, e a thread de `pids` conta como algo a fazer.
+        tokio::time::pause();
+        let arguments = json!({});
+        let (output, pids) = tokio::join!(self.call(None, &arguments), self.pids(count));
+        tokio::time::resume();
+        (output.unwrap(), pids)
     }
 
     /// Espera todas as vagas voltarem.
@@ -232,6 +249,31 @@ async fn relative_program_runs_in_the_server_folder() {
     assert_eq!(rig.run(json!({})).await, ToolOutput::success(expected));
 }
 
+/// RF-09: um link pode levar a outro ponto da pasta montada, mas não para fora.
+#[tokio::test]
+async fn program_may_be_shared_by_the_servers_of_the_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = Rig::with(
+        &[
+            ("one/tools/t.yaml", "command: [./bin/x.sh]"),
+            ("shared/x.sh", "#!/bin/sh\necho shared"),
+        ],
+        &[("WLM_MODE", "multi")],
+    );
+    fs::set_permissions(rig.file("shared/x.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(rig.file("one/bin")).unwrap();
+    rig.folder.link("../../shared/x.sh", "one/bin/x.sh");
+    let output = rig.call(Some("one"), &json!({})).await;
+    assert_eq!(output, Ok(ToolOutput::success("shared\n")));
+
+    fs::remove_file(rig.file("one/bin/x.sh")).unwrap();
+    rig.folder.link("/bin/sh", "one/bin/x.sh");
+    let output = rig.call(Some("one"), &json!({})).await.unwrap();
+    assert!(output.is_error);
+    assert!(output.text.contains("cannot be executed"), "{output:?}");
+}
+
 #[tokio::test]
 async fn no_environment_exposes_a_token() {
     let tool = |env: &str| format!("command: [env]\nenv: {env}");
@@ -285,23 +327,22 @@ async fn output_above_the_limit_is_cut_and_reported() {
 #[tokio::test]
 async fn time_limit_ends_every_process() {
     // O líder sai, um filho segura a saída, e outro ignora o SIGTERM.
-    let script = "(echo $(exec sh -c 'echo $PPID') >> pids; sleep 60) &
+    let script = "echo partial
+        (echo $(exec sh -c 'echo $PPID') >> pids; sleep 60) &
         (trap '' TERM; exec sh -c 'echo $$ >> pids; trap \"\" TERM; while :; do sleep 1; done') &
-        echo $$ >> pids; echo partial";
+        echo $$ >> pids";
     let rig = Rig::script(script, "timeout: 500ms");
-    let started = Instant::now();
-    let output = rig.run(json!({})).await;
-    let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(2));
-    let expected = "The command exceeded the time limit of 500ms.\n\nstdout:\npartial";
+    let (output, pids) = rig.expire(3).await;
+    let expired = Instant::now();
+    let expected = "The command timed out after 500ms.\n\nstdout:\npartial";
     assert_eq!(output, ToolOutput::error(expected));
-    // A vaga só volta depois do SIGKILL.
+    // A resposta não espera, e a vaga só volta depois do SIGKILL.
     assert_eq!(rig.tools.stats().running, 1);
-    for pid in rig.pids(3).await {
+    for pid in pids {
         gone(pid).await;
     }
     rig.idle().await;
-    assert!(started.elapsed() >= Duration::from_millis(2400));
+    assert!(expired.elapsed() >= Duration::from_millis(1900));
     assert_eq!(rig.tools.stats().timeouts, 1);
 }
 
@@ -351,6 +392,8 @@ async fn a_tool_may_close_its_output_and_go_on() {
 
 #[tokio::test]
 async fn slots_are_respected() {
+    // O relógio só anda quando não há mais nada a fazer: ver [`Rig::expire`].
+    tokio::time::pause();
     let rig = Rig::script("sleep 0.3; echo end", "timeout: 100ms");
     let all = Arc::clone(&rig.slots)
         .acquire_many_owned(100)
@@ -369,16 +412,18 @@ async fn slots_are_respected() {
     let output = rig.run(json!({ "x": 1 })).await;
     assert!(output.text.starts_with("Invalid arguments"));
     // O tempo na fila não conta no de execução.
-    let rig = Rig::script("sleep 0.3; echo end", "timeout: 1s");
+    let rig = Rig::script("sleep 0.3; echo end", "timeout: 60s");
     let one = Arc::clone(&rig.slots)
         .acquire_many_owned(100)
         .await
         .unwrap();
     let (output, ()) = tokio::join!(rig.call(None, &arguments), async {
-        sleep(Duration::from_millis(850)).await;
+        sleep(Duration::from_millis(59_900)).await;
+        tokio::time::resume();
         drop(one);
     });
     assert_eq!(output, Ok(ToolOutput::success("end\n")));
+    rig.idle().await;
     drop(all);
     rig.slots.close();
     let output = rig.run(json!({})).await;
@@ -454,26 +499,138 @@ async fn processes_that_leave_the_group_are_ended() {
     let script = "setsid sh -c 'echo $$ >> pids; sleep 60' &
         (setsid sh -c 'echo $$ >> pids; sleep 60' &)
         sleep 60";
-    for fields in ["timeout: 500ms", "timeout: 60s"] {
-        let rig = Rig::script(script, fields);
-        let arguments = json!({});
-        // Por tempo esgotado e por cancelamento.
-        let pids = tokio::select! {
-            output = rig.call(None, &arguments) => {
-                assert!(output.unwrap().text.contains("time limit"));
-                rig.pids(2).await
-            }
-            pids = async {
-                rig.pids(2).await;
-                sleep(Duration::from_millis(800)).await;
-                rig.pids(2).await
-            } => pids,
-        };
+    let ended = async |rig: &Rig, pids: Vec<Pid>| {
         for pid in pids {
             gone(pid).await;
         }
         rig.idle().await;
+    };
+    let rig = Rig::script(script, "timeout: 500ms");
+    let (output, pids) = rig.expire(2).await;
+    assert!(output.text.contains("timed out"), "{output:?}");
+    ended(&rig, pids).await;
+
+    let rig = Rig::script(script, "");
+    let arguments = json!({});
+    let pids = tokio::select! {
+        _ = rig.call(None, &arguments) => panic!("the tool ended"),
+        pids = async {
+            // Passa por uma varredura.
+            rig.pids(2).await;
+            sleep(Duration::from_millis(1200)).await;
+            rig.pids(2).await
+        } => pids,
+    };
+    ended(&rig, pids).await;
+}
+
+#[cfg(target_os = "linux")]
+fn is_running(pid: Pid) -> bool {
+    let mut processes = processes().unwrap().into_iter();
+    processes.any(|it| it.member.pid == pid && it.is_alive)
+}
+
+/// Roda `test` com outra tool em andamento do começo ao fim.
+#[cfg(target_os = "linux")]
+async fn beside_a_long_tool(test: impl Future<Output = ()>) {
+    let long = Rig::script("echo $$ >> pids; exec sleep 600", "timeout: 1h");
+    let arguments = json!({});
+    tokio::select! {
+        _ = long.call(None, &arguments) => panic!("the long tool ended"),
+        () = async {
+            long.pids(1).await;
+            test.await;
+            assert!(is_running(long.pids(1).await[0]));
+        } => {}
     }
+    long.idle().await;
+}
+
+/// RF-15: o que saiu do grupo ocupa a vaga da tool que o criou e termina com ela,
+/// mesmo com outra em andamento.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_processes_belong_to_the_tool_that_created_them() {
+    // Ignora o SIGTERM, para que dê tempo de ver a vaga ocupada.
+    let stray = "sh -c 'trap \"\" TERM; echo $$ >> pids; while :; do sleep 1; done' \
+                 > /dev/null 2>&1";
+    let ways = [
+        // Filho da tool até ela terminar.
+        format!("setsid {stray} &"),
+        // Já órfão.
+        format!("(setsid {stray} &)"),
+        // Sem nada do ambiente da tool.
+        format!("(env -i setsid {stray} &)"),
+    ];
+    beside_a_long_tool(async {
+        for way in &ways {
+            // Por tempo esgotado.
+            let rig = Rig::script(&format!("{way}\nsleep 60; wait"), "timeout: 500ms");
+            let (output, pids) = rig.expire(1).await;
+            assert!(output.text.contains("timed out"), "{output:?}");
+            assert!(is_running(pids[0]), "{way}");
+            assert_eq!(rig.tools.stats().running, 1, "{way}");
+            rig.idle().await;
+            assert!(!is_running(pids[0]), "{way}");
+
+            // Por cancelamento.
+            let rig = Rig::script(&format!("{way}\nsleep 60; wait"), "");
+            let arguments = json!({});
+            let pids = tokio::select! {
+                _ = rig.call(None, &arguments) => panic!("the tool ended"),
+                pids = rig.pids(1) => pids,
+            };
+            assert_eq!(rig.tools.stats().running, 1, "{way}");
+            rig.idle().await;
+            assert!(!is_running(pids[0]), "{way}");
+
+            // No fim normal, na hora.
+            let script = format!("{way}\nuntil [ -s pids ]; do sleep 0.01; done; echo end");
+            let rig = Rig::script(&script, "");
+            assert_eq!(rig.run(json!({})).await, ToolOutput::success("end\n"));
+            rig.idle().await;
+            assert!(!is_running(rig.pids(1).await[0]), "{way}");
+        }
+    })
+    .await;
+}
+
+/// Um órfão cuja tool não se conhece não espera nenhuma terminar.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn orphans_without_a_mark_are_ended() {
+    use rustix::process::{Resource, Rlimit, prlimit};
+
+    let script = "(setsid sh -c 'echo $$ >> pids; exec sleep 60' &) ; sleep 60";
+    beside_a_long_tool(async {
+        let rig = Rig::script(script, "");
+        let arguments = json!({});
+        tokio::select! {
+            _ = rig.call(None, &arguments) => panic!("the tool ended"),
+            () = async {
+                let pid = rig.pids(1).await[0];
+                // Com a marca, sobrevive às varreduras.
+                sleep(Duration::from_millis(2200)).await;
+                assert!(is_running(pid));
+                let none = Rlimit { current: None, maximum: None };
+                prlimit(Some(pid), Resource::Rttime, none).unwrap();
+                gone(pid).await;
+            } => {}
+        }
+        rig.idle().await;
+    })
+    .await;
+}
+
+/// RF-22, também para um neto que saiu do grupo.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tools_are_the_first_to_go_without_memory() {
+    // O servidor grava o valor logo depois de o programa começar.
+    let script = "until [ $(cat /proc/$$/oom_score_adj) = 1000 ]; do sleep 0.01; done
+        (setsid cat /proc/self/oom_score_adj)";
+    let rig = Rig::script(script, "timeout: 10s");
+    assert_eq!(rig.run(json!({})).await, ToolOutput::success("1000\n"));
 }
 
 /// Os órfãos que terminam são recolhidos, mesmo durante uma tool longa.
@@ -494,7 +651,8 @@ async fn orphans_do_not_become_zombies() {
 /// Uma tool que escreve sem parar não atrasa o atendimento.
 #[tokio::test]
 async fn flooding_does_not_hold_the_server() {
-    let rig = Rig::script("exec yes", "timeout: 1s");
+    // A cada 64 KiB, uma pausa de 1 ms: dura mais do que a medida abaixo.
+    let rig = Rig::script("head -c 60000000 /dev/zero", "timeout: 60s");
     let arguments = json!({});
     let (output, worst) = tokio::join!(rig.call(None, &arguments), async {
         let mut worst = Duration::ZERO;
@@ -523,17 +681,23 @@ async fn closing_child() {
                   while :; do sleep 1; done";
     let rig = Rig::script(script, "");
     let arguments = json!({ "a": "s3cret" });
-    let pids = tokio::select! {
+    let limit = Duration::from_secs(1);
+    let (pids, elapsed) = tokio::select! {
         _ = rig.call(None, &arguments) => panic!("the tool ended"),
-        pids = async {
+        found = async {
             let pids = rig.pids(1).await;
             // Bloqueia, como no fim do servidor.
             let started = Instant::now();
-            close(Duration::from_secs(1));
-            println!("closed in {} ms", started.elapsed().as_millis());
-            pids
-        } => pids,
+            close(limit);
+            let elapsed = started.elapsed();
+            println!("closed in {} ms", elapsed.as_millis());
+            (pids, elapsed)
+        } => found,
     };
+    if elapsed >= limit {
+        // O prazo acabou antes: a máquina está ocupada, e o SIGKILL já saiu.
+        gone(pids[0]).await;
+    }
     assert!(test_kill_process(pids[0]).is_err());
     let left = processes().unwrap_or_default();
     let own = rustix::process::getpid().as_raw_pid();

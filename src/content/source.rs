@@ -151,6 +151,9 @@ pub trait ToolHost: ActiveServer {
     /// Raiz do servidor MCP, absoluta e com os links simbólicos resolvidos.
     fn working_dir(&self) -> &Path;
 
+    /// Pasta montada, da qual nenhum programa relativo pode sair (006 RF-09).
+    fn mounted_dir(&self) -> &Path;
+
     /// Variáveis citadas em `token.env` por qualquer servidor MCP do container,
     /// desde o início do processo, mesmo que o arquivo tenha mudado ou sumido,
     /// para retirá-las do ambiente da tool (006 RF-13). No modo vários, exige
