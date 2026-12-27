@@ -87,7 +87,10 @@ Mais de uma forma em `token` torna o arquivo inválido. As regras de acesso est�
 - RF-11: `WLM_TOKEN` e `WLM_TOKEN_FILE` juntas impedem a inicialização.
 - RF-12: valor inválido em qualquer variável impede a inicialização, com mensagem que cita a variável. O valor de um token nunca aparece na mensagem.
 - RF-13: variável vazia equivale a ausente.
-- RF-14: durações aceitam `ms`, `s`, `m` e `h`; tamanhos aceitam `KiB` e `MiB`.
+- RF-14: durações aceitam `ms`, `s`, `m` e `h`; tamanhos aceitam `KiB` e `MiB`. A unidade é obrigatória e o número é inteiro.
+- RF-15: valores fora destes limites são inválidos: durações, de `100ms` a `168h`; cache e maior arquivo em cache, de `1KiB` a `16384MiB`; saída de tool, de `1KiB` a `64MiB`; tools simultâneas, de 1 a 10.000; sessões, de 1 a 1.000.000. `WLM_CACHE_MAX_FILE` não pode passar de `WLM_CACHE_MAX_BYTES`, e `WLM_METRICS_LISTEN` não pode repetir `WLM_LISTEN`.
+- RF-16: um token tem de 1 a 4096 caracteres ASCII visíveis. O arquivo de token perde os espaços e quebras de linha das pontas. Se o arquivo de `WLM_TOKEN_FILE` faltar, estiver vazio ou for ilegível, o servidor não inicia.
+- RF-17: cada origem é escrita como `https://exemplo.com[:porta]`. `*`, `null` e origem com caminho são inválidos.
 
 ## Critérios de aceite
 - [ ] Teste para cada ramo da autodetecção, incluindo raiz com `tools/` e subpastas com servidores.

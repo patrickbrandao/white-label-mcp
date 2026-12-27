@@ -9,4 +9,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Execução automática até a 1.0.0 e publicação ensaiada no GHCR e no Docker Hub.
 - Esqueleto do servidor: `/healthz`, log JSON, encerramento limpo e subcomando `healthcheck`.
 - Verificação em dois níveis: `scripts/verify.sh quick` e `full`.
+- Configuração por variáveis de ambiente, com validação e limites.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
