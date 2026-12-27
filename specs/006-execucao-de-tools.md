@@ -44,7 +44,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - RF-07: os valores são validados contra `params` antes de criar o processo. Parâmetro desconhecido é erro. O erro de validação volta como resultado da tool, com `isError: true`, para que o agente possa corrigir a chamada. Tool desconhecida e `arguments` que não seja objeto são erros do protocolo, com `-32602`.
 - RF-08: texto iniciado por `-` é recusado, para não virar opção do comando, salvo com `allowLeadingDash: true` no parâmetro.
 - RF-09: o primeiro elemento de `command` é fixo, sem parâmetros. Se começar com `./`, é relativo à raiz do servidor MCP e não sai dela por `..`, nem da pasta montada por link simbólico. Programa inexistente devolve `isError: true`.
-- RF-10: o diretório de trabalho é a raiz do servidor MCP; a entrada padrão é vazia (`/dev/null`). Os argumentos somam até 1 MiB; no Linux, cada um tem até 128 KiB.
+- RF-10: o diretório de trabalho é a raiz do servidor MCP; a entrada padrão é vazia (`/dev/null`). A tool recebe só os descritores 0, 1 e 2: os demais, mesmo os herdados de quem iniciou o servidor, não chegam a ela. Os argumentos somam até 1 MiB; no Linux, cada um tem até 128 KiB.
 
 ### Ambiente e segredos
 - RF-11: por padrão, a tool não recebe variáveis do container. `env: all` herda todas, e uma lista herda só as citadas.
