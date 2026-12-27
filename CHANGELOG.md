@@ -8,7 +8,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Especificações 000 a 010, aprovadas, plano em cinco fases e ADRs 0001 a 0016.
 - Execução automática até a 1.0.0 e publicação ensaiada no GHCR e no Docker Hub.
 - Esqueleto do servidor: `/healthz`, log JSON, encerramento limpo e subcomando `healthcheck`.
-- Verificação em dois níveis: `scripts/verify.sh quick` e `full`.
+- Verificação em dois níveis: `scripts/verify.sh quick` e `full`, com etapas em paralelo.
 - Configuração por variáveis de ambiente, com validação e limites.
 - Base dos testes de integração e execução da suíte oficial de conformidade 0.2.0.
 - Imagem Docker mínima, para amd64 e arm64, com raiz somente leitura e sem privilégios.
