@@ -53,7 +53,8 @@ Valem antes do token, porque qualquer um que alcance a porta pode abrir conexõe
 - RF-01: linha de requisição e cabeçalhos somam até 16 KiB por conexão; acima disso, 431.
 - RF-02: os cabeçalhos completos precisam chegar em 30 s.
 - RF-03: uma escrita sem progresso por 30 s fecha a conexão. Um canal de avisos parado por falta de avisos não é escrita sem progresso.
-- RF-04: há até `WLM_CONNECTION_MAX` conexões simultâneas. Se o limite de arquivos abertos do processo não comportar esse número, o servidor o reduz e avisa no log. Ao atingir o teto, a nova conexão recebe 503 e é fechada; conexões de loopback têm uma reserva, para a verificação de saúde continuar funcionando.
+- RF-04: há até `WLM_CONNECTION_MAX` conexões simultâneas. Se o limite de arquivos abertos do processo não comportar esse número mais os arquivos reservados ao próprio servidor e às tools, o servidor o reduz e avisa no log. Ao atingir o teto, a nova conexão recebe 503 e é fechada; conexões de loopback têm uma reserva, para a verificação de saúde continuar funcionando.
+- RF-06: o corpo da requisição precisa chegar inteiro em 30 s; senão, 408 e a conexão é fechada. `Origin` e token são conferidos antes de ler o corpo.
 - RF-05: avisos repetidos de falha ao aceitar ou de teto atingido têm frequência limitada no log.
 
 ## Stack

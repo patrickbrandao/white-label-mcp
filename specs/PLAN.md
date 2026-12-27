@@ -10,9 +10,9 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
 - **Depende de:** nada. Rust, Git, repositório no GitHub e acesso aos dois registros já foram preparados e testados em 2026-12-27.
 - **Frentes:** `infra` cria o esqueleto e, em seguida, a verificação. Depois, em paralelo: configuração e imagem (`infra`) e base dos testes de integração (`revisor`). O CI fecha a fase.
 - **Critério de saída:**
-  - [ ] A imagem mínima sobe com raiz somente leitura e responde em `/healthz`.
-  - [ ] As variáveis de 003 são validadas, com testes.
-  - [ ] `verify.sh quick` e `full` rodam, e o CI roda a completa a cada push.
+  - [x] A imagem mínima sobe com raiz somente leitura e responde em `/healthz`.
+  - [x] As variáveis de 003 são validadas, com testes.
+  - [x] `verify.sh quick` e `full` rodam, e o CI roda a completa a cada push.
 
 ## Fase 2 — Protocolo e conteúdo
 - **Objetivo:** um cliente de qualquer versão atendida se conecta e recebe as instruções, prompts e resources.

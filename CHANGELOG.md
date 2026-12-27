@@ -5,7 +5,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 ## [Não lançado]
 ### Adicionado
 - Estrutura documental inicial.
-- Especificações 000 a 010, aprovadas, plano em cinco fases e ADRs 0001 a 0015.
+- Especificações 000 a 010, aprovadas, plano em cinco fases e ADRs 0001 a 0016.
 - Execução automática até a 1.0.0 e publicação ensaiada no GHCR e no Docker Hub.
 - Esqueleto do servidor: `/healthz`, log JSON, encerramento limpo e subcomando `healthcheck`.
 - Verificação em dois níveis: `scripts/verify.sh quick` e `full`.
@@ -13,4 +13,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Base dos testes de integração e execução da suíte oficial de conformidade 0.2.0.
 - Imagem Docker mínima, para amd64 e arm64, com raiz somente leitura e sem privilégios.
 - CI no GitHub Actions com a verificação completa a cada push no `main`.
+- Proteção das conexões: limites de cabeçalho, prazos de leitura e escrita e `WLM_CONNECTION_MAX`.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
