@@ -33,7 +33,11 @@ use rustix::process::{
     waitid,
 };
 
-use super::family::{Member, Process, processes, relatives};
+use super::{
+    descriptors,
+    family::{Member, Process, processes, relatives},
+};
+use crate::observability::log;
 
 /// Entre `SIGTERM` e `SIGKILL` (006 RF-15).
 pub const GRACE: Duration = Duration::from_secs(2);
@@ -158,6 +162,12 @@ impl Supervisor {
 
     fn start(&'static self, state: &mut State) -> bool {
         if !state.is_started {
+            if let Err(error) = descriptors::seal() {
+                log::error("tools_unavailable")
+                    .field("error", format!("cannot protect open files: {error}"))
+                    .emit();
+                return false;
+            }
             // Sem isto, os órfãos iriam para outro processo. O PID 1 já os
             // recebe.
             #[cfg(target_os = "linux")]

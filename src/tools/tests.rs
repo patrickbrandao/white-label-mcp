@@ -423,6 +423,29 @@ async fn concurrent_tools_do_not_mix() {
     rig.idle().await;
 }
 
+#[tokio::test]
+async fn only_the_standard_descriptors_reach_a_tool() {
+    let script = "for fd in 0 1 2 3 4 5 6 7 8 9; do [ -e /dev/fd/$fd ] && echo $fd; done; true";
+    let rig = Rig::script(script, "");
+    let output = rig.run(json!({})).await;
+    assert_eq!(output, ToolOutput::success("0\n1\n2\n"));
+}
+
+/// Quem inicia o servidor pode deixar arquivos abertos para ele. O teste acima
+/// roda de novo em um processo assim: neste, um arquivo sem `CLOEXEC` chegaria
+/// às tools dos outros testes. O processo é ele mesmo uma tool, porque o
+/// supervisor encerraria outro filho.
+#[tokio::test]
+async fn inherited_descriptors_do_not_reach_a_tool() {
+    let script = r#"exec 7< /dev/null 8< /dev/null
+        exec "$1" --exact tools::tests::only_the_standard_descriptors_reach_a_tool"#;
+    let rig = Rig::script(script, "");
+    let program = std::env::current_exe().unwrap();
+    let output = rig.run(json!({ "a": program })).await;
+    assert!(!output.is_error, "{output:?}");
+    assert!(output.text.contains("1 passed"), "{output:?}");
+}
+
 /// Só no Linux: quem sai do grupo é achado por `/proc`.
 #[cfg(target_os = "linux")]
 #[tokio::test]

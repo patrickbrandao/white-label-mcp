@@ -25,6 +25,7 @@
 //!    tem o mesmo efeito.
 
 mod arguments;
+mod descriptors;
 mod family;
 mod launch;
 mod output;

@@ -75,12 +75,7 @@ fn resolve(root: &Path, program: &str) -> io::Result<PathBuf> {
         return Ok(program.into());
     }
     if !program.contains('/') {
-        let candidates = PATH.split(':').map(|dir| Path::new(dir).join(program));
-        let found = candidates.into_iter().find(|path| {
-            let metadata = fs::metadata(path);
-            metadata.is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
-        });
-        return found.ok_or_else(|| io::ErrorKind::NotFound.into());
+        return search(PATH, program).ok_or_else(|| io::ErrorKind::NotFound.into());
     }
     let path = root.join(program.trim_start_matches("./"));
     if !path.canonicalize()?.starts_with(root.canonicalize()?) {
@@ -91,6 +86,15 @@ fn resolve(root: &Path, program: &str) -> io::Result<PathBuf> {
     }
     // O caminho declarado, e não o destino do link: scripts usam o próprio nome.
     Ok(path)
+}
+
+/// O primeiro diretório de `path`, na ordem, que tem o programa executável.
+fn search(path: &str, program: &str) -> Option<PathBuf> {
+    let mut candidates = path.split(':').map(|dir| Path::new(dir).join(program));
+    candidates.find(|path| {
+        let metadata = fs::metadata(path);
+        metadata.is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Variáveis da tool. `secrets` são as citadas em `token.env` por qualquer
@@ -138,10 +142,47 @@ mod tests {
     #[test]
     fn programs_are_found_in_the_fixed_path() {
         let root = Path::new("/");
-        assert_eq!(resolve(root, "sh").unwrap(), Path::new("/bin/sh"));
+        // Onde `/bin` é um link para `/usr/bin`, o `sh` está nos dois.
+        let dirs = [
+            "/usr/local/sbin",
+            "/usr/local/bin",
+            "/usr/sbin",
+            "/usr/bin",
+            "/sbin",
+            "/bin",
+        ];
+        assert_eq!(PATH, dirs.join(":"));
+        let mut shells = dirs.iter().map(|dir| Path::new(dir).join("sh"));
+        let shell = shells.find(|path| path.exists()).unwrap();
+        assert_eq!(resolve(root, "sh").unwrap(), shell);
         assert_eq!(resolve(root, "/any/x").unwrap(), Path::new("/any/x"));
         let missing = resolve(root, "no-such-program").unwrap_err();
         assert_eq!(explain(&missing), "the program was not found");
+    }
+
+    #[test]
+    fn the_first_executable_in_the_path_wins() {
+        let folder = TestFolder::new(&[("a/x", ""), ("b/x/file", ""), ("c/x", ""), ("d/x", "")]);
+        for file in ["c/x", "d/x"] {
+            let executable = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(folder.path().join(file), executable).unwrap();
+        }
+        // Um ausente, um sem permissão e uma pasta não servem.
+        let path = |dirs: &[&str]| {
+            let dirs: Vec<_> = dirs
+                .iter()
+                .map(|dir| folder.path().join(dir).display().to_string())
+                .collect();
+            dirs.join(":")
+        };
+        for (dirs, expected) in [
+            (path(&["none", "a", "b", "c", "d"]), Some("c/x")),
+            (path(&["none", "a", "b", "d", "c"]), Some("d/x")),
+            (path(&["none", "a", "b"]), None),
+        ] {
+            let expected = expected.map(|file| folder.path().join(file));
+            assert_eq!(search(&dirs, "x"), expected);
+        }
     }
 
     #[test]
