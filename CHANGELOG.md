@@ -18,6 +18,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Leitura da pasta nos modos único e vários, com cache, atualização e liberação por ociosidade.
 - IP real do cliente, `Origin` e token.
 - Log de cada requisição, sem parâmetros, conteúdo nem segredos.
+- Execução de tools em qualquer linguagem, sem shell, com tempo limite, limite de saída e ambiente controlado.
 - Limite de tools simultâneas por cliente e no container, com fila.
 - Métricas Prometheus opcionais, em endereço separado.
 - Imagem completa, com Python e Node.
