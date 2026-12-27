@@ -1,0 +1,7 @@
+resources:
+  static-text.txt:
+    title: Static text
+    description: A static text resource for testing
+  manual/installation.md:
+    title: Installation manual
+    description: A resource in a subfolder

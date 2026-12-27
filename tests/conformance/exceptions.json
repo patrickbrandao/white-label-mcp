@@ -1,0 +1,92 @@
+[
+  {
+    "reason": "Exigem URIs test://; o produto publica wlm://",
+    "scenarios": ["resources-read-text", "resources-read-binary"]
+  },
+  {
+    "reason": "Modelos de URI fora de escopo",
+    "scenarios": ["resources-templates-read"]
+  },
+  {
+    "reason": "Assinatura de resources não oferecida nas versões antigas",
+    "scenarios": ["resources-subscribe", "resources-unsubscribe"]
+  },
+  {
+    "reason": "Prompts são só texto",
+    "scenarios": ["prompts-get-embedded-resource", "prompts-get-with-image"]
+  },
+  {
+    "reason": "Tools devolvem só texto",
+    "scenarios": [
+      "tools-call-image",
+      "tools-call-audio",
+      "tools-call-embedded-resource",
+      "tools-call-mixed-content"
+    ]
+  },
+  {
+    "reason": "Saída parcial e logging do protocolo fora de escopo",
+    "scenarios": ["tools-call-with-progress", "tools-call-with-logging", "logging-set-level"]
+  },
+  {
+    "reason": "Sampling e elicitation não oferecidos",
+    "scenarios": [
+      "tools-call-sampling",
+      "tools-call-elicitation",
+      "elicitation-sep1034-defaults",
+      "elicitation-sep1330-enums",
+      "input-required-result-basic-elicitation",
+      "input-required-result-basic-sampling",
+      "input-required-result-basic-list-roots",
+      "input-required-result-request-state",
+      "input-required-result-multiple-input-requests",
+      "input-required-result-multi-round",
+      "input-required-result-missing-input-response",
+      "input-required-result-non-tool-request",
+      "input-required-result-result-type",
+      "input-required-result-tampered-state",
+      "input-required-result-capability-check",
+      "input-required-result-ignore-extra-params"
+    ]
+  },
+  {
+    "reason": "Autocompletar não oferecido",
+    "scenarios": ["completion-complete"]
+  },
+  {
+    "reason": "Retomada de stream fora de escopo",
+    "scenarios": ["server-sse-polling"]
+  },
+  {
+    "reason": "O formato de params não gera os esquemas exigidos",
+    "scenarios": ["json-schema-2020-12", "http-custom-header-server-validation"]
+  },
+  {
+    "reason": "resources/directory/read fora de escopo",
+    "scenarios": ["sep-2640-skills-directory"]
+  },
+  {
+    "reason": "Extensão de tasks não oferecida",
+    "scenarios": [
+      "tasks-lifecycle",
+      "tasks-capability-negotiation",
+      "tasks-wire-fields",
+      "tasks-request-state-removal",
+      "tasks-mrtr-input",
+      "tasks-request-headers",
+      "tasks-dispatch-and-envelope",
+      "tasks-status-notifications",
+      "tasks-required-task-error",
+      "tasks-mrtr-composition"
+    ]
+  },
+  {
+    "reason": "Dependem de tools que usam elicitation ou sampling",
+    "scenario": "server-stateless",
+    "checks": [
+      "sep-2575-server-rejects-undeclared-capability",
+      "sep-2575-missing-capability-http-400",
+      "sep-2575-http-server-no-independent-requests-on-stream"
+    ]
+  }
+]

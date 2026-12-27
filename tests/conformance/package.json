@@ -1,0 +1,9 @@
+{
+  "name": "white-label-mcp-conformance",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0"
+  }
+}

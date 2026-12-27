@@ -1,0 +1,24 @@
+# Nomes e textos esperados pela suíte oficial de conformidade.
+tools:
+  - name: test_simple_text
+    description: Returns a fixed text
+    command: ["printf", "%s", "This is a simple text response for testing."]
+
+  - name: test_error_handling
+    description: Always fails
+    command: ["sh", "-c", "echo 'This tool intentionally returns an error for testing' >&2; exit 1"]
+
+  # A suíte confere que nenhum log do protocolo chega sem o cliente pedir.
+  - name: test_logging_tool
+    description: Returns a text and writes to the error output
+    command: ["sh", "-c", "echo 'internal detail' >&2; echo done"]
+
+  # A suíte chama estas duas e espera o aviso de lista alterada. A mudança é
+  # real: o arquivo é publicado ou escondido, e a atualização da pasta percebe.
+  - name: test_trigger_tool_change
+    description: Publishes or hides another tool
+    command: ["./bin/toggle.sh", "tools", "test_dynamic_tool.yaml"]
+
+  - name: test_trigger_prompt_change
+    description: Publishes or hides another prompt
+    command: ["./bin/toggle.sh", "prompts", "test_dynamic_prompt.md"]
