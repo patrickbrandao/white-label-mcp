@@ -976,6 +976,52 @@ async fn subscription_delivers_notices_and_comments() {
     channel.assert_closed().await;
 }
 
+/// 004 RF-11: as URIs de todos os canais dividem um teto.
+#[tokio::test]
+async fn subscribed_uris_have_a_limit_for_the_process() {
+    let harness = Harness::new();
+    let listen = async |count: usize| {
+        let uris = (0..count).map(|it| format!("wlm://resources/{it:0>200}"));
+        let filter = json!({"resourceSubscriptions": Vec::from_iter(uris)});
+        let filter = json!({"notifications": filter});
+        harness
+            .call(MODERN, "", "subscriptions/listen", filter)
+            .await
+    };
+    let free = || harness.service.subscriptions.available_permits();
+    let mut open = Vec::new();
+    let refused = loop {
+        let reply = listen(256).await;
+        if reply.status() != 200 {
+            break reply;
+        }
+        open.push(reply);
+    };
+    assert_eq!(
+        (refused.status(), refused.header("retry-after")),
+        (503, Some("5"))
+    );
+    assert!((20..60).contains(&open.len()), "{}", open.len());
+    assert_eq!(
+        harness.log.0.lock().unwrap().last().unwrap(),
+        "POST /mcp demo 2026-07-28 - - - Refused(503)"
+    );
+    // As listas não ocupam o teto.
+    let lists = listen(0).await;
+    assert_eq!(lists.status(), 200);
+
+    // O espaço volta com o canal fechado, mesmo sem a confirmação lida.
+    let mut last = open.pop().unwrap();
+    let first = last.message().await;
+    let accepted = &first["params"]["notifications"]["resourceSubscriptions"];
+    assert_eq!(accepted.as_array().unwrap().len(), 256);
+    drop(last);
+    assert_eq!(listen(256).await.status(), 200);
+    drop((open, lists));
+    assert_eq!(free(), SUBSCRIPTIONS_MAX);
+    assert!(!harness.server.has_subscribers());
+}
+
 #[tokio::test]
 async fn dropped_channel_leaves_nothing_behind() {
     let harness = Harness::new();

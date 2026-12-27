@@ -16,6 +16,7 @@ use super::{
     server::{Loaded, Secrets, Server},
     skills::{self, Digests, Skills},
     tools::{self, Tools},
+    uri::ResourceUri,
 };
 
 /// RAM que um valor ocupa fora dele mesmo, em bytes.
@@ -61,6 +62,16 @@ where
 
 fn list<T: Footprint + super::model::Listed>(list: &List<T>) -> usize {
     pointers(list) + list.items().iter().map(|it| shared(&**it)).sum::<usize>()
+}
+
+impl Footprint for ResourceUri {
+    fn heap(&self) -> usize {
+        let text = |text: &str| block(16 + text.len());
+        match self {
+            Self::Resource { path } => text(path),
+            Self::Skill { name, path } => text(name) + text(path),
+        }
+    }
 }
 
 impl Footprint for Loaded {

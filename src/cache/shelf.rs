@@ -71,9 +71,17 @@ pub struct State {
     /// Resumo das listas, por [`ListKind`]. Sobrevive à liberação enquanto
     /// houver canal aberto (005 RF-14).
     known: [Known; 3],
-    /// Resources assinados e a última versão vista. O valor é `None` até a
-    /// primeira checagem; a versão, se o arquivo não existir.
-    pub followed: BTreeMap<ResourceUri, Option<Option<Stamp>>>,
+    /// Resources assinados.
+    pub followed: BTreeMap<ResourceUri, Followed>,
+}
+
+/// O que se sabe de um resource assinado.
+pub struct Followed {
+    /// Última versão vista. `None` até a primeira checagem; a versão, se o
+    /// arquivo não existir.
+    pub seen: Option<Option<Stamp>>,
+    /// Canais que o assinam.
+    channels: usize,
 }
 
 struct Entry {
@@ -207,15 +215,29 @@ impl State {
         });
     }
 
-    /// Versão em cache de um arquivo assinado, como ponto de partida.
+    /// Mais um canal assina `uri`. A versão em cache é o ponto de partida.
     pub fn follow(&mut self, uri: &ResourceUri) {
-        if !self.followed.contains_key(uri) {
+        if let Some(followed) = self.followed.get_mut(uri) {
+            followed.channels += 1;
+        } else {
             let key = Key::File(Arc::new(uri.clone()));
             let seen = match self.peek(&key) {
                 Some(Value::File(file)) => Some(Some(file.stamp)),
                 _ => None,
             };
-            self.followed.insert(uri.clone(), seen);
+            let channels = 1;
+            self.followed
+                .insert(uri.clone(), Followed { seen, channels });
+        }
+    }
+
+    /// Um canal que assinava `uri` se fechou.
+    pub fn unfollow(&mut self, uri: &ResourceUri) {
+        if let Some(followed) = self.followed.get_mut(uri) {
+            followed.channels -= 1;
+            if followed.channels == 0 {
+                self.followed.remove(uri);
+            }
         }
     }
 

@@ -68,8 +68,10 @@ impl Drop for Use {
     }
 }
 
-/// Esquece um servidor já liberado quando o último canal de avisos se fecha.
+/// Esquece o que só um canal de avisos acompanhava, quando ele se fecha, e o
+/// servidor já liberado, quando o canal era o último.
 struct ForgetOnClose {
+    uris: Vec<ResourceUri>,
     store: Arc<Store>,
     name: Name,
     id: u64,
@@ -78,10 +80,11 @@ struct ForgetOnClose {
 impl Drop for ForgetOnClose {
     fn drop(&mut self) {
         let mut shelf = self.store.shelf();
-        if let Some(state) = shelf.same_state(&self.name, self.id)
-            && !state.monitored
-            && !state.hub.has_subscribers()
-        {
+        let Some(state) = shelf.same_state(&self.name, self.id) else {
+            return;
+        };
+        self.uris.iter().for_each(|uri| state.unfollow(uri));
+        if !state.monitored && !state.hub.has_subscribers() {
             shelf.servers.remove(&self.name);
         }
     }
@@ -161,8 +164,10 @@ impl Store {
         let mut shelf = self.shelf();
         let state = shelf.state(name);
         interest.uris.iter().for_each(|uri| state.follow(uri));
+        let uris = interest.uris.clone();
         let subscription = state.hub.subscribe(interest);
         let guard = ForgetOnClose {
+            uris,
             store: Arc::clone(self),
             name: Arc::clone(name),
             id: state.id,
@@ -286,8 +291,6 @@ impl Store {
         let mut shelf = self.shelf();
         let state = shelf.same_state(name, id)?;
         let wanted = state.hub.wanted();
-        let watched = state.hub.watched();
-        state.followed.retain(|uri, _| watched.contains(uri));
         let is_wanted = |kind: &ListKind| match kind {
             ListKind::Tools => wanted.tools,
             ListKind::Prompts => wanted.prompts,
@@ -300,7 +303,7 @@ impl Store {
                 _ => state.fresh(),
             },
             lists: ListKind::ALL.into_iter().filter(is_wanted).collect(),
-            followed: watched.into_iter().collect(),
+            followed: state.followed.keys().cloned().collect(),
         })
     }
 
@@ -315,10 +318,10 @@ impl Store {
                 state.mark_same_stale(key, *id);
             }
             for (uri, stamp) in findings.followed {
-                let Some(seen) = state.followed.get_mut(&uri) else {
+                let Some(followed) = state.followed.get_mut(&uri) else {
                     continue;
                 };
-                if seen.replace(stamp).is_some_and(|old| old != stamp) {
+                if followed.seen.replace(stamp).is_some_and(|old| old != stamp) {
                     state.hub.publish(&Change::Resource(uri));
                 }
             }

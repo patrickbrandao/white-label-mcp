@@ -4,7 +4,10 @@
 //! [`ResourceUri`] nunca contém `..`, item oculto nem barra codificada. Falta a
 //! quem lê o disco conferir os links simbólicos.
 
-use std::fmt::{self, Write};
+use std::{
+    fmt::{self, Write},
+    sync::Arc,
+};
 
 use super::model::is_skill_name;
 
@@ -15,12 +18,13 @@ const PATH_MAX: usize = 4096;
 
 /// URI de um arquivo publicado. Duas grafias da mesma URI são iguais depois de
 /// interpretadas; [`Display`](fmt::Display) escreve sempre a forma canônica.
+/// Clonar não copia os textos: uma assinatura aparece em várias estruturas.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResourceUri {
     /// Arquivo de `resources/`, com o caminho relativo a essa pasta.
-    Resource { path: Box<str> },
+    Resource { path: Arc<str> },
     /// Arquivo de `skills/<name>/`, com o caminho relativo à pasta da skill.
-    Skill { name: Box<str>, path: Box<str> },
+    Skill { name: Arc<str>, path: Arc<str> },
 }
 
 impl ResourceUri {

@@ -20,6 +20,7 @@ use tokio::time::sleep;
 mcp_tests! {
     once: [
         long_subscriptions_use_little_memory,
+        many_subscriptions_share_a_memory_limit,
         pending_messages_use_little_memory,
         pending_tool_answers_use_little_memory,
         stalled_large_bodies_do_not_block_the_others,
@@ -50,6 +51,55 @@ async fn long_subscriptions_use_little_memory() {
     }
     sleep(Duration::from_millis(500)).await;
     assert_grown(&server, before, 16);
+}
+
+/// 004 RF-11: assinaturas dentro do limite de cada uma, até o teto do processo.
+async fn many_subscriptions_share_a_memory_limit() {
+    let content = Content::new().file("prompts/a.md", "x");
+    let server = Mode::Single.builder(content).start().await;
+    let endpoint = server.mcp();
+    endpoint.list("prompts").await;
+    // URIs curtas, que custam mais pelas estruturas, e longas, pelo texto.
+    for width in [10, 230] {
+        let mut open = Vec::new();
+        let mut refused = 0;
+        let before = server.resident_memory();
+        for channel in 0..150 {
+            let uris = (0..256).map(|uri| format!("wlm://resources/{channel}-{uri:0>width$}"));
+            let params = json!({"notifications": {"resourceSubscriptions": Vec::from_iter(uris)}});
+            let response = endpoint.call("subscriptions/listen", params).open().await;
+            match response.status().as_u16() {
+                200 => open.push(response),
+                503 => {
+                    assert_eq!(response.headers()["retry-after"], "5");
+                    refused += 1;
+                }
+                status => panic!("{status}"),
+            }
+        }
+        assert!(open.len() >= 16 && refused > 0, "{} {refused}", open.len());
+        sleep(Duration::from_millis(500)).await;
+        assert_grown(&server, before, 16);
+        // Quem acompanha só listas não depende desse espaço.
+        let filter = json!({"promptsListChanged": true});
+        let (lists, _) = endpoint.listen(json!(1), filter).await;
+        drop((open, lists));
+
+        // O espaço volta quando os clientes saem.
+        let uris = Vec::from_iter((0..256).map(|uri| format!("wlm://resources/{uri:0>width$}")));
+        let params = json!({"notifications": {"resourceSubscriptions": uris}});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while endpoint
+            .call("subscriptions/listen", params.clone())
+            .open()
+            .await
+            .status()
+            != 200
+        {
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 /// Conexões SSE cujo cliente não lê, ocupadas com uma resposta grande.

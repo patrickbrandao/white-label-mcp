@@ -5,14 +5,11 @@
 //! iguais ainda não entregues viram um só, e nenhum se perde: a RAM de um canal
 //! depende do que ele assinou, não do ritmo das mudanças.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 
-use super::uri::ResourceUri;
+use super::{footprint::Footprint, uri::ResourceUri};
 
 /// O que mudou. O aviso não traz o conteúdo: o cliente o pede de novo.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +34,11 @@ pub struct Interest {
     pub uris: Vec<ResourceUri>,
 }
 
+/// RAM das estruturas do canal e do cache por URI assinada, sem o texto dela:
+/// as duas listas, a árvore das versões vistas e a folga delas. Medido no Linux,
+/// com musl.
+const FOLLOWED: usize = 288;
+
 impl Interest {
     /// Máximo de `uris` por canal. Quem recebe a assinatura do cliente
     /// (`protocol`) recusa ou corta acima disso, antes de assinar.
@@ -50,6 +52,12 @@ impl Interest {
             resources: true,
             uris: Vec::new(),
         }
+    }
+
+    /// RAM que as `uris` ocupam enquanto o canal estiver aberto, em bytes, por
+    /// cima. Zero em um canal que só acompanha listas.
+    pub fn cost(&self) -> usize {
+        self.uris.iter().map(|uri| uri.heap() + FOLLOWED).sum()
     }
 
     fn includes(&self, change: &Change) -> bool {
@@ -149,14 +157,6 @@ impl ChangeHub {
         }
         wanted
     }
-
-    /// Resources acompanhados por algum canal, que precisam ser checados mesmo
-    /// fora do cache.
-    pub fn watched(&self) -> BTreeSet<ResourceUri> {
-        let channels = lock(&self.0);
-        let uris = channels.open.iter().flat_map(|it| &it.interest.uris);
-        uris.cloned().collect()
-    }
 }
 
 /// Canal de avisos de um cliente. Descartá-lo o fecha.
@@ -173,6 +173,11 @@ impl Subscription {
     pub fn on_close(mut self, guard: impl Send + Sync + 'static) -> Self {
         self.on_close = Some(Box::new(guard));
         self
+    }
+
+    /// O que este canal acompanha.
+    pub fn interest(&self) -> &Interest {
+        &self.channel.interest
     }
 
     /// Espera o próximo aviso. `None`: o servidor MCP deixou de existir, e o
@@ -303,15 +308,11 @@ mod tests {
     fn open_channels_are_registered_until_dropped() {
         let hub = ChangeHub::new();
         assert!(!hub.has_subscribers());
-        let interest = |paths: &[&str]| Interest {
-            uris: paths.iter().map(|path| uri(path)).collect(),
-            ..Interest::default()
-        };
-        let first = hub.subscribe(interest(&["b.md", "a.md"]));
-        let second = hub.subscribe(interest(&["a.md"]));
-        assert_eq!(Vec::from_iter(hub.watched()), [uri("a.md"), uri("b.md")]);
+        let first = hub.subscribe(Interest::lists());
+        let second = hub.subscribe(Interest::default());
+        assert!(hub.wanted().tools);
         drop(first);
-        assert_eq!(Vec::from_iter(hub.watched()), [uri("a.md")]);
+        assert!(hub.has_subscribers() && !hub.wanted().tools);
         drop(second);
         assert!(!hub.has_subscribers());
     }

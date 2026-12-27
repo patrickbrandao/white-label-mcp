@@ -7,6 +7,9 @@ use crate::content::{
     model::Identity,
 };
 
+/// Tamanho a partir do qual uma parte da confirmação é entregue.
+const PART: usize = 8 * 1024;
+
 /// Pedido de assinatura aceito. Falta abrir o canal, o que só o transporte pode
 /// fazer, com [`ServerHandle::subscribe`](crate::content::source::ServerHandle::subscribe).
 #[derive(Debug)]
@@ -38,43 +41,24 @@ impl Listen {
     /// existe antes da confirmação, então nenhuma mudança posterior a ela se
     /// perde.
     pub fn open(self, subscribe: impl FnOnce(Interest) -> Subscription) -> Feed {
-        let mut out = open_notice("notifications/subscriptions/acknowledged");
-        out.key("_meta").raw("{").raw(&self.tag).raw("}");
-        out.key("notifications").raw("{");
-        for (name, wanted) in [
-            ("toolsListChanged", self.interest.tools),
-            ("promptsListChanged", self.interest.prompts),
-            ("resourcesListChanged", self.interest.resources),
-        ] {
-            if wanted {
-                out.field(name, &true);
-            }
-        }
-        if !self.interest.uris.is_empty() {
-            out.key("resourceSubscriptions").raw("[");
-            for uri in &self.interest.uris {
-                out.item().value(&format_args!("{uri}"));
-            }
-            out.raw("]");
-        }
-        out.raw("}}}");
         Feed {
             subscription: subscribe(self.interest),
-            first: Some(out.into_bytes().into()),
+            unconfirmed: Some(0),
             tag: Some(self.tag),
             closing: Some(self.closing),
         }
     }
 }
 
-/// Mensagens de um canal aberto. Cada uma é um JSON completo, sem quebras de
-/// linha. A linha de comentário que mantém a conexão é do transporte.
+/// Mensagens de um canal aberto. Cada uma, com as partes unidas, é um JSON
+/// completo, sem quebras de linha. A linha de comentário que mantém a conexão é
+/// do transporte.
 ///
 /// Segura só a [`Subscription`]: um canal aberto não conta como uso.
 pub struct Feed {
     subscription: Subscription,
-    /// Confirmação, até ser entregue.
-    first: Option<Box<[u8]>>,
+    /// Primeira URI ainda não confirmada. `None`: não há confirmação a entregar.
+    unconfirmed: Option<usize>,
     /// Campo que identifica a assinatura, só em 2026-07-28.
     tag: Option<Box<str>>,
     /// Resposta final, só em 2026-07-28, até ser entregue.
@@ -87,18 +71,45 @@ impl Feed {
     pub fn lists(subscription: Subscription) -> Self {
         Self {
             subscription,
-            first: None,
+            unconfirmed: None,
             tag: None,
             closing: None,
         }
     }
 
-    /// Próxima mensagem. `None`: feche a conexão. Pode ser cancelada sem perder
-    /// avisos.
-    pub async fn next(&mut self) -> Option<Vec<u8>> {
-        if let Some(first) = self.first.take() {
-            return Some(first.into());
+    /// Próxima parte da confirmação, que é a primeira mensagem do canal, e se é a
+    /// última. Entregue todas antes de [`Self::next`]. `None` se não há mais, e
+    /// sempre nas versões com `initialize`.
+    ///
+    /// Inteira, ela repetiria na RAM todas as URIs, com até o triplo do tamanho.
+    pub fn confirmation(&mut self) -> Option<(Vec<u8>, bool)> {
+        let start = self.unconfirmed.take()?;
+        let interest = self.subscription.interest();
+        let mut out = if start == 0 {
+            open_confirmation(interest, self.tag.as_deref().unwrap_or_default())
+        } else {
+            Json::default()
+        };
+        for (index, uri) in interest.uris.iter().enumerate().skip(start) {
+            if out.len() >= PART {
+                self.unconfirmed = Some(index);
+                return Some((out.into_bytes(), false));
+            }
+            if index > 0 {
+                out.raw(",");
+            }
+            out.value(&format_args!("{uri}"));
         }
+        if !interest.uris.is_empty() {
+            out.raw("]");
+        }
+        out.raw("}}}");
+        Some((out.into_bytes(), true))
+    }
+
+    /// Próximo aviso, ou a resposta final. `None`: feche a conexão. Pode ser
+    /// cancelada sem perder avisos.
+    pub async fn next(&mut self) -> Option<Vec<u8>> {
         while let Some(change) = self.subscription.next().await {
             if let Some(notice) = self.notice(&change) {
                 return Some(notice);
@@ -140,6 +151,27 @@ impl Feed {
         out.raw("}}");
         Some(out.into_bytes())
     }
+}
+
+/// Confirmação aberta até a primeira URI ou, se não há nenhuma, até o fim dos
+/// campos.
+fn open_confirmation(interest: &Interest, tag: &str) -> Json {
+    let mut out = open_notice("notifications/subscriptions/acknowledged");
+    out.key("_meta").raw("{").raw(tag).raw("}");
+    out.key("notifications").raw("{");
+    for (name, wanted) in [
+        ("toolsListChanged", interest.tools),
+        ("promptsListChanged", interest.prompts),
+        ("resourcesListChanged", interest.resources),
+    ] {
+        if wanted {
+            out.field(name, &true);
+        }
+    }
+    if !interest.uris.is_empty() {
+        out.key("resourceSubscriptions").raw("[");
+    }
+    out
 }
 
 /// Notificação aberta até dentro de `params`.

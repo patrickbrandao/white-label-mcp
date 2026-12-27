@@ -53,13 +53,7 @@ impl Key {
     fn heap(&self) -> usize {
         match self {
             Self::Prompt(name) | Self::Skill(name) => block(16 + name.len()),
-            Self::File(uri) => {
-                let texts = match &**uri {
-                    ResourceUri::Resource { path } => block(path.len()),
-                    ResourceUri::Skill { name, path } => block(name.len()) + block(path.len()),
-                };
-                block(16 + size_of::<ResourceUri>()) + texts
-            }
+            Self::File(uri) => shared(&**uri),
             _ => 0,
         }
     }

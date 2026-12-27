@@ -1390,8 +1390,19 @@ async fn listen(server: &MemoryServer, id: Value, filter: Value) -> Feed {
     listen.open(|interest| handle.subscribe(interest))
 }
 
+/// Próxima mensagem, a começar pela confirmação.
 async fn next(feed: &mut Feed) -> Value {
-    serde_json::from_slice(&feed.next().await.unwrap()).unwrap()
+    let mut message = Vec::new();
+    while let Some((part, is_last)) = feed.confirmation() {
+        message.extend(part);
+        if is_last {
+            break;
+        }
+    }
+    if message.is_empty() {
+        message = feed.next().await.unwrap();
+    }
+    serde_json::from_slice(&message).unwrap()
 }
 
 #[tokio::test]
@@ -1485,6 +1496,35 @@ async fn every_list_can_be_subscribed_and_the_id_keeps_its_type() {
 
     let mut empty = listen(&server, json!(1), json!({})).await;
     assert_eq!(next(&mut empty).await["params"]["notifications"], json!({}));
+}
+
+#[tokio::test]
+async fn a_long_confirmation_comes_in_parts() {
+    let server = server();
+    // Cada `é` ocupa 6 bytes na forma canônica.
+    let uris =
+        Vec::from_iter((100..356).map(|it| format!("wlm://resources/{it}{}", "é".repeat(110))));
+    let filter = json!({"promptsListChanged": true, "resourceSubscriptions": uris});
+    let mut feed = listen(&server, json!(1), filter).await;
+    let mut message = Vec::new();
+    let mut parts = 0;
+    while let Some((part, is_last)) = feed.confirmation() {
+        assert!(part.len() < 9 * 1024, "{}", part.len());
+        message.extend(part);
+        parts += 1;
+        if is_last {
+            break;
+        }
+    }
+    assert!(parts > 15 && feed.confirmation().is_none());
+    let message: Value = serde_json::from_slice(&message).unwrap();
+    let accepted = &message["params"]["notifications"];
+    assert_eq!(accepted["promptsListChanged"], true);
+    let expected = uris.iter().map(|uri| uri.replace('é', "%C3%A9"));
+    assert_eq!(
+        accepted["resourceSubscriptions"],
+        json!(Vec::from_iter(expected))
+    );
 }
 
 #[tokio::test]

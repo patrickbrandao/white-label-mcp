@@ -491,9 +491,9 @@ impl ActiveServer for MemoryActive {
                 .resources
                 .get(uri)
                 .map(|(info, bytes)| (info.mime_type.as_deref(), bytes)),
-            ResourceUri::Skill { name, path } => state.skills.get(name).and_then(|skill| {
+            ResourceUri::Skill { name, path } => state.skills.get(&**name).and_then(|skill| {
                 let mime_type = (**path == *SKILL_FILE).then_some("text/markdown");
-                Some((mime_type, skill.files.get(path)?))
+                Some((mime_type, skill.files.get(&**path)?))
             }),
         };
         let (mime_type, bytes) = found.ok_or(ItemError::NotFound)?;

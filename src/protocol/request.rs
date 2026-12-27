@@ -114,6 +114,15 @@ impl Request {
         }
     }
 
+    /// RAM que o canal pedido ocupa enquanto estiver aberto, para um teto do
+    /// processo (004 RF-11). Zero se não acompanha resources.
+    pub fn channel_cost(&self) -> usize {
+        match &self.call {
+            Call::Listen(interest) => interest.cost(),
+            _ => 0,
+        }
+    }
+
     /// O que `Mcp-Name` deve repetir (004 RF-07). A extensão de skills não o
     /// pede.
     pub(super) fn mirrored_name(&self) -> Option<&str> {

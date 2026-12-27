@@ -168,10 +168,19 @@ where
         session: Option<SessionId>,
         room: Room,
     ) -> Response {
-        if request.method() == "subscriptions/listen"
-            && !accepts(&visit.parts.headers, "text", "event-stream")
-        {
-            return visit.tracker.refuse(StatusCode::NOT_ACCEPTABLE);
+        let mut held = None;
+        if request.method() == "subscriptions/listen" {
+            if !accepts(&visit.parts.headers, "text", "event-stream") {
+                return visit.tracker.refuse(StatusCode::NOT_ACCEPTABLE);
+            }
+            // O canal guarda as URIs enquanto estiver aberto.
+            let cost = u32::try_from(request.channel_cost()).unwrap_or(u32::MAX);
+            held = Arc::clone(&self.subscriptions)
+                .try_acquire_many_owned(cost)
+                .ok();
+            if held.is_none() {
+                return visit.tracker.refuse(StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
         let initialized = request.is_initialize().then(|| request.version());
         let is_tool = request.method() == "tools/call";
@@ -205,7 +214,8 @@ where
             Some((Answer::Listen(listen), _)) => {
                 let feed = listen.open(|interest| visit.server.subscribe(interest));
                 let closed = std::future::pending();
-                return stream::notices(feed, self.shutdown.clone(), super::KEEP_ALIVE, closed);
+                let shutdown = self.shutdown.clone();
+                return stream::notices(feed, held, shutdown, super::KEEP_ALIVE, closed);
             }
             None => return StatusCode::ACCEPTED.into_response(),
         };
@@ -293,7 +303,7 @@ where
         let feed = Feed::lists(visit.server.subscribe(Interest::lists()));
         visit.tracker.finish(Ending::Accepted);
         let shutdown = self.shutdown.clone();
-        stream::notices(feed, shutdown, super::KEEP_ALIVE, channel.closed())
+        stream::notices(feed, (), shutdown, super::KEEP_ALIVE, channel.closed())
     }
 
     fn end_session(self: &Arc<Self>, visit: Visit<'_, S::Server>) -> Response {

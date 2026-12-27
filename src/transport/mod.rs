@@ -43,6 +43,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use tokio::sync::Semaphore;
 
 use self::{
     body::{Bodies, ReadBody},
@@ -63,6 +64,9 @@ use crate::{
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Prazo para o corpo chegar inteiro (001 RF-06).
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Teto da RAM das URIs assinadas em todos os canais abertos (004 RF-11).
+const SUBSCRIPTIONS_MAX: usize = 4 * 1024 * 1024;
 
 /// Rotas que não dependem do conteúdo.
 pub fn router() -> Router {
@@ -144,6 +148,8 @@ struct Service<S: ContentSource, F> {
     bodies: Bodies,
     calls: Calls,
     sessions: Arc<Sessions>,
+    /// Bytes livres de [`SUBSCRIPTIONS_MAX`].
+    subscriptions: Arc<Semaphore>,
     connections: Arc<Connections<Parts<S>>>,
     observer: Arc<dyn RequestObserver>,
     shutdown: Shutdown,
@@ -183,6 +189,7 @@ where
             connections: Arc::new(Connections::new(calls.clone())),
             calls,
             sessions: Arc::new(sessions),
+            subscriptions: Arc::new(Semaphore::new(SUBSCRIPTIONS_MAX)),
             observer,
             shutdown,
         }

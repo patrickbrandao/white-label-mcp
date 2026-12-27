@@ -159,14 +159,31 @@ pub(super) fn event_stream(body: Body) -> Response {
 
 /// Canal de avisos: envia o que vier de `feed` e um comentário a cada
 /// `keep_alive`, até o servidor encerrar, `closed` terminar ou o servidor MCP
-/// deixar de existir (004 RF-11 e RF-16).
+/// deixar de existir (004 RF-11 e RF-16). `held` é descartado depois de o canal
+/// se fechar.
 pub(super) fn notices(
-    mut feed: Feed,
+    feed: Feed,
+    held: impl Send + 'static,
     mut shutdown: Shutdown,
     keep_alive: Duration,
     closed: impl Future<Output = ()> + Send + 'static,
 ) -> Response {
     event_stream(generate(async move |outlet| {
+        // Nesta ordem: `feed` sai de escopo antes.
+        let _held = held;
+        let mut feed = feed;
+        match feed.confirmation() {
+            Some((whole, true)) => outlet.event(whole).await,
+            Some((first, false)) => {
+                outlet.send(EVENT_START).await;
+                outlet.send(first).await;
+                while let Some((part, _)) = feed.confirmation() {
+                    outlet.send(part).await;
+                }
+                outlet.send(EVENT_END).await;
+            }
+            None => {}
+        }
         let mut stopping = std::pin::pin!(shutdown.started());
         let mut closed = std::pin::pin!(closed);
         // Um temporizador por canal ocupa cerca de 100 bytes e, ao contrário de

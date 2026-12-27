@@ -705,6 +705,35 @@ async fn channels_are_told_only_about_real_changes() {
     assert!(is_quiet(&mut lists).await && is_quiet(&mut files).await);
 }
 
+/// Canais que se abrem e se fecham entre duas checagens não acumulam RAM.
+#[tokio::test(start_paused = true)]
+async fn closed_channels_leave_no_followed_resources() {
+    let rig = Rig::new(&sample());
+    let handle = rig.open().await;
+    let subscribe = |uris: &[ResourceUri]| {
+        handle.subscribe(Interest {
+            uris: uris.to_vec(),
+            ..Interest::default()
+        })
+    };
+    let followed = || {
+        let mut shelf = rig.source.0.shelf();
+        let state = shelf.servers.values_mut().next();
+        state.map_or(0, |state| state.followed.len())
+    };
+    let mut kept = subscribe(&[uri("a.md")]);
+    let other = subscribe(&[uri("a.md"), uri("b.md")]);
+    assert_eq!(followed(), 2);
+    drop(other);
+    assert_eq!(followed(), 1);
+    // O que ainda é assinado continua sendo acompanhado.
+    assert!(is_quiet(&mut kept).await);
+    rig.write("resources/a.md", "changed");
+    assert_eq!(kept.next().await, Some(Change::Resource(uri("a.md"))));
+    drop(kept);
+    assert_eq!(followed(), 0);
+}
+
 /// O cliente pediu a lista, ela mudou e só depois ele abriu o canal.
 #[tokio::test(start_paused = true)]
 async fn change_between_the_list_and_the_channel_is_not_lost() {
