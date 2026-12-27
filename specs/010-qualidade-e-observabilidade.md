@@ -23,14 +23,33 @@ Depende de: 001, 002, 004, 005, 006
 
 ## Conformidade MCP
 - RF-05: a suíte oficial `@modelcontextprotocol/conformance`, com versão fixada, roda contra o servidor em cada versão que ela cobre: 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28.
-- RF-06: cenário não aplicável fica em uma lista versionada, com o motivo.
-- RF-07: o HTTP+SSE de 2024-11-05, fora da suíte, tem testes próprios.
+- RF-06: o servidor é testado com uma pasta de exemplo em `tests/`, com os nomes e conteúdos que a suíte espera de tools e prompts. O produto não ganha recurso nem comportamento especial para a suíte.
+- RF-07: a lista de exceções é versionada, com o motivo de cada uma, e parte da tabela abaixo. A isenção é por cenário ou, quando só parte dele não se aplica, por verificação. Entrada nova exige que o recurso esteja fora de escopo nas specs.
+- RF-08: a suíte v0.2.0 tem só um cenário de servidor para 2025-03-26 e nenhum para 2024-11-05. Essas versões têm testes próprios, assim como a leitura de resources.
+
+| Cenários não aplicáveis | Motivo |
+|---|---|
+| `resources-read-text`, `resources-read-binary` | Exigem URIs `test://`; o produto publica `wlm://` |
+| `resources-templates-read` | Modelos de URI fora de escopo |
+| `resources-subscribe`, `resources-unsubscribe` | Não oferecidos nas versões antigas |
+| `prompts-get-embedded-resource`, `prompts-get-with-image` | Prompts são só texto |
+| `tools-call-image`, `tools-call-audio`, `tools-call-embedded-resource`, `tools-call-mixed-content` | Tools devolvem só texto |
+| `tools-call-with-progress`, `tools-call-with-logging`, `logging-set-level` | Saída parcial e logging do protocolo fora de escopo |
+| `tools-call-sampling`, `tools-call-elicitation`, `elicitation-*`, `input-required-result-*` | Sampling e elicitation não oferecidos |
+| `completion-complete` | Autocompletar não oferecido |
+| `server-sse-polling` | Retomada de stream fora de escopo |
+| `json-schema-2020-12`, `http-custom-header-server-validation` | O formato de `params` não gera os esquemas exigidos |
+| `sep-2640-skills-directory` | `resources/directory/read` fora de escopo |
+| `tasks-*` | Extensão não oferecida |
+| Verificações de `server-stateless` que usam tools de elicitation ou de capacidade ausente | Dependem de elicitation e sampling |
+
+Os demais cenários de servidor são obrigatórios em cada versão a que se aplicam.
 
 ## Teste de carga
-- RF-08: roda na imagem mínima, com 1 núcleo e 32 MB de memória, 200 clientes simultâneos e conteúdo em cache.
-- RF-09: falha se houver menos de 300 requisições por segundo, p95 de 20 ms ou mais, erro de requisição ou encerramento por falta de memória.
-- RF-10: mede separadamente clientes da versão 2026-07-28, clientes com sessão e conexões HTTP+SSE.
-- RF-11: no CI, máquinas compartilhadas variam. O limite de memória reprova sempre; os de vazão e latência reprovam após três tentativas.
+- RF-09: roda na imagem mínima, com 1 núcleo e 32 MB de memória, 200 clientes simultâneos e conteúdo em cache.
+- RF-10: falha se houver menos de 300 requisições por segundo, p95 de 20 ms ou mais, erro de requisição ou encerramento por falta de memória.
+- RF-11: mede separadamente clientes da versão 2026-07-28, clientes com sessão e conexões HTTP+SSE.
+- RF-12: no CI, máquinas compartilhadas variam. O limite de memória reprova sempre; os de vazão e latência reprovam após três tentativas.
 
 ## CI
 - GitHub Actions. A verificação completa roda a cada push no `main` e em cada tag de versão; a publicação depende dela.
@@ -38,15 +57,15 @@ Depende de: 001, 002, 004, 005, 006
 - Falha crítica com correção disponível na imagem impede a release.
 
 ## Logs
-- RF-12: uma linha JSON por evento, na saída padrão, com `ts`, `level`, `event` e `server`.
-- RF-13: cada requisição registra método MCP, item, resultado, duração, versão do protocolo e os três campos de IP definidos em [008](008-acesso-ip-e-limites.md).
-- RF-14: parâmetros, saídas de tools, conteúdo de arquivos e tokens não são registrados em nenhum nível.
-- RF-15: texto vindo do cliente é limitado a 256 caracteres e tem caracteres de controle removidos.
+- RF-13: uma linha JSON por evento, na saída padrão, com `ts`, `level`, `event` e `server`.
+- RF-14: cada requisição registra método MCP, item, resultado, duração, versão do protocolo e os três campos de IP definidos em [008](008-acesso-ip-e-limites.md).
+- RF-15: parâmetros, saídas de tools, conteúdo de arquivos e tokens não são registrados em nenhum nível.
+- RF-16: texto vindo do cliente é limitado a 256 caracteres e tem caracteres de controle removidos.
 
 ## Saúde e métricas
-- RF-16: `GET /healthz` responde 200 quando o processo atende requisições. Não revela conteúdo nem nomes de servidores.
-- RF-17: com `WLM_METRICS_LISTEN` definida, `/metrics` em formato Prometheus fica nesse endereço, separado da porta principal. Desligado por padrão.
-- RF-18: métricas: requisições e duração por método, tools em execução e em fila, tempos esgotados, bytes e itens em cache, liberações por ociosidade, sessões e conexões abertas. O IP do cliente nunca é rótulo.
+- RF-17: `GET /healthz` responde 200 quando o processo atende requisições. Não revela conteúdo nem nomes de servidores.
+- RF-18: com `WLM_METRICS_LISTEN` definida, `/metrics` em formato Prometheus fica nesse endereço, separado da porta principal. Desligado por padrão.
+- RF-19: métricas: requisições e duração por método, tools em execução e em fila, tempos esgotados, bytes e itens em cache, liberações por ociosidade, sessões e conexões abertas. O IP do cliente nunca é rótulo.
 
 ## Retenção
 O servidor não grava arquivos. A retenção dos logs é a do Docker; o compose de exemplo limita o tamanho deles.

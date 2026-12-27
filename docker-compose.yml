@@ -3,7 +3,8 @@ services:
   white-label-mcp:
     image: ${WLM_IMAGE:-ghcr.io/patrickbrandao/white-label-mcp:latest}
     restart: unless-stopped
-    init: true
+    # Não use "init: true": o init do Docker deixaria os tokens legíveis pelas tools.
+    stop_grace_period: 15s
     # Publicada só na máquina local. Atrás de proxy reverso, remova "ports"
     # e use uma rede compartilhada com o proxy.
     ports:

@@ -8,7 +8,7 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
 - **Objetivo:** projeto que compila, é verificado e sobe em container, ainda sem MCP.
 - **Specs:** 001, 002, 003, 009, 010.
 - **Depende de:** nada. Rust, Git, repositório no GitHub e acesso aos dois registros já foram preparados e testados em 2026-12-27.
-- **Frentes:** `infra` cria o esqueleto. Depois, em paralelo: configuração, imagem e verificação com CI (`infra`), e estrutura dos testes de integração (`revisor`).
+- **Frentes:** `infra` cria o esqueleto e, em seguida, a verificação. Depois, em paralelo: configuração e imagem (`infra`) e base dos testes de integração (`revisor`). O CI fecha a fase.
 - **Critério de saída:**
   - [ ] A imagem mínima sobe com raiz somente leitura e responde em `/healthz`.
   - [ ] As variáveis de 003 são validadas, com testes.
@@ -24,7 +24,7 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - `revisor`: suíte de conformidade e testes do HTTP+SSE.
 - **Antes de abrir as frentes:** definir em `src/` a interface entre protocolo e conteúdo.
 - **Critério de saída:**
-  - [ ] Conformidade aprovada nos cenários de ciclo de vida, prompts e resources, nas quatro versões da suíte.
+  - [ ] Conformidade aprovada nos cenários aplicáveis de ciclo de vida, transporte, prompts e resources, e testes próprios de 2025-03-26 aprovados.
   - [ ] Ciclo HTTP+SSE completo nos testes próprios.
   - [ ] Os dois modos funcionam, com autodetecção.
   - [ ] Critérios de aceite de 005 atendidos.
@@ -65,7 +65,7 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - `monitor-mcp`: leitura final das fontes oficiais.
 - **Critério de saída:**
   - [ ] Todo critério de aceite das specs está marcado, com o teste ou a evidência que o comprova.
-  - [ ] Conformidade aprovada nas quatro versões da suíte e testes do HTTP+SSE aprovados.
+  - [ ] Conformidade aprovada em todos os cenários aplicáveis, e testes próprios de 2025-03-26 e do HTTP+SSE aprovados.
   - [ ] Teste de resistência de 1 hora sob carga, sem erro e sem crescimento de RAM acima de 10% após o aquecimento.
   - [ ] Fuzzing de 10 minutos por alvo (JSON-RPC, YAML/JSON de definição, cabeçalhos de IP e montagem de comando), sem falha.
   - [ ] Nenhum achado de segurança alto ou crítico em aberto; os demais registrados.

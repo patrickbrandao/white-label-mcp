@@ -13,11 +13,11 @@ As especificações em `specs/` são a fonte da verdade. Toda mudança de compor
 Consulte `specs/decisions/`, começando por `HISTORY.md`. Não reabra uma decisão aceita sem um fato novo. Para mudá-la, proponha outra ADR.
 
 ## Fluxo de trabalho
-- Pegue tarefas em `tasks/` com status `aberta` e sem dependências pendentes.
-- Marque `em-andamento` antes de começar.
+- A sessão principal coordena: escolhe tarefas em `tasks/`, delega aos papéis, integra no `main` e faz push.
+- Só ela altera `specs/`, `tasks/` e `CHANGELOG.md`.
 - Altere apenas os arquivos da tarefa e as pastas do seu papel.
 - Rode a verificação rápida antes do commit. Diga qual nível rodou e o resultado; não declare testes que não executou.
-- Ao concluir, atenda a Definition of Done, remova o arquivo da tarefa e cite o ID no commit.
+- Ao concluir, atenda a Definition of Done, cite o ID da tarefa no commit e devolva o hash.
 
 ## Regras do projeto
 - JSON vence YAML sempre que existirem os dois.

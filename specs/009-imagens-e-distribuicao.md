@@ -27,7 +27,7 @@ A imagem Docker é a forma de entrega do produto. A variante mínima serve à me
 - RF-09: versões de base do Alpine, Python e Node são fixadas no `Dockerfile`.
 
 ## Compose
-O [docker-compose.yml](../docker-compose.yml) da raiz é o exemplo de referência: raiz somente leitura, sem privilégios adicionais, limites de CPU, memória, processos e arquivos abertos, com valores ajustáveis por `.env`. O [.env.example](../.env.example) lista as variáveis, sem segredos.
+O [docker-compose.yml](../docker-compose.yml) da raiz é o exemplo de referência: raiz somente leitura, sem privilégios adicionais, sem `init` do Docker (ver [006](006-execucao-de-tools.md)), prazo de encerramento de 15 s, limites de CPU, memória, processos e arquivos abertos, com valores ajustáveis por `.env`. O [.env.example](../.env.example) lista as variáveis, sem segredos.
 
 O padrão de 256 MB de memória no compose reserva espaço para os processos das tools. A meta de 32 MB vale para o servidor e é medida à parte.
 

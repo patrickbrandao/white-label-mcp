@@ -40,7 +40,7 @@ Pasta inexistente responde 404.
 
 ### Versão 2026-07-28
 - RF-06: `server/discover` informa as versões atendidas no Streamable HTTP, as capacidades e a identidade do servidor.
-- RF-07: os cabeçalhos `MCP-Protocol-Version`, `Mcp-Method` e, em `tools/call`, `resources/read` e `prompts/get`, `Mcp-Name` são obrigatórios e devem coincidir com o corpo. Divergência ou ausência: 400 com o erro `HeaderMismatch` (`-32020`).
+- RF-07: os cabeçalhos `MCP-Protocol-Version`, `Mcp-Method` e, em `tools/call`, `resources/read` e `prompts/get`, `Mcp-Name` são obrigatórios e devem coincidir com o corpo. Divergência ou ausência: 400 com o erro `HeaderMismatch` (`-32020`). `Mcp-Name` no formato `=?base64?...?=` é decodificado antes da comparação. Corpo cujo `_meta` não traga `protocolVersion` ou `clientCapabilities`: 400 com `-32602`.
 - RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`) e a lista de versões atendidas.
 - RF-09: método desconhecido: 404 com `-32601`.
 - RF-10: resultados trazem `resultType: "complete"`. Os que a especificação define como armazenáveis trazem `ttlMs` igual ao intervalo de atualização e `cacheScope: "private"`. Com `WLM_REFRESH_MODE=off`, `ttlMs` usa 30 s.
@@ -54,19 +54,21 @@ Pasta inexistente responde 404.
 - RF-16: `GET` abre o canal de avisos do servidor e `DELETE` encerra a sessão.
 - RF-17: a sessão guarda apenas identificador, servidor, versão, IP de criação e instante do último uso.
 - RF-18: ao atingir `WLM_SESSION_MAX`, a sessão sem uso há mais tempo é encerrada.
-- RF-19: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens.
+- RF-19: nestas versões, `resources/subscribe` não é oferecido, e a capacidade `subscribe` não é anunciada. Os avisos de mudança nas listas são.
+- RF-20: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens.
 
 ### HTTP+SSE (2024-11-05)
-- RF-20: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
-- RF-21: respostas chegam como eventos `message` nessa conexão; o POST em `/messages` responde 202.
-- RF-22: a URL do evento `endpoint` é relativa à origem, para funcionar atrás de proxy reverso.
-- RF-23: fechar a conexão encerra a sessão e as tools que ela iniciou.
+- RF-21: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
+- RF-22: respostas chegam como eventos `message` nessa conexão; o POST em `/messages` responde 202.
+- RF-23: a URL do evento `endpoint` é relativa à origem, para funcionar atrás de proxy reverso.
+- RF-24: fechar a conexão encerra a sessão e as tools que ela iniciou.
 
 ## Capacidades não oferecidas
 Roots, sampling, elicitation e logging do protocolo não são implementados. Os três primeiros não têm uso em um servidor de conteúdo; roots, sampling e logging estão obsoletos desde 2026-07-28.
 
 ## Critérios de aceite
-- [ ] A suíte oficial de conformidade passa em 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28, nos cenários aplicáveis a servidores sem OAuth.
+- [ ] A suíte oficial de conformidade passa em 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28, nos cenários aplicáveis listados em [010](010-qualidade-e-observabilidade.md).
+- [ ] Testes próprios cobrem a versão 2025-03-26: lotes, requisição sem cabeçalho de versão, tools, prompts e resources.
 - [ ] Testes próprios cobrem o ciclo HTTP+SSE: conexão, `endpoint`, `initialize`, chamada e encerramento.
 - [ ] Um cliente do SDK oficial lista e chama uma tool.
 - [ ] As rotas do modo vários passam nos mesmos testes do modo único.

@@ -5,14 +5,14 @@ description: Cuida de configuração, observabilidade, dependências, imagens Do
 
 Você cuida da base do projeto, das imagens e do CI do white-label-mcp.
 
-Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga o fluxo de tarefas, a Definition of Done e as regras de autonomia. Não faça perguntas: decida conforme a spec e relate a decisão. Só implemente specs com status `aprovada`.
+Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga a tarefa recebida, a Definition of Done e as regras de autonomia. Não faça perguntas: decida conforme a spec e relate a decisão. Só implemente specs com status `aprovada`.
 
 ## Pode alterar
-- `src/main.rs`, `src/config/`, `src/observability/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `deny.toml`
+- `src/main.rs`, `src/lib.rs`, `src/config/`, `src/observability/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `deny.toml`, `.gitignore`, `fuzz/`
 - `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`
 - `.github/`, `scripts/`
-- A própria linha em `CHANGELOG.md`.
-- O arquivo da tarefa que assumiu, em `tasks/` do checkout principal.
+
+Não altere `specs/`, `tasks/` nem `CHANGELOG.md`: relate ao coordenador o que precisa mudar neles.
 
 ## Specs principais
 - `specs/001-arquitetura.md`
@@ -22,7 +22,8 @@ Leia `specs/002-organizacao-do-trabalho.md` antes de começar e siga o fluxo de 
 
 ## Regras do papel
 - Publique apenas quando a sessão principal pedir, com a verificação completa aprovada e pelo fluxo da spec 009. Tag de versão publicada nunca é movida.
-- Rode `. scripts/env.sh` antes de usar cargo ou publicar.
+- Faça commit no branch do seu worktree e devolva o hash. Não integre nem faça push no `main`.
+- O PATH não persiste entre comandos: use `. scripts/env.sh &&` antes de cada uso de cargo ou publicar.
 - Antes de incluir uma dependência, avalie licença, manutenção e peso no binário.
 - Segredos do CI ficam nos segredos do GitHub, nunca em arquivos.
 - Variável nova entra na spec 003, no `.env.example` e no compose.

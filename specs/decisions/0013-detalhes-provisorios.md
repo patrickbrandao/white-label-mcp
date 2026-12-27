@@ -30,6 +30,7 @@ A entrevista não cobriu todos os detalhes de que as specs precisam. Os valores 
 | Tools automáticas de skills | `list_skills` e `read_skill` | Nomes descritivos | Conflito com clientes |
 | Prefixo das variáveis | `WLM_`, exceto `TRUSTED_PROXIES` | Evitar colisão | Antes da versão 0.1.0 |
 | Container | Porta 8080, pasta `/data`, UID 10001 | Convenções comuns | Antes da versão 0.1.0 |
+| `resources/subscribe` nas versões antigas | Não oferecido | Guardar assinaturas aumenta a RAM por sessão | Um cliente real precisar |
 | Memória no compose | 256 MB | Reserva para processos das tools | Uso real |
 | Corpo da requisição | 1 MiB | Conter a RAM | Um caso real precisar de mais |
 

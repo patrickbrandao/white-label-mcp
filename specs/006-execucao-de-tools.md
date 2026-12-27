@@ -50,7 +50,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - RF-11: por padrão, a tool não recebe variáveis do container. `env: all` herda todas, e uma lista herda só as citadas.
 - RF-12: um `PATH` fixo está sempre presente, para que os comandos sejam encontrados.
 - RF-13: tokens nunca são repassados. `WLM_TOKEN`, `WLM_TOKEN_FILE` e toda variável citada em `token.env` são removidas, mesmo com `env: all` ou se listadas.
-- RF-14: o processo do servidor impede que tools leiam seu ambiente por `/proc`, desligando o atributo `dumpable` no Linux.
+- RF-14: o processo do servidor impede que tools leiam seu ambiente por `/proc`, desligando o atributo `dumpable` no Linux logo ao iniciar. Isso inclui o subcomando `healthcheck`. O binário precisa ser o PID 1 do container: um init como o do Docker manteria os tokens legíveis no próprio ambiente.
 
 ### Limites
 - RF-15: ao vencer o tempo limite, o grupo de processos inteiro recebe `SIGTERM` e, após 2 s, `SIGKILL`. O resultado é erro de tempo esgotado. O campo `timeout` da tool vale sobre o do servidor, e este sobre `WLM_TOOL_TIMEOUT`.
@@ -70,7 +70,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 ## Critérios de aceite
 - [ ] Parâmetros com `;`, `$()`, aspas, espaços e quebras de linha chegam intactos como um único argumento.
 - [ ] Um processo que cria filhos é encerrado por completo no tempo limite.
-- [ ] Nenhuma combinação de `env` expõe um token, nem a leitura de `/proc` do servidor.
+- [ ] Nenhuma combinação de `env` expõe um token, nem a leitura de todo `/proc/*/environ` do container, testada na imagem com o compose de exemplo.
 - [ ] A 31ª chamada simultânea do mesmo IP espera; a de outro IP executa.
 - [ ] Saída acima do limite volta cortada e sinalizada.
 

@@ -41,7 +41,9 @@ O servidor não grava dados. A pasta montada é somente leitura e é a única fo
 | Configuração inválida | O processo encerra com erro que cita a variável |
 | Tool travada | Processo encerrado no tempo limite; ver [006](006-execucao-de-tools.md) |
 
-Ao receber `SIGTERM`, o servidor para de aceitar conexões, espera até 10 s pelas requisições em andamento, encerra as tools restantes e sai.
+Ao receber `SIGTERM`, o servidor para de aceitar conexões, fecha na hora os canais de avisos e as conexões SSE sem chamada em andamento, espera até 10 s pelas demais requisições, encerra as tools restantes e sai. O prazo total é de 13 s, e o compose dá 15 s.
+
+O processo pode ser o PID 1 do container e, nesse papel, recolhe processos órfãos deixados pelas tools.
 
 ## Stack
 - Rust estável (1.101.0 em 2026-12-27), com axum e tokio. Ver [0002](decisions/0002-linguagem-rust.md) e [0003](decisions/0003-protocolo-proprio.md).
