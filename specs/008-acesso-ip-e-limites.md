@@ -1,0 +1,68 @@
+# 008 — Acesso, IP do cliente e limites
+
+Status: aprovada
+Depende de: 003, 004
+
+## Contexto
+Quem acessa o servidor pode executar as tools. O MVP protege por token opcional e precisa saber o IP real do cliente para aplicar limites e registrar logs, mesmo atrás de um proxy reverso.
+
+## Token
+- RF-01: o token chega em `Authorization: Bearer <token>`. Token em URL não é aceito.
+- RF-02: o token global (`WLM_TOKEN` ou `WLM_TOKEN_FILE`) é conferido primeiro e vale para todos os servidores MCP do container.
+- RF-03: se o global estiver ausente ou não conferir, é conferido o token de `server.json/yaml`, vindo de arquivo, variável de ambiente ou valor direto.
+- RF-04: o acesso é aberto apenas quando não há token global nem token do servidor. Nesse caso, um aviso vai para o log quando o servidor MCP é carregado.
+- RF-05: referência a arquivo ou variável que não exista ou esteja vazia deixa o servidor MCP indisponível, com 503. Ele nunca fica aberto por erro de configuração.
+- RF-06: falha de token responde 401 com `WWW-Authenticate: Bearer`, sem dizer qual token foi conferido.
+- RF-07: a comparação é feita em tempo constante. O token não aparece em logs, métricas nem mensagens de erro.
+- RF-08: token em `value` gera aviso no log, sem o valor.
+- RF-09: `/healthz` e as métricas não exigem token.
+
+| Token global | Token do servidor | Aceita |
+|---|---|---|
+| ausente | ausente | qualquer acesso, com aviso no log |
+| presente | ausente | só o global |
+| ausente | presente | só o do servidor |
+| presente | presente | qualquer um dos dois |
+
+## `Origin`
+- RF-10: requisição sem `Origin` é aceita; clientes que não são navegadores não o enviam.
+- RF-11: com `Origin`, é aceita se a origem estiver em `WLM_ALLOWED_ORIGINS`. Com a variável vazia, só são aceitas origens em `localhost`, `127.0.0.1` ou `[::1]`.
+- RF-12: origem não aceita responde 403. Origens aceitas recebem os cabeçalhos CORS necessários.
+
+## IP real do cliente
+O resultado é calculado uma vez por requisição e usado por limites, sessões e logs.
+
+- RF-13: com `TRUSTED_PROXIES` vazia, são confiáveis as faixas privadas da tabela abaixo. Com valor, valem somente os prefixos informados, separados por vírgula; IP isolado equivale a `/32` ou `/128`.
+- RF-14: entrada inválida em `TRUSTED_PROXIES` impede a inicialização, com mensagem que cita a entrada. A lista efetiva vai para o log de inicialização.
+- RF-15: se o IP da conexão não for confiável, ele é o IP do cliente e os cabeçalhos são ignorados.
+- RF-16: se for confiável, todas as ocorrências de `X-Forwarded-For` são unidas e percorridas da direita para a esquerda; a primeira entrada não confiável é o cliente. Se todas forem confiáveis, vale a mais à esquerda. Limite de 2048 caracteres e 30 entradas, mantendo as da direita.
+- RF-17: se `X-Forwarded-For` estiver ausente ou tiver entrada inválida, vale `X-Real-IP`, desde que contenha exatamente um IP. Na falta de ambos, vale o IP da conexão, com aviso de frequência limitada.
+- RF-18: antes de comparar, remove-se porta e zona, e IPv4 mapeado em IPv6 vira IPv4.
+- RF-19: `Forwarded`, `CF-Connecting-IP` e semelhantes são ignorados.
+- RF-20: todo log de requisição traz `client_ip`, `client_ip_source` (`x-forwarded-for`, `x-real-ip` ou `tcp`) e `peer_ip`.
+
+Faixas confiáveis por padrão:
+
+| Família | Prefixos |
+|---|---|
+| IPv4 | `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`, `255.255.255.255/32` |
+| IPv6 | `2001:db8::/32`, `4000::/2`, `8000::/1` |
+
+Quando clientes reais chegam de rede privada, VPN ou CGNAT, `TRUSTED_PROXIES` deve conter o IP exato do proxy. O guia de implantação precisa dizer isso.
+
+## Limites por IP
+O limite de tools simultâneas por IP está em [006](006-execucao-de-tools.md). Clientes atrás do mesmo endereço público dividem esse limite.
+
+## Critérios de aceite
+- [ ] As quatro linhas da tabela de tokens têm teste, com token certo, errado e ausente.
+- [ ] Segredo inexistente resulta em 503, nunca em acesso aberto.
+- [ ] Com o proxy em `172.18.0.5` e `X-Forwarded-For: 6.6.6.6, 45.80.10.20`, o cliente é `45.80.10.20`.
+- [ ] Com conexão direta de `45.80.10.20` e `X-Forwarded-For: 6.6.6.6`, o cliente é `45.80.10.20`.
+- [ ] Com `TRUSTED_PROXIES=172.30.0.2/32`, cabeçalhos vindos de `172.18.0.5` são ignorados.
+- [ ] `TRUSTED_PROXIES=10.0.0.0/33` impede a inicialização e a mensagem cita o valor.
+
+## Fora de escopo
+OAuth, usuários, papéis, permissão por tool, TLS no próprio servidor e bloqueio por excesso de tentativas.
+
+## Decisões relacionadas
+- [0009](decisions/0009-token-opcional.md), [0010](decisions/0010-ip-real-do-cliente.md), [0013](decisions/0013-detalhes-provisorios.md)

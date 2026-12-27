@@ -1,0 +1,40 @@
+# 0013 — Detalhes provisórios
+
+Status: provisória (revisar cada item conforme o gatilho da tabela)
+Data: 2026-12-27
+
+## Contexto
+A entrevista não cobriu todos os detalhes de que as specs precisam. Os valores abaixo permitem começar e podem mudar sem reabrir as decisões principais.
+
+## Decisão
+
+### Propostos no resumo final da entrevista e aceitos
+
+| Item | Valor | Gatilho de revisão |
+|---|---|---|
+| Teto global de tools simultâneas | 100 | Teste de carga ou uso real mostrar fila ou falta de memória |
+| Rotas do HTTP+SSE | `/sse` e `/<pasta>/sse` | Um cliente real exigir outra rota |
+| Troca de modo | Só ao reiniciar | Pedido de usuário com caso concreto |
+| Arquivo de ambiente | `.env.example` no Git, `.env` fora | Nenhum previsto |
+
+### Definidos ao escrever as specs e aprovados com elas
+
+| Item | Valor | Motivo | Gatilho de revisão |
+|---|---|---|---|
+| `Origin` | Sem o cabeçalho, aceita; com ele, só `localhost` ou `WLM_ALLOWED_ORIGINS` | A especificação MCP obriga a validar | Clientes web hospedados se tornarem comuns |
+| Fila de tools | 100 chamadas, espera de até o tempo limite da tool | Absorver picos sem crescer sem limite | Teste de carga |
+| Sessões antigas | 30 min sem uso, até 1.000 | Conter a RAM | Medição do custo por sessão |
+| Conexão aberta sem requisições | Não impede liberar a RAM | Clientes deixam conexões abertas por horas | Avisos de mudança se mostrarem tardios |
+| Segredo ausente ou `server` inválido | Servidor MCP indisponível, com 503 | Não abrir um servidor protegido por erro | Nenhum previsto |
+| Texto iniciado por `-` | Recusado, salvo permissão no parâmetro | Não virar opção do comando | Falsos positivos frequentes |
+| Tools automáticas de skills | `list_skills` e `read_skill` | Nomes descritivos | Conflito com clientes |
+| Prefixo das variáveis | `WLM_`, exceto `TRUSTED_PROXIES` | Evitar colisão | Antes da versão 0.1.0 |
+| Container | Porta 8080, pasta `/data`, UID 10001 | Convenções comuns | Antes da versão 0.1.0 |
+| Memória no compose | 256 MB | Reserva para processos das tools | Uso real |
+| Corpo da requisição | 1 MiB | Conter a RAM | Um caso real precisar de mais |
+
+## Alternativas consideradas
+Voltar à entrevista para cada item. Todos têm um padrão razoável e reversível antes da primeira versão pública.
+
+## Consequências
+Depois da 0.1.0, nomes de variáveis, rotas e formato da pasta passam a ser contrato público, e mudá-los quebra compatibilidade.

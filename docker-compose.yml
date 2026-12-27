@@ -1,0 +1,48 @@
+# Exemplo de referência. A imagem ainda não foi publicada; ver specs/PLAN.md.
+services:
+  white-label-mcp:
+    image: ${WLM_IMAGE:-ghcr.io/patrickbrandao/white-label-mcp:latest}
+    restart: unless-stopped
+    init: true
+    # Publicada só na máquina local. Atrás de proxy reverso, remova "ports"
+    # e use uma rede compartilhada com o proxy.
+    ports:
+      - "127.0.0.1:${WLM_PORT:-8080}:8080"
+    environment:
+      WLM_MODE: ${WLM_MODE:-auto}
+      WLM_LOG_LEVEL: ${WLM_LOG_LEVEL:-info}
+      WLM_TOKEN: ${WLM_TOKEN:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      WLM_ALLOWED_ORIGINS: ${WLM_ALLOWED_ORIGINS:-}
+      WLM_REFRESH_MODE: ${WLM_REFRESH_MODE:-poll}
+      WLM_REFRESH_INTERVAL: ${WLM_REFRESH_INTERVAL:-30s}
+      WLM_IDLE_TIMEOUT: ${WLM_IDLE_TIMEOUT:-2m}
+      WLM_CACHE_MAX_BYTES: ${WLM_CACHE_MAX_BYTES:-16MiB}
+      WLM_CACHE_MAX_FILE: ${WLM_CACHE_MAX_FILE:-512KiB}
+      WLM_TOOL_TIMEOUT: ${WLM_TOOL_TIMEOUT:-30s}
+      WLM_TOOL_MAX_OUTPUT: ${WLM_TOOL_MAX_OUTPUT:-128KiB}
+      WLM_TOOL_MAX_PER_IP: ${WLM_TOOL_MAX_PER_IP:-30}
+      WLM_TOOL_MAX_TOTAL: ${WLM_TOOL_MAX_TOTAL:-100}
+      WLM_SKILL_TOOLS: ${WLM_SKILL_TOOLS:-true}
+      WLM_SESSION_TIMEOUT: ${WLM_SESSION_TIMEOUT:-30m}
+      WLM_SESSION_MAX: ${WLM_SESSION_MAX:-1000}
+      WLM_METRICS_LISTEN: ${WLM_METRICS_LISTEN:-}
+    volumes:
+      - ${WLM_DATA_DIR:-./data}:/data:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    cpus: ${WLM_CPUS:-1}
+    mem_limit: ${WLM_MEMORY:-256m}
+    pids_limit: ${WLM_PIDS:-512}
+    ulimits:
+      nofile: ${WLM_NOFILE:-4096}
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

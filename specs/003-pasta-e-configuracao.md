@@ -1,0 +1,102 @@
+# 003 — Pasta montada e configuração
+
+Status: aprovada
+Depende de: 000, 001
+
+## Contexto
+A pasta montada é a interface principal do produto. Este documento define o formato dos arquivos, como o modo é escolhido e as variáveis de ambiente.
+
+## Estrutura de um servidor MCP
+
+```
+INSTRUCTIONS.md          instruções do servidor, devolvidas ao cliente
+server.json | .yaml      identidade e opções (opcional)
+tools.json | .yaml       tools, em arquivo central
+tools/<nome>.json|.yaml  uma tool por arquivo
+skills/<nome>/SKILL.md   skill e seus arquivos auxiliares
+prompts/<nome>.md        prompts
+resources/**             arquivos publicados como resources
+resources.json | .yaml   título e descrição dos resources (opcional)
+```
+
+Todos os itens são opcionais.
+
+## Requisitos
+
+### Formatos
+- RF-01: se existirem as versões JSON e YAML do mesmo arquivo, o servidor emite um aviso e considera apenas o JSON, mesmo que o JSON seja inválido. A regra vale para todo o projeto.
+- RF-02: a extensão YAML aceita é `.yaml`. Um arquivo `.yml` é ignorado, com aviso.
+- RF-03: arquivos e pastas iniciados por ponto são ignorados.
+- RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada.
+
+### Modo de operação
+- RF-05: com `WLM_MODE=single`, a raiz é um servidor MCP em `/mcp`.
+- RF-06: com `WLM_MODE=multi`, cada subpasta é um servidor MCP em `/<pasta>/mcp`.
+- RF-07: com `WLM_MODE=auto`, o padrão, a raiz decide no carregamento:
+  1. se tiver `INSTRUCTIONS.md`, `tools.json`, `tools.yaml` ou uma das pastas `tools`, `skills`, `prompts` ou `resources`, o modo é único;
+  2. senão, se alguma subpasta tiver algum desses itens, o modo é vários;
+  3. senão, o modo é único.
+- RF-08: o modo escolhido e o motivo vão para o log. Trocar de modo exige reiniciar o container.
+- RF-09: no modo vários, pastas de servidor criadas ou removidas são percebidas sem reiniciar.
+- RF-10: no modo vários, o nome da pasta deve casar com `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` e não pode ser `mcp`, `sse`, `messages`, `healthz` nem `metrics`. Nome inválido: a pasta é ignorada, com aviso.
+
+### `server.json` ou `server.yaml`
+
+```yaml
+name: suporte-acme          # padrão: nome da pasta; no modo único, white-label-mcp
+title: Suporte da Acme      # padrão: igual a name
+version: 1.2.0              # padrão: 0.0.0
+token:                      # opcional; use uma das três formas
+  file: /run/secrets/acme   # arquivo que contém o token
+  # env: TOKEN_ACME         # variável de ambiente que contém o token
+  # value: texto            # valor direto; gera aviso no log
+limits:                     # opcional; substitui o padrão neste servidor
+  toolTimeout: 30s
+  toolMaxOutput: 128KiB
+skillTools: true            # publica as skills também como tools
+```
+
+Mais de uma forma em `token` torna o arquivo inválido. As regras de acesso estão em [008](008-acesso-ip-e-limites.md).
+
+## Variáveis de ambiente
+
+| Variável | Padrão | Função |
+|---|---|---|
+| `WLM_ROOT` | `/data` | Pasta montada |
+| `WLM_LISTEN` | `0.0.0.0:8080` | Endereço HTTP |
+| `WLM_MODE` | `auto` | `auto`, `single` ou `multi` |
+| `WLM_TOKEN` | vazio | Token global |
+| `WLM_TOKEN_FILE` | vazio | Arquivo com o token global |
+| `WLM_REFRESH_MODE` | `poll` | `poll`, `watch` ou `off` |
+| `WLM_REFRESH_INTERVAL` | `30s` | Intervalo entre checagens |
+| `WLM_IDLE_TIMEOUT` | `2m` | Tempo sem uso até liberar a RAM |
+| `WLM_CACHE_MAX_BYTES` | `16MiB` | Teto global do cache |
+| `WLM_CACHE_MAX_FILE` | `512KiB` | Maior arquivo mantido em cache |
+| `WLM_TOOL_TIMEOUT` | `30s` | Tempo máximo de uma tool |
+| `WLM_TOOL_MAX_OUTPUT` | `128KiB` | Saída máxima de uma tool |
+| `WLM_TOOL_MAX_PER_IP` | `30` | Tools simultâneas por IP do cliente |
+| `WLM_TOOL_MAX_TOTAL` | `100` | Tools simultâneas no container |
+| `WLM_SKILL_TOOLS` | `true` | Publica skills também como tools |
+| `WLM_SESSION_TIMEOUT` | `30m` | Validade de sessão antiga sem uso |
+| `WLM_SESSION_MAX` | `1000` | Sessões antigas simultâneas |
+| `WLM_ALLOWED_ORIGINS` | vazio | Origens de navegador aceitas, separadas por vírgula |
+| `TRUSTED_PROXIES` | vazio | Proxies confiáveis; vazio confia nas faixas privadas |
+| `WLM_METRICS_LISTEN` | vazio | Endereço das métricas; vazio desliga |
+| `WLM_LOG_LEVEL` | `info` | `error`, `warn`, `info` ou `debug` |
+
+- RF-11: `WLM_TOKEN` e `WLM_TOKEN_FILE` juntas impedem a inicialização.
+- RF-12: valor inválido em qualquer variável impede a inicialização, com mensagem que cita a variável. O valor de um token nunca aparece na mensagem.
+- RF-13: variável vazia equivale a ausente.
+- RF-14: durações aceitam `ms`, `s`, `m` e `h`; tamanhos aceitam `KiB` e `MiB`.
+
+## Critérios de aceite
+- [ ] Teste para cada ramo da autodetecção, incluindo raiz com `tools/` e subpastas com servidores.
+- [ ] JSON inválido ao lado de YAML válido deixa o item fora do ar e registra aviso.
+- [ ] Link simbólico para fora da pasta não é lido.
+- [ ] Cada variável tem teste de valor padrão, válido e inválido.
+
+## Fora de escopo
+Recarregar variáveis de ambiente sem reiniciar.
+
+## Decisões relacionadas
+- [0005](decisions/0005-modos-de-servidor.md), [0006](decisions/0006-formato-da-pasta.md), [0013](decisions/0013-detalhes-provisorios.md)

@@ -1,0 +1,69 @@
+# 007 — Prompts, resources e skills
+
+Status: aprovada
+Depende de: 003, 004, 005
+
+## Contexto
+Os três tipos de conteúdo são arquivos somente leitura. Cada um segue a forma mais simples de escrever à mão.
+
+## Prompts
+
+```markdown
+---
+description: Revisa um texto
+arguments:
+  - name: texto
+    description: Texto a revisar
+    required: true
+---
+Revise o texto a seguir: {{texto}}
+```
+
+- RF-01: `prompts/<nome>.md` publica o prompt `<nome>`, com nome no formato `^[A-Za-z0-9_-]{1,64}$`.
+- RF-02: o corpo vira uma mensagem de texto do papel `user`.
+- RF-03: `{{argumento}}` é trocado pelo valor informado, uma única vez; o valor não é interpretado de novo.
+- RF-04: argumento obrigatório ausente é erro. Argumento opcional ausente vira texto vazio.
+- RF-05: `{{nome}}` no corpo sem argumento declarado torna o prompt inválido.
+
+## Resources
+- RF-06: todo arquivo em `resources/`, inclusive em subpastas, é publicado com URI `wlm://resources/<caminho>`, com os caracteres especiais codificados.
+- RF-07: o tipo vem da extensão; sem extensão conhecida, `text/plain` para UTF-8 válido e `application/octet-stream` nos demais.
+- RF-08: conteúdo UTF-8 é devolvido em `text`; o restante, em `blob` Base64.
+- RF-09: `resources.json/yaml` acrescenta título, descrição e tipo por caminho. Caminho inexistente gera aviso.
+
+```yaml
+resources:
+  manual/instalacao.md:
+    title: Manual de instalação
+    description: Passo a passo para novos clientes
+```
+
+- RF-10: caminho com `..` ou que saia de `resources/` responde como recurso inexistente (`-32602` na versão 2026-07-28; `-32002` nas anteriores).
+
+## Skills
+Uma skill é uma pasta em `skills/` com `SKILL.md`, no formato Agent Skills.
+
+### Extensão oficial
+- RF-11: o servidor declara `io.modelcontextprotocol/skills` e implementa `skills/list` e `skills/get`. Os arquivos são lidos por `resources/read` em `skill://<nome>/<arquivo>`.
+- RF-12: o nome da pasta deve ser igual ao campo `name` do cabeçalho; `name` e `description` são obrigatórios.
+- RF-13: cada entrada lista todos os arquivos da skill com `digest` SHA-256 e `size`. O digest é calculado em partes na primeira listagem; em cache ficam só os digests, não os conteúdos.
+- RF-14: se um arquivo mudou desde o cálculo do digest, a entrada da skill é refeita antes da leitura seguinte.
+- RF-15: skill com mais de 512 arquivos ou 16 MiB no total é inválida, conforme os limites da extensão.
+
+### Tools automáticas
+- RF-16: como o suporte dos clientes à extensão ainda está em implantação, o servidor publica também `list_skills` (nome e descrição) e `read_skill` (parâmetros `name` e `file`, com `SKILL.md` como padrão).
+- RF-17: as duas só aparecem quando há skills e podem ser desligadas por `WLM_SKILL_TOOLS` ou por `skillTools` no arquivo do servidor, que vale sobre a variável.
+- RF-18: tool do usuário com o mesmo nome vale sobre a automática, com aviso.
+- RF-19: elas não criam processos nem contam nos limites de execução. A saída respeita o limite de tamanho de tools.
+
+## Critérios de aceite
+- [ ] O digest de cada arquivo confere com o conteúdo devolvido por `resources/read`.
+- [ ] Listar skills não deixa o conteúdo dos arquivos auxiliares no cache.
+- [ ] Tentativas de sair de `resources/` e `skills/` falham, inclusive com codificação de URL e links simbólicos.
+- [ ] Um cliente sem a extensão lista e lê uma skill pelas tools automáticas.
+
+## Fora de escopo
+Prompts com várias mensagens ou imagens, modelos de URI e `resources/directory/read`.
+
+## Decisões relacionadas
+- [0006](decisions/0006-formato-da-pasta.md), [0011](decisions/0011-publicacao-de-skills.md)

@@ -1,0 +1,45 @@
+# 009 — Imagens e distribuição
+
+Status: aprovada
+Depende de: 001, 003
+
+## Contexto
+A imagem Docker é a forma de entrega do produto. A variante mínima serve à meta de baixo consumo; a completa evita que o usuário monte uma imagem só para ter Python ou Node.
+
+## Variantes
+
+| Variante | Conteúdo | Tags da versão 0.1.0 |
+|---|---|---|
+| Mínima | Alpine, binário, sh, bash, curl, jq | `0.1.0`, `0.1`, `latest` |
+| Completa | Mínima, mais Python e Node | `0.1.0-full`, `0.1-full`, `full` |
+
+## Requisitos
+- RF-01: as duas variantes saem para `linux/amd64` e `linux/arm64`.
+- RF-02: as imagens são publicadas em `ghcr.io/patrickbrandao/white-label-mcp` e `docker.io/tmsoftbrasil/white-label-mcp`, com o mesmo conteúdo.
+- RF-03: a publicação ocorre só por tag de versão no Git, no formato `vX.Y.Z`. Versões de pré-lançamento não movem `latest` nem `full`.
+- RF-04: o binário é estático, compilado em um estágio separado, com as dependências antes do código para aproveitar o cache de construção.
+- RF-05: o processo roda com usuário sem privilégios, UID e GID 10001, e escuta na porta 8080.
+- RF-06: a imagem funciona com a raiz somente leitura. A pasta de conteúdo é montada em `/data`, somente leitura, e `/tmp` e `/run` são `tmpfs`, disponíveis para as tools.
+- RF-07: a imagem define `HEALTHCHECK` com o próprio binário (`white-label-mcp healthcheck`).
+- RF-08: um usuário pode estender a imagem com `FROM` e instalar os binários de que suas tools precisam.
+- RF-09: versões de base do Alpine, Python e Node são fixadas no `Dockerfile`.
+
+## Compose
+O [docker-compose.yml](../docker-compose.yml) da raiz é o exemplo de referência: raiz somente leitura, sem privilégios adicionais, limites de CPU, memória, processos e arquivos abertos, com valores ajustáveis por `.env`. O [.env.example](../.env.example) lista as variáveis, sem segredos.
+
+O padrão de 256 MB de memória no compose reserva espaço para os processos das tools. A meta de 32 MB vale para o servidor e é medida à parte.
+
+## Versionamento
+SemVer. Antes da 1.0.0, uma quebra de compatibilidade muda o segundo número e é destacada no `CHANGELOG.md`. São contrato público: formato da pasta, variáveis de ambiente, URLs e tags das imagens.
+
+## Critérios de aceite
+- [ ] As duas variantes iniciam nas duas plataformas com raiz somente leitura e sem privilégios.
+- [ ] `docker compose config` valida o arquivo de exemplo.
+- [ ] Uma tool em Bash roda na mínima; uma em Python e outra em Node rodam na completa.
+- [ ] As imagens nos dois registros têm o mesmo digest por plataforma.
+
+## Fora de escopo
+Pacotes para sistemas operacionais, binários avulsos, Helm chart, assinatura de imagens e SBOM.
+
+## Decisões relacionadas
+- [0001](decisions/0001-decisoes-iniciais.md), [0013](decisions/0013-detalhes-provisorios.md)

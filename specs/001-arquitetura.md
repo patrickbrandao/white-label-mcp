@@ -1,0 +1,64 @@
+# 001 — Arquitetura
+
+Status: aprovada
+Depende de: 000
+
+## Contexto
+Um único processo, sem estado persistente, que lê uma pasta e fala MCP por HTTP. Um binário dividido em módulos basta para esse porte e gasta menos RAM do que serviços separados.
+
+## Componentes
+
+| Módulo | Responsabilidade | Dono dos dados |
+|---|---|---|
+| `src/config` | Variáveis de ambiente, validação e valores padrão | Configuração do processo |
+| `src/transport` | Rotas HTTP, Streamable HTTP, HTTP+SSE, sessões antigas | Sessões e conexões |
+| `src/protocol` | Mensagens JSON-RPC, versões do MCP, métodos | Nenhum |
+| `src/access` | Token, IP do cliente, `Origin`, limites por IP | Contadores por IP |
+| `src/content` | Descoberta de servidores, leitura e validação de arquivos | Modelo do conteúdo |
+| `src/cache` | Cache em RAM, atualização e liberação | Conteúdo em memória |
+| `src/tools` | Execução de processos | Processos em andamento |
+| `src/observability` | Logs, métricas e `/healthz` | Métricas |
+
+`protocol` não conhece HTTP nem arquivos. `content` não conhece o protocolo. `main` liga os módulos.
+
+## Caminho de uma requisição
+1. `transport` recebe a requisição e identifica o servidor MCP pela URL.
+2. `access` resolve o IP, valida `Origin` e token.
+3. `protocol` interpreta a mensagem conforme a versão do cliente.
+4. `cache` entrega o conteúdo; se faltar, `content` lê e valida o arquivo.
+5. Em chamada de tool, `tools` executa o processo dentro dos limites.
+
+## Dados
+O servidor não grava dados. A pasta montada é somente leitura e é a única fonte de conteúdo. Sessões, contadores e cache vivem na RAM e se perdem ao reiniciar.
+
+## Falhas
+
+| Falha | Comportamento |
+|---|---|
+| Arquivo inválido | Só o item sai do ar; ver [005](005-cache-e-atualizacao.md) |
+| Pasta montada vazia | O servidor inicia no modo único, sem conteúdo, e registra aviso |
+| Pasta montada ausente ou ilegível | O processo encerra com erro que cita o caminho |
+| Configuração inválida | O processo encerra com erro que cita a variável |
+| Tool travada | Processo encerrado no tempo limite; ver [006](006-execucao-de-tools.md) |
+
+Ao receber `SIGTERM`, o servidor para de aceitar conexões, espera até 10 s pelas requisições em andamento, encerra as tools restantes e sai.
+
+## Stack
+- Rust estável (1.101.0 em 2026-12-27), com axum e tokio. Ver [0002](decisions/0002-linguagem-rust.md) e [0003](decisions/0003-protocolo-proprio.md).
+- O SDK oficial `rmcp` entra apenas como dependência de teste, no papel de cliente.
+- Imagens, plataformas e registros: [009](009-imagens-e-distribuicao.md).
+- Testes, logs e métricas: [010](010-qualidade-e-observabilidade.md).
+
+## Contratos
+O contrato externo é o próprio MCP, descrito em [004](004-protocolo-e-transportes.md). Não há OpenAPI, porque as únicas rotas fora do MCP são `/healthz` e `/metrics`.
+
+## Critérios de aceite
+- [ ] As dependências entre módulos seguem a tabela acima.
+- [ ] O processo encerra de forma limpa com `SIGTERM`.
+- [ ] Cada falha da tabela tem um teste.
+
+## Fora de escopo
+Banco de dados, mensageria, cache externo, migrations, backup e várias réplicas com sessões compartilhadas.
+
+## Decisões relacionadas
+- [0002](decisions/0002-linguagem-rust.md), [0003](decisions/0003-protocolo-proprio.md)

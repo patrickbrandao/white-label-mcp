@@ -1,0 +1,81 @@
+# 006 — Execução de tools
+
+Status: aprovada
+Depende de: 003, 004, 008
+
+## Contexto
+Tools executam comandos reais com parâmetros escritos por um agente. O texto do agente nunca pode ser interpretado como comando, e uma tool não pode esgotar a máquina nem ver segredos do servidor.
+
+## Declaração
+
+```yaml
+# tools/ping.yaml
+name: ping                  # opcional no arquivo individual; deve ser igual ao nome do arquivo
+description: Testa a resposta de um host
+command: ["ping", "-c", "{{count}}", "{{host}}"]
+params:
+  host:
+    type: string
+    description: Nome ou IP
+    required: true
+    pattern: "^[A-Za-z0-9.:-]+$"
+  count:
+    type: integer
+    default: 3
+    minimum: 1
+    maximum: 10
+env: none                   # none (padrão), all ou uma lista: [API_URL]
+timeout: 30s                # opcional
+```
+
+O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` obrigatório.
+
+## Requisitos
+
+### Descoberta
+- RF-01: as tools do arquivo central e as da pasta `tools/` se somam. Para o mesmo nome, vale o arquivo de `tools/`, com aviso no log.
+- RF-02: o nome casa com `^[A-Za-z0-9_-]{1,64}$`. Tipos aceitos em `params`: `string`, `integer`, `number`, `boolean` e lista desses tipos.
+- RF-03: `params` é publicado ao cliente como JSON Schema em `inputSchema`.
+
+### Montagem do comando
+- RF-04: o processo é criado sem shell. Cada elemento de `command` é um argumento, e o valor de um parâmetro nunca se divide em dois.
+- RF-05: um parâmetro do tipo lista, sozinho em um elemento, vira um argumento por item. Dentro de um elemento maior, é inválido.
+- RF-06: elemento com parâmetro opcional não informado e sem `default` é omitido.
+- RF-07: os valores são validados contra `params` antes de criar o processo. Parâmetro desconhecido é erro.
+- RF-08: texto iniciado por `-` é recusado, para não virar opção do comando, salvo com `allowLeadingDash: true` no parâmetro.
+- RF-09: o primeiro elemento de `command` é fixo, sem parâmetros. Se começar com `./`, é relativo à raiz do servidor MCP.
+- RF-10: o diretório de trabalho é a raiz do servidor MCP; a entrada padrão fica fechada.
+
+### Ambiente e segredos
+- RF-11: por padrão, a tool não recebe variáveis do container. `env: all` herda todas, e uma lista herda só as citadas.
+- RF-12: um `PATH` fixo está sempre presente, para que os comandos sejam encontrados.
+- RF-13: tokens nunca são repassados. `WLM_TOKEN`, `WLM_TOKEN_FILE` e toda variável citada em `token.env` são removidas, mesmo com `env: all` ou se listadas.
+- RF-14: o processo do servidor impede que tools leiam seu ambiente por `/proc`, desligando o atributo `dumpable` no Linux.
+
+### Limites
+- RF-15: ao vencer o tempo limite, o grupo de processos inteiro recebe `SIGTERM` e, após 2 s, `SIGKILL`. O resultado é erro de tempo esgotado. O campo `timeout` da tool vale sobre o do servidor, e este sobre `WLM_TOOL_TIMEOUT`.
+- RF-16: a saída somada é cortada no limite e o resultado informa o corte. O processo segue até terminar ou vencer o tempo.
+- RF-17: cada IP de cliente executa até `WLM_TOOL_MAX_PER_IP` tools ao mesmo tempo, e o container, até `WLM_TOOL_MAX_TOTAL`.
+- RF-18: chamadas acima desses limites esperam em fila por ordem de chegada, por até o tempo limite da tool. A fila comporta 100 chamadas no container; além disso, a resposta é erro imediato.
+
+### Resultado
+- RF-19: saída com código 0 devolve a saída padrão como texto.
+- RF-20: código diferente de 0 devolve `isError: true`, com o código, a saída padrão e a saída de erro.
+- RF-21: bytes que não são UTF-8 são substituídos, sem falhar a chamada.
+
+## Riscos conhecidos
+- Uma tool lê tudo o que o usuário do container pode ler, inclusive `server.json`. Um token em `value` fica ao alcance dela; por isso `file` ou `env` são preferíveis.
+- Com `file`, o arquivo do token também é legível pela tool. A forma mais protegida é `env`.
+
+## Critérios de aceite
+- [ ] Parâmetros com `;`, `$()`, aspas, espaços e quebras de linha chegam intactos como um único argumento.
+- [ ] Um processo que cria filhos é encerrado por completo no tempo limite.
+- [ ] Nenhuma combinação de `env` expõe um token, nem a leitura de `/proc` do servidor.
+- [ ] A 31ª chamada simultânea do mesmo IP espera; a de outro IP executa.
+- [ ] Saída acima do limite volta cortada e sinalizada.
+
+## Fora de escopo
+Tools via HTTP, execução em outro container, sessões interativas e saída parcial durante a execução.
+
+## Decisões relacionadas
+- [0008](decisions/0008-execucao-de-tools.md), [0010](decisions/0010-ip-real-do-cliente.md), [0013](decisions/0013-detalhes-provisorios.md)

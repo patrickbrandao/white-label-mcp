@@ -1,0 +1,49 @@
+# 005 — Cache e atualização
+
+Status: aprovada
+Depende de: 003, 004
+
+## Contexto
+Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta de 32 MB. O servidor lê sob demanda, guarda o que foi pedido e devolve a memória quando ninguém usa.
+
+## Requisitos
+
+### Leitura
+- RF-01: nenhum arquivo de conteúdo é lido na inicialização. Ela apenas verifica quais nomes existem, para escolher o modo.
+- RF-02: na primeira requisição que precise de um item, o arquivo é lido, validado e guardado.
+- RF-03: requisições simultâneas do mesmo item ausente fazem uma única leitura.
+
+### Limites
+- RF-04: o teto de `WLM_CACHE_MAX_BYTES` é global, somando todos os servidores MCP do container.
+- RF-05: ao atingir o teto, sai o item usado há mais tempo, de qualquer servidor.
+- RF-06: arquivo maior que `WLM_CACHE_MAX_FILE` não entra no cache: é lido do disco a cada pedido e enviado em partes, sem ser carregado inteiro.
+- RF-07: arquivos de definição (`server`, `tools`, `resources`, `prompts/*.md`, `SKILL.md` e `INSTRUCTIONS.md`) acima de `WLM_CACHE_MAX_FILE` são inválidos.
+
+### Atualização
+- RF-08: em `poll`, o servidor MCP em uso é checado a cada `WLM_REFRESH_INTERVAL`. A checagem compara data e tamanho e relê só o que mudou, quando for pedido.
+- RF-09: em `watch`, avisos do sistema operacional invalidam o item. Se o aviso não estiver disponível no volume, o servidor registra aviso e passa a usar `poll`.
+- RF-10: em `off`, o conteúdo em cache não é checado; ele só é relido depois de liberado ou ao reiniciar.
+- RF-11: quando uma lista muda, clientes com canal de avisos aberto recebem a notificação correspondente.
+
+### Ociosidade
+- RF-12: um servidor MCP sem requisições por `WLM_IDLE_TIMEOUT` tem o cache liberado e para de ser monitorado. A próxima requisição recarrega e retoma o monitoramento.
+- RF-13: uma conexão aberta sem requisições não conta como uso. Tool em execução conta.
+- RF-14: na liberação, fica na RAM só um resumo das listas para cada servidor com canal de avisos aberto. Se o conteúdo mudou, o aviso sai na retomada.
+
+### Conteúdo inválido
+- RF-15: um item inválido sai do ar sozinho; o erro vai para o log com arquivo e motivo, uma vez por versão do arquivo.
+- RF-16: se havia versão válida em cache, ela continua valendo até a correção do arquivo ou a liberação da RAM.
+- RF-17: `server.json/yaml` inválido, sem versão válida em cache, deixa aquele servidor MCP indisponível, com 503. Ele define o acesso, e ignorá-lo poderia abrir um servidor protegido.
+
+## Critérios de aceite
+- [ ] Com o servidor ocioso, nenhuma leitura de disco ocorre após a liberação.
+- [ ] Após a liberação de um servidor, a memória do cache dele volta a zero nas métricas.
+- [ ] O cache nunca passa do teto sob carga com arquivos variados.
+- [ ] Alterar um arquivo em uso aparece ao cliente em até um intervalo de atualização.
+- [ ] Arquivo quebrado mantém a versão anterior e gera um único erro no log.
+
+## Fora de escopo
+Cache em disco ou compartilhado entre containers.
+
+## Decisões relacionadas
+- [0007](decisions/0007-cache-sob-demanda.md), [0013](decisions/0013-detalhes-provisorios.md)

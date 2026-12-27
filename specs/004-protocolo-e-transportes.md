@@ -1,0 +1,78 @@
+# 004 — Protocolo e transportes
+
+Status: aprovada
+Depende de: 001, 003
+
+## Contexto
+A versão 2026-07-28 do MCP removeu o `initialize` e as sessões, mas muitos clientes ainda usam as versões anteriores. O servidor atende os dois grupos, com implementação própria do protocolo.
+
+As fontes oficiais e a data da última leitura estão em [docs/padroes-mcp.md](../docs/padroes-mcp.md).
+
+## Versões atendidas
+
+| Versão | Transporte | Sessão | Instruções devolvidas em |
+|---|---|---|---|
+| 2026-07-28 | Streamable HTTP, só POST | não existe | `server/discover` |
+| 2025-11-25 | Streamable HTTP | `Mcp-Session-Id` | `initialize` |
+| 2025-06-18 | Streamable HTTP | `Mcp-Session-Id` | `initialize` |
+| 2025-03-26 | Streamable HTTP, com lotes JSON-RPC | `Mcp-Session-Id` | `initialize` |
+| 2024-11-05 | HTTP+SSE | conexão SSE | `initialize` |
+
+## Rotas
+
+| Rota no modo único | Rota no modo vários | Uso |
+|---|---|---|
+| `/mcp` | `/<pasta>/mcp` | Streamable HTTP, todas as versões |
+| `/sse` | `/<pasta>/sse` | Abertura da conexão HTTP+SSE |
+| `/messages` | `/<pasta>/messages` | Mensagens do cliente no HTTP+SSE |
+| `/healthz` | `/healthz` | Saúde do processo |
+
+Pasta inexistente responde 404.
+
+## Requisitos
+
+### Comuns
+- RF-01: o conteúdo de `INSTRUCTIONS.md` é devolvido no campo `instructions` de `server/discover` e de `initialize`. Sem o arquivo, o campo é omitido.
+- RF-02: `Origin` presente e não permitido responde 403. A regra de permissão está em [008](008-acesso-ip-e-limites.md).
+- RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413.
+- RF-04: `tools/list`, `prompts/list` e `resources/list` devolvem os itens em ordem alfabética estável, com paginação.
+- RF-05: respostas SSE incluem `X-Accel-Buffering: no`.
+
+### Versão 2026-07-28
+- RF-06: `server/discover` informa as versões atendidas no Streamable HTTP, as capacidades e a identidade do servidor.
+- RF-07: os cabeçalhos `MCP-Protocol-Version`, `Mcp-Method` e, em `tools/call`, `resources/read` e `prompts/get`, `Mcp-Name` são obrigatórios e devem coincidir com o corpo. Divergência ou ausência: 400 com o erro `HeaderMismatch` (`-32020`).
+- RF-08: versão não atendida: 400 com `UnsupportedProtocolVersion` (`-32022`) e a lista de versões atendidas.
+- RF-09: método desconhecido: 404 com `-32601`.
+- RF-10: resultados trazem `resultType: "complete"`. Os que a especificação define como armazenáveis trazem `ttlMs` igual ao intervalo de atualização e `cacheScope: "private"`. Com `WLM_REFRESH_MODE=off`, `ttlMs` usa 30 s.
+- RF-11: `subscriptions/listen` entrega avisos de mudança nas listas e nos resources assinados, com uma linha de comentário a cada 15 s para manter a conexão.
+- RF-12: fechar a conexão de uma chamada cancela a tool em execução.
+
+### Versões com `initialize`
+- RF-13: sem `MCP-Protocol-Version` e sem versão no corpo, uma requisição que não seja `initialize` é tratada como 2025-03-26.
+- RF-14: `initialize` negocia a versão, cria a sessão e devolve `Mcp-Session-Id` com valor aleatório de 128 bits ou mais.
+- RF-15: requisição sem o identificador responde 400; com identificador desconhecido ou expirado, 404, o que faz o cliente iniciar outra sessão.
+- RF-16: `GET` abre o canal de avisos do servidor e `DELETE` encerra a sessão.
+- RF-17: a sessão guarda apenas identificador, servidor, versão, IP de criação e instante do último uso.
+- RF-18: ao atingir `WLM_SESSION_MAX`, a sessão sem uso há mais tempo é encerrada.
+- RF-19: lotes JSON-RPC só são aceitos em 2025-03-26, com até 50 mensagens.
+
+### HTTP+SSE (2024-11-05)
+- RF-20: `GET /sse` abre a conexão e envia o evento `endpoint` com a URL de mensagens e um identificador aleatório.
+- RF-21: respostas chegam como eventos `message` nessa conexão; o POST em `/messages` responde 202.
+- RF-22: a URL do evento `endpoint` é relativa à origem, para funcionar atrás de proxy reverso.
+- RF-23: fechar a conexão encerra a sessão e as tools que ela iniciou.
+
+## Capacidades não oferecidas
+Roots, sampling, elicitation e logging do protocolo não são implementados. Os três primeiros não têm uso em um servidor de conteúdo; roots, sampling e logging estão obsoletos desde 2026-07-28.
+
+## Critérios de aceite
+- [ ] A suíte oficial de conformidade passa em 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28, nos cenários aplicáveis a servidores sem OAuth.
+- [ ] Testes próprios cobrem o ciclo HTTP+SSE: conexão, `endpoint`, `initialize`, chamada e encerramento.
+- [ ] Um cliente do SDK oficial lista e chama uma tool.
+- [ ] As rotas do modo vários passam nos mesmos testes do modo único.
+
+## Fora de escopo
+Transporte stdio, WebSocket e retomada de streams com `Last-Event-ID`.
+
+## Decisões relacionadas
+- [0003](decisions/0003-protocolo-proprio.md), [0004](decisions/0004-versoes-e-transportes.md), [0013](decisions/0013-detalhes-provisorios.md)
