@@ -7,7 +7,7 @@ Depende de: 003, 004
 Quem acessa o servidor pode executar as tools. O MVP protege por token opcional e precisa saber o IP real do cliente para aplicar limites e registrar logs, mesmo atrás de um proxy reverso.
 
 ## Token
-- RF-01: o token chega em `Authorization: Bearer <token>`. Token em URL não é aceito.
+- RF-01: o token chega em `Authorization: Bearer <token>`. Token em URL não é aceito. O esquema vale em qualquer caixa. `Authorization` vazio ou repetido é falha de token, exceto no acesso aberto, em que é ignorado.
 - RF-02: o token global (`WLM_TOKEN` ou `WLM_TOKEN_FILE`) é conferido primeiro e vale para todos os servidores MCP do container.
 - RF-03: se o global estiver ausente ou não conferir, é conferido o token de `server.json/yaml`, vindo de arquivo, variável de ambiente ou valor direto.
 - RF-04: o acesso é aberto apenas quando não há token global nem token do servidor. Nesse caso, um aviso vai para o log quando o servidor MCP é carregado.
@@ -26,8 +26,8 @@ Quem acessa o servidor pode executar as tools. O MVP protege por token opcional 
 
 ## `Origin`
 - RF-10: requisição sem `Origin` é aceita; clientes que não são navegadores não o enviam.
-- RF-11: com `Origin`, é aceita se a origem estiver em `WLM_ALLOWED_ORIGINS`. Com a variável vazia, só são aceitas origens em `localhost`, `127.0.0.1` ou `[::1]`.
-- RF-12: origem não aceita responde 403. Origens aceitas recebem os cabeçalhos CORS necessários.
+- RF-11: com `Origin`, é aceita se a origem estiver em `WLM_ALLOWED_ORIGINS`. Com a variável vazia, só são aceitas origens em `localhost`, `127.0.0.1` ou `[::1]`, em qualquer porta e esquema.
+- RF-12: origem não aceita, `null` ou cabeçalho repetido responde 403. Origens aceitas recebem os cabeçalhos CORS necessários.
 
 ## IP real do cliente
 O resultado é calculado uma vez por requisição e usado por limites, sessões e logs.
@@ -35,8 +35,8 @@ O resultado é calculado uma vez por requisição e usado por limites, sessões 
 - RF-13: com `TRUSTED_PROXIES` vazia, são confiáveis as faixas privadas da tabela abaixo. Com valor, valem somente os prefixos informados, separados por vírgula; IP isolado equivale a `/32` ou `/128`.
 - RF-14: entrada inválida em `TRUSTED_PROXIES` impede a inicialização, com mensagem que cita a entrada. A lista efetiva vai para o log de inicialização.
 - RF-15: se o IP da conexão não for confiável, ele é o IP do cliente e os cabeçalhos são ignorados.
-- RF-16: se for confiável, todas as ocorrências de `X-Forwarded-For` são unidas e percorridas da direita para a esquerda; a primeira entrada não confiável é o cliente. Se todas forem confiáveis, vale a mais à esquerda. Limite de 2048 caracteres e 30 entradas, mantendo as da direita.
-- RF-17: se `X-Forwarded-For` estiver ausente ou tiver entrada inválida, vale `X-Real-IP`, desde que contenha exatamente um IP. Na falta de ambos, vale o IP da conexão, com aviso de frequência limitada.
+- RF-16: se for confiável, todas as ocorrências de `X-Forwarded-For` são unidas e percorridas da direita para a esquerda; a primeira entrada não confiável é o cliente. Se todas forem confiáveis, vale a mais à esquerda. Limite de 2048 caracteres e 30 entradas, mantendo as da direita; uma entrada que não caiba inteira é descartada.
+- RF-17: se `X-Forwarded-For` estiver ausente ou tiver entrada inválida antes de achar o cliente, vale `X-Real-IP`, desde que apareça uma vez e contenha exatamente um IP. Na falta de ambos, vale o IP da conexão, com aviso de frequência limitada.
 - RF-18: antes de comparar, remove-se porta e zona, e IPv4 mapeado em IPv6 vira IPv4.
 - RF-19: `Forwarded`, `CF-Connecting-IP` e semelhantes são ignorados.
 - RF-20: todo log de requisição traz `client_ip`, `client_ip_source` (`x-forwarded-for`, `x-real-ip` ou `tcp`) e `peer_ip`.
