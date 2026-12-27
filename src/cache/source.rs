@@ -2,6 +2,8 @@
 
 use std::{path::Path, sync::Arc};
 
+use tokio::time::Instant;
+
 use super::{
     CacheSource,
     monitor::Use,
@@ -17,7 +19,7 @@ use crate::{
             Tool,
         },
         prompts::{self, Body as PromptBody, Prompts},
-        resources::{self, Cursor, File, FileBody, Meta, Resources},
+        resources::{self, Cursor, File, FileBody, FileLoad, Meta, Progress, Resources},
         server::{self, Secrets, Server},
         site::is_server_name,
         skills::{self, Digests, DigestsResult, Skills},
@@ -380,14 +382,19 @@ impl Store {
                 let valid = skills.valid_stamp(skill).ok_or(ItemError::NotFound)?;
                 main = (**path == *SKILL_FILE).then_some(valid);
             }
-            let wanted = Arc::clone(uri);
-            let load = self.fetch(
+            let mut file = FileLoad::new(Arc::clone(uri));
+            let load = self.fetch_in_steps(
                 name,
                 key.clone(),
-                |it: &File| main.is_none_or(|main| it.stamp == main),
+                |it: &File| {
+                    main.is_none_or(|main| it.stamp == main)
+                        && it.retry_at.is_none_or(|at| Instant::now() < at)
+                },
                 move |folder, previous: Option<&File>| match previous {
-                    Some(previous) if main == Some(previous.stamp) => Ok(Some(previous.clone())),
-                    _ => resources::load_file(folder, &wanted),
+                    Some(it) if main == Some(it.stamp) && it.retry_at.is_none() => {
+                        Ok(Progress::Done(Some(it.clone())))
+                    }
+                    _ => file.step(folder),
                 },
             );
             let file = load.await?;

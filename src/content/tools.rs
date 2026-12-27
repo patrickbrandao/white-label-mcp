@@ -1,6 +1,9 @@
 //! Declaração das tools: arquivo central e pasta `tools/`.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use serde_json::Value;
 
@@ -8,8 +11,8 @@ use super::{
     disk::{DiskError, Stamp},
     footprint::{block, shared},
     model::{
-        Command, Environment, LIST_SKILLS, List, Param, ParamType, Pattern, READ_SKILL, Scalar,
-        Template, Tool, compare, is_integer, is_item_name,
+        Command, Environment, LIST_SKILLS, List, PARAMS_MAX, Param, ParamType, Pattern, READ_SKILL,
+        Scalar, Template, Tool, compare, is_integer, is_item_name,
     },
     node::{Fields, Node},
     report::Journal,
@@ -96,10 +99,12 @@ impl Tools {
 pub fn load(folder: &Folder, previous: Option<&Tools>) -> Result<Tools, DiskError> {
     let scan = Scan::new(folder)?;
     let signature = scan.signature();
-    let old = |file: &str| {
-        let pieces = previous.map_or(&[][..], |it| &it.pieces);
-        pieces.iter().find(|piece| *piece.file == *file)
-    };
+    let known: HashMap<&str, &Piece> = previous
+        .iter()
+        .flat_map(|it| &it.pieces)
+        .map(|piece| (&*piece.file, piece))
+        .collect();
+    let old = |file: &str| known.get(file).copied();
     let mut pieces = Vec::new();
     let mut tools = Vec::new();
     let mut taken = BTreeSet::new();
@@ -239,6 +244,10 @@ fn tool(mut fields: Fields, name: &str) -> Result<Tool, String> {
     let description = fields.text("description")?;
     let params = match fields.take("params") {
         None => Vec::new(),
+        Some(Node::Map(params)) if params.len() > PARAMS_MAX => {
+            let reason = format_args!("there are more than {PARAMS_MAX} params");
+            return Err(fields.error(reason));
+        }
         Some(Node::Map(params)) => params
             .into_iter()
             .map(|(name, node)| param(&name, node))
@@ -261,8 +270,9 @@ fn tool(mut fields: Fields, name: &str) -> Result<Tool, String> {
     if program.as_str().is_empty() || program.params().next().is_some() {
         return Err(fields.error("the program in command must be fixed, without parameters"));
     }
+    let declared = params.iter().map(|it| (&*it.name, it)).collect();
     for argument in &texts {
-        check_argument(argument, &params).map_err(|reason| fields.error(reason))?;
+        check_argument(argument, &declared).map_err(|reason| fields.error(reason))?;
     }
     let environment = match fields.take("env") {
         None => Environment::None,
@@ -281,9 +291,9 @@ fn tool(mut fields: Fields, name: &str) -> Result<Tool, String> {
     Ok(Tool::command(name, description.as_deref(), command))
 }
 
-fn check_argument(argument: &Template, params: &[Param]) -> Result<(), String> {
+fn check_argument(argument: &Template, params: &HashMap<&str, &Param>) -> Result<(), String> {
     for name in argument.params() {
-        let Some(param) = params.iter().find(|param| *param.name == *name) else {
+        let Some(param) = params.get(name) else {
             return Err(format!("command uses {name:?}, which is not in params"));
         };
         if matches!(param.kind, ParamType::List(_)) && argument.sole_param().is_none() {
@@ -395,6 +405,21 @@ mod tests {
 
     fn load_all(folder: &TestFolder, previous: Option<&Tools>) -> Tools {
         load(&folder.open(), previous).unwrap()
+    }
+
+    #[test]
+    fn params_have_a_limit() {
+        let tool = |count: usize| {
+            let params = (0..count).map(|it| format!("  p{it}: {{type: string}}\n"));
+            format!("command: [x]\nparams:\n{}", params.collect::<String>())
+        };
+        let files = [
+            ("tools/ok.yaml", tool(PARAMS_MAX)),
+            ("tools/bad.yaml", tool(PARAMS_MAX + 1)),
+        ];
+        let folder = TestFolder::new(&files.each_ref().map(|(path, text)| (*path, &**text)));
+        assert_eq!(names(&load_all(&folder, None)), ["ok"]);
+        assert!(folder.log()[0].contains("more than 256 params"));
     }
 
     #[test]

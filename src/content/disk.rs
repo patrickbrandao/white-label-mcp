@@ -198,6 +198,11 @@ impl Dir {
         &self.0.path
     }
 
+    pub fn stamp(&self) -> Result<Stamp, DiskError> {
+        let stat = fs::fstat(&self.0.fd)?;
+        Ok(Stamp::of_stat(place_of(&self.0.path), &stat))
+    }
+
     /// A mesma pasta como limite: nada acima dela é alcançado, nem por links.
     pub fn confined(&self) -> Self {
         Self(Arc::new(OpenDir {

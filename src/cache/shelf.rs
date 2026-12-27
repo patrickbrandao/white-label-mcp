@@ -13,7 +13,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::value::{Key, ListKind, Name, Value};
+use super::value::{Content, Key, ListKind, Name, Value};
 use crate::content::{
     changes::{Change, ChangeHub},
     disk::Stamp,
@@ -25,12 +25,34 @@ use crate::content::{
 /// Valores retirados. Descarte-os depois de soltar a trava.
 pub type Garbage = Vec<Value>;
 /// Resultado de uma leitura, entregue a todos os que esperam por ela.
-pub type Flight = watch::Receiver<Option<Result<Option<Value>, LoadFailed>>>;
+pub type Flight = watch::Receiver<Option<Result<Option<Landed>, LoadFailed>>>;
+
+/// Valor lido. Enquanto não chega a quem o pediu, o conteúdo conta como em uso.
+#[derive(Clone, Debug)]
+pub struct Landed {
+    pub value: Value,
+    _content: Option<Content>,
+}
+
+impl From<Value> for Landed {
+    fn from(value: Value) -> Self {
+        Self {
+            _content: value.content(),
+            value,
+        }
+    }
+}
 
 pub struct Shelf {
     max_bytes: u64,
+    /// De `servers` e de `leaving`.
     bytes: u64,
     items: usize,
+    /// O que saiu do cache enquanto era enviado a um cliente, com o tamanho.
+    /// Continua no teto até o envio terminar (005 RF-05).
+    leaving: Vec<(Value, u64)>,
+    /// Há uma tarefa que descarta o que terminou de ser enviado?
+    pub is_swept: bool,
     pub servers: HashMap<Name, State>,
     /// Do item usado há mais tempo ao mais recente.
     order: BTreeMap<u64, (Name, Key)>,
@@ -248,6 +270,8 @@ impl Shelf {
             max_bytes,
             bytes: 0,
             items: 0,
+            leaving: Vec::new(),
+            is_swept: false,
             servers: HashMap::new(),
             order: BTreeMap::new(),
             tick: 0,
@@ -261,6 +285,10 @@ impl Shelf {
 
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
     }
 
     pub fn items(&self) -> usize {
@@ -298,22 +326,20 @@ impl Shelf {
         Some((&entry.value, entry.stale))
     }
 
-    /// Guarda um item lido, abrindo espaço antes. Um item maior que o teto não
-    /// fica em cache.
+    /// Guarda um item lido, abrindo espaço antes. `false` se ele não couber: por
+    /// ser maior que o teto ou porque o resto está sendo enviado a clientes.
     #[must_use]
-    pub fn insert(&mut self, name: &Name, key: Key, value: Value) -> Garbage {
-        let mut garbage = Garbage::from_iter(self.remove(name, &key));
+    pub fn insert(&mut self, name: &Name, key: Key, value: Value) -> (Garbage, bool) {
         let cost = value.cost(&key);
-        if cost > self.max_bytes {
+        let mut garbage = match self.take(name, &key) {
+            // O conteúdo continua no cache, com o item novo.
+            Some((old, _)) if old.shares_content(&value) => vec![old],
+            Some((old, cost)) => Garbage::from_iter(self.retire(old, cost)),
+            None => Garbage::new(),
+        };
+        if !self.make_room(cost, &mut garbage) {
             garbage.push(value);
-            return garbage;
-        }
-        while self.bytes + cost > self.max_bytes {
-            let Some((_, (name, key))) = self.order.pop_first() else {
-                break;
-            };
-            garbage.extend(self.remove(&name, &key));
-            self.evictions += 1;
+            return (garbage, false);
         }
         self.tick += 1;
         let tick = self.tick;
@@ -330,22 +356,98 @@ impl Shelf {
         };
         state.entries.insert(key.clone(), entry);
         state.reconcile(&key);
-        garbage
+        (garbage, true)
+    }
+
+    /// Tira do cache os itens usados há mais tempo, até caberem mais `cost`
+    /// bytes. Se não for possível, não tira nenhum. O que está sendo enviado não
+    /// devolveria a RAM e fica.
+    fn make_room(&mut self, cost: u64, garbage: &mut Garbage) -> bool {
+        if cost > self.max_bytes {
+            return false;
+        }
+        if self.bytes + cost > self.max_bytes {
+            garbage.extend(self.sweep());
+        }
+        let mut excess = (self.bytes + cost).saturating_sub(self.max_bytes);
+        let (mut unused, mut used) = (Vec::new(), Vec::new());
+        for (tick, (name, key)) in &self.order {
+            if excess == 0 {
+                break;
+            }
+            let entry = self.servers.get(name).and_then(|it| it.entries.get(key));
+            let Some(entry) = entry else { continue };
+            if entry.value.is_in_use() {
+                used.push(*tick);
+            } else {
+                excess = excess.saturating_sub(entry.cost);
+                unused.push((Arc::clone(name), key.clone()));
+            }
+        }
+        if excess > 0 {
+            return false;
+        }
+        // Em uso agora: deixam de ser os mais antigos, e a próxima busca não
+        // passa por eles.
+        for tick in used {
+            if let Some((name, key)) = self.order.get(&tick).cloned() {
+                let _ = self.get(&name, &key);
+            }
+        }
+        self.evictions += unused.len() as u64;
+        for (name, key) in unused {
+            garbage.extend(self.remove(&name, &key));
+        }
+        true
     }
 
     #[must_use]
     pub fn remove(&mut self, name: &str, key: &Key) -> Option<Value> {
+        let (value, cost) = self.take(name, key)?;
+        self.retire(value, cost)
+    }
+
+    fn take(&mut self, name: &str, key: &Key) -> Option<(Value, u64)> {
         let state = self.servers.get_mut(name)?;
         let entry = state.entries.remove(key)?;
         state.bytes -= entry.cost;
         self.forget(&entry);
-        Some(entry.value)
+        Some((entry.value, entry.cost))
     }
 
     fn forget(&mut self, entry: &Entry) {
         self.bytes -= entry.cost;
         self.items -= 1;
         self.order.remove(&entry.tick);
+    }
+
+    /// Destino do que saiu do cache: o descarte ou, se estiver sendo enviado,
+    /// `leaving`.
+    fn retire(&mut self, value: Value, cost: u64) -> Option<Value> {
+        if !value.is_in_use() {
+            return Some(value);
+        }
+        self.bytes += cost;
+        self.leaving.push((value, cost));
+        None
+    }
+
+    /// Retira o que terminou de ser enviado.
+    #[must_use]
+    pub fn sweep(&mut self) -> Garbage {
+        let done = self
+            .leaving
+            .extract_if(.., |(value, _)| value.is_disposable());
+        let mut garbage = Garbage::new();
+        for (value, cost) in done {
+            self.bytes -= cost;
+            garbage.push(value);
+        }
+        garbage
+    }
+
+    pub fn has_leaving(&self) -> bool {
+        !self.leaving.is_empty()
     }
 
     /// Tira do cache tudo o que é de um servidor MCP.
@@ -357,7 +459,10 @@ impl Shelf {
         state.bytes = 0;
         let entries = std::mem::take(&mut state.entries);
         entries.values().for_each(|entry| self.forget(entry));
-        entries.into_values().map(|entry| entry.value).collect()
+        let entries = entries.into_values();
+        entries
+            .filter_map(|entry| self.retire(entry.value, entry.cost))
+            .collect()
     }
 
     /// Confere a contabilidade.
@@ -365,7 +470,8 @@ impl Shelf {
     pub fn assert_consistent(&self) {
         let entries = || self.servers.values().flat_map(|it| &it.entries);
         let cost: u64 = entries().map(|(key, it)| it.value.cost(key)).sum();
-        assert_eq!(self.bytes, cost);
+        let leaving: u64 = self.leaving.iter().map(|(_, cost)| cost).sum();
+        assert_eq!(self.bytes, cost + leaving);
         assert_eq!(self.servers.values().map(|it| it.bytes).sum::<u64>(), cost);
         assert_eq!(self.items, entries().count());
         assert_eq!(self.order.len(), self.items);

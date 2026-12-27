@@ -11,7 +11,7 @@ use super::{
     json::{push_base64, push_escaped},
 };
 use crate::content::{
-    model::{Piece, Prompt},
+    model::{Prompt, Segment},
     source::{Encoding, LoadFailed, PART_MAX, Part, PartReader},
 };
 
@@ -122,45 +122,16 @@ pub(super) struct Rendered {
     prompt: Arc<Prompt>,
     /// Um por argumento declarado, na mesma ordem. Ausente equivale a vazio.
     values: Vec<Option<String>>,
-    spans: Vec<Span>,
-    /// Trecho atual e quanto dele já saiu.
+    /// Trecho atual, de [`Prompt::segment`], e quanto dele já saiu.
     current: usize,
     position: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Span {
-    /// Trecho do corpo do prompt.
-    Body { start: usize, end: usize },
-    /// Índice em `values`.
-    Value(usize),
-}
-
 impl Rendered {
     pub fn new(prompt: Arc<Prompt>, values: Vec<Option<String>>) -> Self {
-        let mut start = 0;
-        let mut spans = Vec::new();
-        for piece in prompt.body().pieces() {
-            match piece {
-                Piece::Text(text) => {
-                    let end = start + text.len();
-                    spans.push(Span::Body { start, end });
-                    start = end;
-                }
-                Piece::Param(name) => {
-                    let mut arguments = prompt.info().arguments.iter();
-                    // Todo nome citado é declarado; `Prompt::new` conferiu.
-                    if let Some(index) = arguments.position(|it| *it.name == *name) {
-                        spans.push(Span::Value(index));
-                    }
-                    start += name.len() + "{{}}".len();
-                }
-            }
-        }
         Self {
             prompt,
             values,
-            spans,
             current: 0,
             position: 0,
         }
@@ -168,10 +139,10 @@ impl Rendered {
 
     fn fill(&mut self, out: &mut Vec<u8>) -> bool {
         let mut left = PART_MAX;
-        while let Some(span) = self.spans.get(self.current) {
-            let text = match *span {
-                Span::Body { start, end } => &self.prompt.body().as_str()[start..end],
-                Span::Value(index) => self.values[index].as_deref().unwrap_or_default(),
+        while let Some(segment) = self.prompt.segment(self.current) {
+            let text = match segment {
+                Segment::Text(text) => text,
+                Segment::Argument(index) => self.values[index].as_deref().unwrap_or_default(),
             };
             let part = prefix(&text[self.position..], left);
             push_escaped(out, part);

@@ -10,7 +10,8 @@ use std::{
 };
 
 use super::{
-    disk::{Content, Dir, DiskError, Found, Stamp, Trace},
+    disk::{Content, Dir, DiskError, Found, FoundFile, Stamp, TOO_MANY, Trace},
+    guard::Guards,
     model::Limits,
     node::{self, Format, Node},
     report::{Journal, Reports},
@@ -42,6 +43,7 @@ pub struct Site {
     /// Há token global? Só para o aviso de acesso aberto.
     pub global_token: bool,
     pub reports: Reports,
+    pub guards: Guards,
     /// Variável de ambiente do processo.
     pub variable: fn(&str) -> Option<OsString>,
 }
@@ -82,6 +84,7 @@ impl Site {
             skill_tools: config.skill_tools,
             global_token: config.token.is_some(),
             reports: Reports::default(),
+            guards: Guards::default(),
             variable: |name| std::env::var_os(name),
         };
         if multi {
@@ -102,7 +105,11 @@ impl Site {
         // Sem a pasta montada, nada se sabe dos servidores: não é uma remoção.
         let root = Dir::open(&self.root, trace).map_err(DiskError::Failed)?;
         let dir = if self.multi {
-            root.find_dir(name)?
+            let found = root.find_dir(name);
+            if matches!(found, Err(DiskError::Missing)) {
+                self.guards.folder_missing(name);
+            }
+            found?
         } else {
             root.clone()
         };
@@ -211,6 +218,16 @@ impl Folder {
         self.site.default_label(&self.name)
     }
 
+    /// Nome da pasta do servidor MCP. Vazio no modo único.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Versão da pasta: muda quando um item é criado, renomeado ou apagado nela.
+    pub fn stamp(&self) -> Result<Stamp, DiskError> {
+        self.dir.stamp()
+    }
+
     /// Pasta real do servidor MCP.
     pub fn path(&self) -> &Path {
         self.dir.path()
@@ -291,7 +308,8 @@ impl Folder {
         Ok(items)
     }
 
-    /// Nomes em uma pasta de definições. Vazio se ela não existir.
+    /// Nomes em uma pasta de definições. Vazio se ela não existir; falha se
+    /// passar de [`Site::max_items`].
     pub fn file_names(&self, folder: &str) -> Result<Vec<String>, DiskError> {
         let names = self
             .dir
@@ -302,6 +320,9 @@ impl Folder {
             Err(DiskError::Failed(error)) => {
                 return Err(self.failed(folder, DiskError::Failed(error)));
             }
+            // Uma lista vazia ou incompleta faria o cliente descartar o que já
+            // conhece (005 RF-18).
+            Err(error @ DiskError::Refused(TOO_MANY)) => return Err(self.failed(folder, error)),
             Err(error) => {
                 self.journal().disk(folder, None, &error);
                 return Ok(Vec::new());
@@ -321,15 +342,20 @@ impl Folder {
     /// Lê um arquivo de definição como texto. O erro interno é o motivo para o
     /// item ficar fora do ar, com a versão lida.
     pub fn read_text(&self, item: &Item) -> Result<TextResult, DiskError> {
+        self.read_found(item, self.dir.find_file(&item.file))
+    }
+
+    /// [`Self::read_text`] de um arquivo achado a partir de outro limite.
+    pub fn read_found(
+        &self,
+        item: &Item,
+        found: Result<FoundFile, DiskError>,
+    ) -> Result<TextResult, DiskError> {
         let invalid = |stamp, reason: String| Ok(Err((stamp, reason)));
         if let Err(reason) = item.stamp {
             return invalid(None, reason.to_owned());
         }
-        let content = self
-            .dir
-            .find_file(&item.file)
-            .and_then(|file| file.read(self.site.max_file));
-        match content {
+        match found.and_then(|file| file.read(self.site.max_file)) {
             Ok(Content::Whole(bytes, stamp)) => match String::from_utf8(bytes) {
                 Ok(mut text) => {
                     if text.starts_with('\u{feff}') {
@@ -357,7 +383,7 @@ impl Folder {
         }))
     }
 
-    /// Registra a falha passageira e a devolve.
+    /// Registra a falha e a devolve.
     pub fn failed(&self, file: &str, error: DiskError) -> DiskError {
         self.journal().disk(file, None, &error);
         error

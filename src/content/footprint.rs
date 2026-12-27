@@ -114,6 +114,7 @@ impl Footprint for Body {
         block(16 + size_of_val(&*self.prompt))
             + shared(&**self.prompt.info())
             + text(self.prompt.body().as_str())
+            + items(self.prompt.citations(), |_| 0)
     }
 }
 
@@ -266,6 +267,11 @@ mod tests {
         let skills = skills::load(&open, None).unwrap();
         let meta = resources::load_meta(&open, None).unwrap();
         let uri = ResourceUri::resource("a").unwrap();
+        let resources::Progress::Done(Some(file)) =
+            resources::FileLoad::new(Arc::new(uri)).step(&open).unwrap()
+        else {
+            panic!("the file must be ready");
+        };
         let skills::DigestsResult::Ready(digests) =
             skills::load_digests(&open, "a", &skills, None).unwrap()
         else {
@@ -287,10 +293,7 @@ mod tests {
             (tools::load(&open, None).unwrap().heap(), 4),
             (meta.heap(), 1),
             (resources::load(&open, &skills, &meta).unwrap().heap(), 1),
-            (
-                resources::load_file(&open, &uri).unwrap().unwrap().heap(),
-                1,
-            ),
+            (file.heap(), 1),
             (skills.heap(), 1),
             (digests.heap(), 1),
         ] {

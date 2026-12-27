@@ -1,9 +1,12 @@
 //! `server.json` ou `server.yaml`: identidade, acesso e limites.
 
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc, thread, time::Duration};
+
+use tokio::time::Instant;
 
 use super::{
     disk::{DiskError, Stamp},
+    guard::Known,
     model::{Identity, Limits},
     node::{Fields, Node},
     site::{Folder, Item, items_signature, signature},
@@ -15,6 +18,10 @@ const FILE: &str = "server";
 /// atômica. Lido pela metade, ele poderia ficar sem o token e abrir o acesso.
 const SETTLE: Duration = Duration::from_millis(50);
 const SETTLE_TRIES: usize = 20;
+/// Consultas durante [`SETTLE`].
+const SETTLE_LOOKS: u32 = 5;
+/// Intervalo entre as consultas a um arquivo que sumiu.
+const RECHECK: Duration = Duration::from_millis(500);
 
 /// O que o arquivo do servidor define, já com os valores padrão.
 #[derive(Clone, Debug)]
@@ -35,6 +42,11 @@ pub struct Loaded {
     pub server: Option<Arc<Server>>,
     /// Arquivo do segredo, que também é acompanhado.
     pub token_file: Option<Box<Path>>,
+    /// `server` veio de um arquivo, e não da falta dele.
+    is_declared: bool,
+    /// O arquivo sumiu ou não para de mudar: enquanto isso não se confirma, vale
+    /// a versão anterior, e o disco é consultado de novo neste momento.
+    recheck_at: Option<Instant>,
     signature: u64,
 }
 
@@ -56,31 +68,53 @@ struct Declaration {
 /// Lê o arquivo do servidor. `previous` continua valendo se o novo for
 /// inválido (005 RF-16), mas não se o segredo faltar (008 RF-05).
 pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskError> {
-    let item = settled(folder)?;
-    let (declaration, stamp) = match read(folder, item.as_ref())? {
-        Ok(read) => read,
-        Err((stamp, reason)) => {
-            let file = item.as_ref().map_or(FILE, |it| &it.file);
-            folder.journal().invalid(file, stamp, &reason);
-            let token_file = previous.and_then(|it| it.token_file.clone());
-            return Ok(Loaded {
-                server: previous.and_then(|it| it.server.clone()),
-                signature: file_signature(item.as_ref(), token_file.as_deref()),
-                token_file,
-            });
+    let guards = &folder.site.guards;
+    let (item, is_settled) = settled(folder)?;
+    let found = item.as_ref().map(|it| &*it.file);
+    let file = found.unwrap_or(FILE);
+    // Servidor sem arquivo não é uma versão válida (005 RF-17).
+    let previous = previous.filter(|it| it.is_declared);
+    let keep_previous = |recheck_at| {
+        let token_file = previous.and_then(|it| it.token_file.clone());
+        Loaded {
+            server: previous.and_then(|it| it.server.clone()),
+            is_declared: true,
+            recheck_at,
+            signature: file_signature(item.as_ref(), token_file.as_deref()),
+            token_file,
         }
     };
-    let file = item.as_ref().map_or(FILE, |it| &it.file);
+    let (declaration, stamp) = match read(folder, item.as_ref()) {
+        Ok(Ok(read)) => read,
+        // Sumiu depois de achado, ou falhou, já com o registro no log. A versão
+        // anterior sem arquivo não serve: este pode pedir um token.
+        Err(_) => return Ok(keep_previous(Some(Instant::now() + RECHECK))),
+        Ok(Err((stamp, reason))) => {
+            folder.journal().invalid(file, stamp, &reason);
+            // Ele pode ter sido escrito para proteger o servidor.
+            let variable = guards.variable(folder.name());
+            guards.protect(folder.name(), file, variable.as_deref());
+            return Ok(keep_previous(None));
+        }
+    };
     let token_file = match &declaration.secret {
         Some(Secret::File(path)) => Some(path.clone()),
         _ => None,
     };
-    // Antes de ler o segredo: se ele mudar no meio, a próxima checagem percebe.
-    let signature = file_signature(item.as_ref(), token_file.as_deref());
     let token_variable = match &declaration.secret {
         Some(Secret::Variable(name)) => Some(name.clone()),
         _ => None,
     };
+    if declaration.secret.is_some() {
+        guards.protect(folder.name(), file, token_variable.as_deref());
+    } else if !is_settled || !guards.may_open(folder.name(), found, folder.stamp().ok()) {
+        return Ok(keep_previous(Some(Instant::now() + RECHECK)));
+    }
+    if let Some(path) = &token_file {
+        settle_secret(path);
+    }
+    // Antes de ler o segredo: se ele mudar no meio, a próxima checagem percebe.
+    let signature = file_signature(item.as_ref(), token_file.as_deref());
     let server = match declaration.secret.as_ref().map(|it| resolve(it, folder)) {
         Some(Err(reason)) => {
             folder.journal().invalid(file, stamp, &reason);
@@ -104,12 +138,19 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
     }
     Ok(Loaded {
         server,
+        is_declared: item.is_some(),
+        recheck_at: None,
         token_file,
         signature,
     })
 }
 
 impl Loaded {
+    /// Vale sem uma nova consulta ao disco?
+    pub fn is_final(&self) -> bool {
+        self.recheck_at.is_none_or(|at| Instant::now() < at)
+    }
+
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
         let item = folder.definition(FILE)?;
         let signature = file_signature(item.as_ref(), self.token_file.as_deref());
@@ -126,18 +167,39 @@ fn file_signature(item: Option<&Item>, token_file: Option<&Path>) -> u64 {
     signature((items_signature(item), token_file.map(Stamp::of_path)))
 }
 
-/// Acha o arquivo e espera um pouco se ele acabou de mudar.
-fn settled(folder: &Folder) -> Result<Option<Item>, DiskError> {
+/// Acha o arquivo e espera um pouco se ele acabou de mudar ou de sumir. `false`
+/// se ele não parou de mudar: o que foi achado não basta para abrir o acesso.
+fn settled(folder: &Folder) -> Result<(Option<Item>, bool), DiskError> {
     let mut item = folder.definition(FILE)?;
+    // Só espera por um arquivo ausente se ele puder ter acabado de sumir.
+    let mut absences = match folder.site.guards.known(folder.name()) {
+        Known::Protected => 1,
+        Known::Nothing if folder.stamp()?.is_newer_than(SETTLE) => 1,
+        Known::Nothing | Known::Open | Known::Missing => SETTLE_LOOKS,
+    };
     for _ in 0..SETTLE_TRIES {
-        let stamp = item.as_ref().and_then(Item::version);
-        if !stamp.is_some_and(|it| it.is_newer_than(SETTLE)) {
+        let is_waiting = match &item {
+            Some(item) => item.version().is_some_and(|it| it.is_newer_than(SETTLE)),
+            None => absences < SETTLE_LOOKS,
+        };
+        if !is_waiting {
+            return Ok((item, true));
+        }
+        thread::sleep(SETTLE / SETTLE_LOOKS);
+        item = folder.definition(FILE)?;
+        absences = if item.is_none() { absences + 1 } else { 0 };
+    }
+    Ok((item, false))
+}
+
+/// O mesmo para o arquivo de um segredo, que também pode estar sendo trocado.
+fn settle_secret(path: &Path) {
+    for _ in 0..2 * SETTLE_LOOKS {
+        if Stamp::of_path(path).is_some_and(|it| !it.is_newer_than(SETTLE)) {
             break;
         }
-        std::thread::sleep(SETTLE / 5);
-        item = folder.definition(FILE)?;
+        thread::sleep(SETTLE / SETTLE_LOOKS);
     }
-    Ok(item)
 }
 
 type ReadResult = Result<(Declaration, Option<Stamp>), (Option<Stamp>, String)>;
@@ -261,8 +323,11 @@ pub fn load_secrets(folder: &Folder) -> Result<Option<Secrets>, DiskError> {
         let item = server.definition(FILE)?;
         match read(server, item.as_ref())? {
             Ok((declaration, _)) => {
-                if let Some(Secret::Variable(name)) = declaration.secret {
-                    variables.insert(name);
+                match declaration.secret {
+                    Some(Secret::Variable(name)) => drop(variables.insert(name)),
+                    Some(_) => {}
+                    // O arquivo que a citava pode estar sendo trocado.
+                    None => variables.extend(folder.site.guards.variable(server.name())),
                 }
             }
             Err((stamp, reason)) => {
@@ -318,8 +383,10 @@ fn for_each_server(
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::advance;
+
     use super::*;
-    use crate::content::site::testing::TestFolder;
+    use crate::content::{guard::ABSENCE, site::testing::TestFolder};
 
     fn load_one(text: &str) -> (Option<Arc<Server>>, Vec<String>) {
         let folder = TestFolder::new(&[("server.yaml", text)]);
@@ -481,6 +548,111 @@ mod tests {
         assert!(load_secrets(&folder.open()).unwrap().is_none());
 
         let folder = TestFolder::new(&[("server.yaml", "token: {env: TOKEN_A}")]);
+        let secrets = load_secrets(&folder.open()).unwrap().unwrap();
+        assert_eq!(*secrets.variables, ["TOKEN_A".into()]);
+    }
+
+    const TOKEN: &str = "token: {value: s3cret}";
+
+    fn token(loaded: &Loaded) -> Option<&str> {
+        let token = loaded.server.as_ref()?.token.as_ref()?;
+        Some(token.expose())
+    }
+
+    fn remove(folder: &TestFolder, path: &str) {
+        std::fs::remove_file(folder.path().join(path)).unwrap();
+    }
+
+    /// 005 RF-17: apagar e recriar o arquivo nunca abre o servidor.
+    #[tokio::test(start_paused = true)]
+    async fn missing_file_opens_a_protected_server_only_after_a_while() {
+        let folder = TestFolder::new(&[("server.yaml", TOKEN)]);
+        let first = load(&folder.open(), None).unwrap();
+        assert!(first.is_final());
+        remove(&folder, "server.yaml");
+        let second = load(&folder.open(), Some(&first)).unwrap();
+        assert_eq!(token(&second), Some("s3cret"));
+        assert!(second.is_final());
+        advance(RECHECK).await;
+        assert!(!second.is_final());
+        // Fora do cache, não há versão anterior: indisponível, nunca aberto.
+        assert!(load(&folder.open(), None).unwrap().server.is_none());
+
+        // A pasta ainda está mudando: a contagem recomeça.
+        folder.write("INSTRUCTIONS.md", "x");
+        advance(ABSENCE).await;
+        assert!(load(&folder.open(), None).unwrap().server.is_none());
+        folder.write("server.json", r#"{"token": {"value": "other"}}"#);
+        let third = load(&folder.open(), Some(&second)).unwrap();
+        assert_eq!(token(&third), Some("other"));
+
+        remove(&folder, "server.json");
+        assert!(load(&folder.open(), None).unwrap().server.is_none());
+        advance(ABSENCE).await;
+        let open = load(&folder.open(), Some(&third)).unwrap();
+        assert!(open.is_final() && open.server.unwrap().token.is_none());
+    }
+
+    /// O arquivo que protegia sumiu, e o outro formato não pede token.
+    #[tokio::test(start_paused = true)]
+    async fn other_format_does_not_open_a_protected_server_at_once() {
+        let json = r#"{"token": {"value": "s3cret"}}"#;
+        let folder = TestFolder::new(&[("server.json", json), ("server.yaml", "name: a")]);
+        let first = load(&folder.open(), None).unwrap();
+        remove(&folder, "server.json");
+        let second = load(&folder.open(), Some(&first)).unwrap();
+        assert_eq!(token(&second), Some("s3cret"));
+        advance(ABSENCE).await;
+        let third = load(&folder.open(), Some(&second)).unwrap();
+        assert_eq!(&*third.server.as_ref().unwrap().identity.name, "a");
+        assert_eq!(token(&third), None);
+
+        // Tirar o token do próprio arquivo vale na hora.
+        let folder = TestFolder::new(&[("server.yaml", TOKEN)]);
+        load(&folder.open(), None).unwrap();
+        folder.write("server.yaml", "name: a");
+        let open = load(&folder.open(), None).unwrap().server.unwrap();
+        assert!(open.token.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recreated_folder_is_not_open_while_it_is_copied() {
+        let files = [("a/server.yaml", TOKEN)];
+        let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]).named("a");
+        load(&folder.open(), None).unwrap();
+        remove(&folder, "a/server.yaml");
+        assert!(load(&folder.open(), None).unwrap().server.is_none());
+        std::fs::remove_dir(folder.path().join("a")).unwrap();
+        assert!(folder.site.open("a", &"a".into(), None).is_err());
+        advance(ABSENCE).await;
+        folder.write("a/prompts/x.md", "x");
+        assert!(load(&folder.open(), None).unwrap().server.is_none());
+        folder.write("a/server.yaml", TOKEN);
+        assert_eq!(token(&load(&folder.open(), None).unwrap()), Some("s3cret"));
+    }
+
+    /// 005 RF-17: a falta do arquivo não é uma versão válida.
+    #[test]
+    fn broken_file_closes_a_server_that_had_none() {
+        let folder = TestFolder::new(&[]);
+        let first = load(&folder.open(), None).unwrap();
+        assert!(first.server.is_some());
+        folder.write("server.yaml", "token: {valeu: x}");
+        let second = load(&folder.open(), Some(&first)).unwrap();
+        assert!(second.server.is_none());
+        folder.write("server.yaml", "[");
+        let third = load(&folder.open(), Some(&second)).unwrap();
+        assert!(third.server.is_none());
+        // Nem apagado: podia ser uma proteção mal escrita.
+        remove(&folder, "server.yaml");
+        assert!(load(&folder.open(), Some(&third)).unwrap().server.is_none());
+    }
+
+    #[test]
+    fn secret_variable_is_known_while_its_file_is_missing() {
+        let folder = TestFolder::new(&[("server.yaml", "token: {env: TOKEN_A}")]);
+        load(&folder.open(), None).unwrap();
+        remove(&folder, "server.yaml");
         let secrets = load_secrets(&folder.open()).unwrap().unwrap();
         assert_eq!(*secrets.variables, ["TOKEN_A".into()]);
     }

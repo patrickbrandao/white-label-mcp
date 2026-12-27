@@ -1,6 +1,6 @@
 //! Instruções e prompts, em Markdown.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use super::{
     disk::{DiskError, Stamp},
@@ -105,10 +105,14 @@ pub fn load(
     served: impl Fn(&str) -> Option<Arc<PromptInfo>>,
 ) -> Result<Prompts, DiskError> {
     let items = scan(folder)?;
+    let known: HashMap<&str, &Piece> = previous
+        .iter()
+        .flat_map(|it| &it.pieces)
+        .map(|piece| (&*piece.name, piece))
+        .collect();
     let mut pieces = Vec::with_capacity(items.len());
     for (name, item) in &items {
-        let old = previous.map_or(&[][..], |it| &it.pieces);
-        let old = old.iter().find(|piece| *piece.name == **name);
+        let old = known.get(name.as_str()).copied();
         let kept = old.and_then(|it| it.info.clone());
         let (stamp, info) = match old {
             Some(old) if old.stamp.is_some() && old.stamp == item.version() => (old.stamp, kept),

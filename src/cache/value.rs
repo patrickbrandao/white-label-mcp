@@ -9,8 +9,9 @@ use std::{
 use crate::content::{
     disk::DiskError,
     footprint::{Footprint, block, shared},
+    model::Prompt,
     prompts::{self, Body, Instructions, Prompts},
-    resources::{self, File, Meta, Resources},
+    resources::{self, File, FileBody, Meta, Resources},
     server::{self, Loaded, Secrets},
     site::Folder,
     skills::{self, Digests, Skills},
@@ -38,6 +39,14 @@ pub enum Key {
 }
 
 impl Key {
+    /// Nome no log do que só pode ser entregue inteiro.
+    pub fn file(&self) -> String {
+        match self {
+            Self::Prompt(name) => format!("prompts/{name}.md"),
+            _ => format!("{self:?}"),
+        }
+    }
+
     fn heap(&self) -> usize {
         match self {
             Self::Prompt(name) | Self::Skill(name) => block(16 + name.len()),
@@ -98,6 +107,13 @@ macro_rules! values {
                 (value + key.heap() + ENTRY + server) as u64
             }
 
+            /// Só quem chama tem este valor?
+            fn is_only_owner(&self) -> bool {
+                match self {
+                    $(Self::$name(value) => Arc::strong_count(value) == 1,)*
+                }
+            }
+
             pub fn is_same(&self, other: &Self) -> bool {
                 match (self, other) {
                     $((Self::$name(a), Self::$name(b)) => Arc::ptr_eq(a, b),)*
@@ -134,6 +150,69 @@ values!(
     File,
     Secrets,
 );
+
+/// Textos e arquivos que são enviados sem cópia. Um cliente lento os mantém na
+/// RAM mesmo depois de saírem do cache.
+#[derive(Clone, Debug)]
+pub enum Content {
+    Text(Arc<str>),
+    Blob(Arc<[u8]>),
+    Prompt(Arc<Prompt>),
+}
+
+impl Value {
+    pub fn content(&self) -> Option<Content> {
+        match self {
+            Self::File(it) => match &it.body {
+                FileBody::Text(text) => Some(Content::Text(Arc::clone(text))),
+                FileBody::Blob(bytes) => Some(Content::Blob(Arc::clone(bytes))),
+                FileBody::Large(_) => None,
+            },
+            Self::Body(it) => Some(Content::Prompt(Arc::clone(&it.prompt))),
+            Self::Instructions(it) => it.text.clone().map(Content::Text),
+            _ => None,
+        }
+    }
+
+    /// O conteúdo está sendo enviado, ou alguém vai recebê-lo?
+    pub fn is_in_use(&self) -> bool {
+        self.content().is_some_and(|it| it.owners() > 2)
+    }
+
+    /// Descartar este valor devolveria a RAM dele?
+    pub fn is_disposable(&self) -> bool {
+        self.is_only_owner() && !self.is_in_use()
+    }
+
+    pub fn shares_content(&self, other: &Self) -> bool {
+        match (self.content(), other.content()) {
+            (Some(Content::Text(a)), Some(Content::Text(b))) => Arc::ptr_eq(&a, &b),
+            (Some(Content::Blob(a)), Some(Content::Blob(b))) => Arc::ptr_eq(&a, &b),
+            (Some(Content::Prompt(a)), Some(Content::Prompt(b))) => Arc::ptr_eq(&a, &b),
+            _ => false,
+        }
+    }
+}
+
+impl Content {
+    /// Donos do conteúdo, contando `self`.
+    fn owners(&self) -> usize {
+        match self {
+            Self::Text(it) => Arc::strong_count(it),
+            Self::Blob(it) => Arc::strong_count(it),
+            Self::Prompt(it) => Arc::strong_count(it),
+        }
+    }
+
+    /// Bytes do arquivo que ficam na RAM.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Text(it) => it.len(),
+            Self::Blob(it) => it.len(),
+            Self::Prompt(it) => it.body().as_str().len(),
+        }
+    }
+}
 
 /// Lista que gera avisos de mudança.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

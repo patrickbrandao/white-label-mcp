@@ -397,6 +397,101 @@ async fn large_files_are_read_in_parts_and_never_kept() {
     assert_eq!(reader.next().await.unwrap_err(), LoadFailed);
 }
 
+// --- Conteúdo em envio -------------------------------------------------------
+
+const CROWDED: [(&str, &str); 3] = [
+    SINGLE,
+    ("WLM_CACHE_MAX_BYTES", "256KiB"),
+    ("WLM_CACHE_MAX_FILE", "128KiB"),
+];
+
+/// Duas pessoas lendo devagar ocupam o cache quase todo.
+async fn crowded() -> (Rig, Active, Vec<Body<super::Parts>>) {
+    let body = "x".repeat(100_000);
+    let files = ["a", "b", "c"].map(|name| (format!("resources/{name}"), body.clone()));
+    let mut files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    files.push(("prompts/large.md", &body));
+    files.push(("prompts/small.md", "small"));
+    let rig = Rig::with(&files, &CROWDED);
+    let active = rig.enter().await;
+    let mut held = Vec::new();
+    for name in ["a", "b"] {
+        held.push(active.read(&uri(name)).await.unwrap().body);
+    }
+    (rig, active, held)
+}
+
+/// 005 RF-05: sem espaço, o arquivo vai em partes; o que cabe continua em cache.
+#[tokio::test(start_paused = true)]
+async fn slow_readers_do_not_exceed_the_limit() {
+    let (rig, active, held) = crowded().await;
+    let limit = 256 * 1024;
+    for _ in 0..3 {
+        let Body::Parts { mut reader, .. } = active.read(&uri("c")).await.unwrap().body else {
+            panic!("there is no room for the file");
+        };
+        assert!(matches!(reader.next().await, Ok(Some(Part::Text(_)))));
+        assert!((200_000..=limit).contains(&rig.bytes()));
+        pass(Duration::from_secs(1)).await;
+    }
+    // Um corpo de prompt não tem como ir em partes.
+    let error = active.prompt("large").await.unwrap_err();
+    assert_eq!(error, ItemError::Failed);
+    assert!(active.prompt("small").await.is_ok());
+    // O que está sendo enviado não saiu do cache.
+    let before = rig.operations();
+    assert_eq!(text(&active, &uri("a")).await.unwrap().len(), 100_000);
+    assert_eq!(rig.operations(), before);
+
+    drop(held);
+    pass(Duration::from_secs(1)).await;
+    assert_eq!(text(&active, &uri("c")).await.unwrap().len(), 100_000);
+    assert!(active.prompt("large").await.is_ok());
+    assert!(rig.bytes() <= limit);
+}
+
+/// O que saiu do cache conta no teto até o fim do envio.
+#[tokio::test(start_paused = true)]
+async fn replaced_and_released_items_count_while_they_are_sent() {
+    let (rig, active, mut held) = crowded().await;
+    rig.write("resources/a", "new");
+    pass(INTERVAL).await;
+    assert_eq!(text(&active, &uri("a")).await.unwrap(), "new");
+    assert!(rig.bytes() > 200_000);
+    drop(active);
+    pass(IDLE).await;
+    assert_eq!(rig.source.server_bytes(""), 0);
+    assert!(rig.bytes() > 200_000);
+    for expected in [100_000..200_000, 0..1] {
+        held.pop();
+        pass(Duration::from_secs(1)).await;
+        assert!(expected.contains(&rig.bytes()), "{}", rig.bytes());
+    }
+}
+
+/// 005 RF-16 e RF-18: acima do limite de itens, vale a lista anterior.
+#[tokio::test(start_paused = true)]
+async fn folder_above_the_limit_keeps_the_previous_list() {
+    let variables = [
+        SINGLE,
+        ("WLM_CACHE_MAX_BYTES", "512KiB"),
+        ("WLM_CACHE_MAX_FILE", "1KiB"),
+    ];
+    let rig = Rig::with(&[("prompts/a.md", "x")], &variables);
+    let active = rig.enter().await;
+    assert_eq!(keys(&active.prompts().await.unwrap()), ["a"]);
+    for index in 0..1024 {
+        let path = rig.folder.path().join(format!("prompts/p{index}.md"));
+        std::fs::write(path, "x").unwrap();
+    }
+    pass(INTERVAL).await;
+    assert_eq!(keys(&active.prompts().await.unwrap()), ["a"]);
+    drop(active);
+    pass(IDLE).await;
+    let active = rig.enter().await;
+    assert_eq!(active.prompts().await.unwrap_err(), LoadFailed);
+}
+
 // --- Atualização -------------------------------------------------------------
 
 /// 005, critério de aceite: a mudança aparece em até um intervalo.

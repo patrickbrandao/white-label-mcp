@@ -8,11 +8,14 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{Semaphore, watch};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::{Instant, sleep},
+};
 
 use super::{
     Stats,
-    shelf::{Flight, Garbage, Shelf},
+    shelf::{Flight, Garbage, Landed, Shelf},
     value::{Key, Name, Opened, Unit, Value},
     watch::Watcher,
 };
@@ -20,15 +23,21 @@ use crate::{
     config::{Config, RefreshMode},
     content::{
         disk::{DiskError, Trace},
+        resources::Progress,
         server,
         site::{Folder, Site},
-        source::LoadFailed,
+        source::{LoadFailed, PART_MAX},
     },
 };
 
 /// Operações de disco simultâneas. Cada uma ocupa uma thread e, no pior caso, a
 /// RAM de um arquivo de `WLM_CACHE_MAX_FILE`, que ainda não está no cache.
 const DISK_MAX: usize = 4;
+/// Intervalo até descartar o que saiu do cache enquanto era enviado.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// Espera para tentar de novo guardar um arquivo que não coube no cache. Cada
+/// tentativa o lê inteiro.
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Store {
     pub site: Arc<Site>,
@@ -121,6 +130,24 @@ impl Store {
         load: impl FnOnce(&Folder, Option<&T>) -> Result<Option<T>, DiskError> + Send + 'static,
     ) -> Result<Option<Arc<T>>, LoadFailed> {
         let mut load = Some(load);
+        let step = move |folder: &Folder, previous: Option<&T>| {
+            // `Done` encerra a leitura: não há segunda chamada.
+            let load = load.take().ok_or(DiskError::Missing)?;
+            load(folder, previous).map(Progress::Done)
+        };
+        self.fetch_in_steps(name, key, is_valid, step).await
+    }
+
+    /// [`Self::fetch`] de um item cuja leitura é longa: `step` é chamada até
+    /// terminar, e o disco fica livre para outras leituras entre as chamadas.
+    pub async fn fetch_in_steps<T: Unit>(
+        self: &Arc<Self>,
+        name: &Name,
+        key: Key,
+        is_valid: impl Fn(&T) -> bool,
+        step: impl FnMut(&Folder, Option<&T>) -> Result<Progress<T>, DiskError> + Send + 'static,
+    ) -> Result<Option<Arc<T>>, LoadFailed> {
+        let mut step = Some(step);
         loop {
             let (mut flight, is_mine) = {
                 let mut shelf = self.shelf();
@@ -135,7 +162,7 @@ impl Store {
                 let place = (Arc::clone(name), key.clone());
                 if let Some(flight) = shelf.flights.get(&place) {
                     (flight.clone(), false)
-                } else if let Some(load) = load.take() {
+                } else if let Some(step) = step.take() {
                     let previous = cached.map(|(value, _)| Arc::clone(value));
                     let (sender, flight) = watch::channel(None);
                     shelf.flights.insert(place, flight.clone());
@@ -143,18 +170,18 @@ impl Store {
                     let (name, key) = (Arc::clone(name), key.clone());
                     // Em outra tarefa: quem pediu pode desistir, e os outros não.
                     tokio::spawn(async move {
-                        let result = store.load(&name, &key, previous, load).await;
+                        let result = store.load(&name, &key, previous, step).await;
                         // Ninguém mais espera, se der erro.
                         let _ = sender.send(Some(result));
                     });
                     (flight, true)
                 } else {
-                    // Só quem inicia a leitura consome `load`, e ele retorna.
+                    // Só quem inicia a leitura consome `step`, e ele retorna.
                     return Err(LoadFailed);
                 }
             };
             let result = landed(&mut flight).await?;
-            match result.as_ref().and_then(T::unwrap) {
+            match result.as_ref().and_then(|it| T::unwrap(&it.value)) {
                 // A leitura de outro pode ter partido de dados anteriores.
                 Some(value) if !is_mine && !is_valid(value) => {}
                 value => return Ok(value.map(Arc::clone)),
@@ -168,24 +195,34 @@ impl Store {
         name: &Name,
         key: &Key,
         previous: Option<Arc<T>>,
-        load: impl FnOnce(&Folder, Option<&T>) -> Result<Option<T>, DiskError> + Send + 'static,
-    ) -> Result<Option<Value>, LoadFailed> {
-        let old = previous.clone();
-        let loaded: Result<(bool, Loaded), LoadFailed> = self
-            .on_disk(name, None, move |folder| match folder {
-                Ok(folder) => {
-                    let value = load(&folder, old.as_deref());
-                    (true, value.map(|it| it.map(|it| T::wrap(Arc::new(it)))))
+        mut step: impl FnMut(&Folder, Option<&T>) -> Result<Progress<T>, DiskError> + Send + 'static,
+    ) -> Result<Option<Landed>, LoadFailed> {
+        let loaded: Result<(bool, Loaded), LoadFailed> = loop {
+            let old = previous.clone();
+            let work = self.on_disk(name, None, move |folder| {
+                let result = match folder {
+                    Ok(folder) => (true, step(&folder, old.as_deref())),
+                    Err(error) => (false, Err(error)),
+                };
+                (result, step)
+            });
+            match work.await {
+                Ok(((_, Ok(Progress::More)), next)) => step = next,
+                Ok(((has_folder, Ok(Progress::Done(value))), _)) => {
+                    let value = value.map(|it| T::wrap(Arc::new(it)));
+                    break Ok((has_folder, Ok(value)));
                 }
-                Err(error) => (false, Err(error)),
-            })
-            .await;
+                Ok(((has_folder, Err(error)), _)) => break Ok((has_folder, Err(error))),
+                Err(error) => break Err(error),
+            }
+        };
         if let Ok((false, Err(error))) = &loaded {
             // A pasta do servidor não pôde ser aberta.
             let label = self.label(name);
             self.site.journal(&label).disk("", None, error);
         }
         let mut garbage = Garbage::new();
+        let mut is_crowded = false;
         let mut shelf = self.shelf();
         shelf.flights.remove(&(Arc::clone(name), key.clone()));
         let result = match loaded {
@@ -195,9 +232,10 @@ impl Store {
                 {
                     shelf.label = Some(Arc::clone(&opened.label));
                 }
-                garbage = shelf.insert(name, key.clone(), value.clone());
+                let delivered = self.keep(&mut shelf, &mut garbage, name, key, value);
+                is_crowded = delivered.is_err();
                 self.after_load(&mut shelf, name);
-                Ok(Some(value))
+                delivered.map(Some)
             }
             Ok((has_folder, Ok(None) | Err(DiskError::Missing))) => {
                 garbage.extend(shelf.remove(name, key));
@@ -206,13 +244,79 @@ impl Store {
                 }
                 Ok(None)
             }
-            Ok((_, Err(_))) => previous.map(|it| Some(T::wrap(it))).ok_or(LoadFailed),
+            Ok((_, Err(_))) => previous
+                .map(|it| Some(T::wrap(it).into()))
+                .ok_or(LoadFailed),
             Err(LoadFailed) => Err(LoadFailed),
         };
+        self.sweep_later(&mut shelf);
         // O descarte do que saiu do cache não segura a trava.
         drop(shelf);
         drop(garbage);
+        if is_crowded {
+            let reason = "slow clients are holding the whole cache";
+            let label = self.label(name);
+            let journal = self.site.journal(&label);
+            journal.failed(&key.file(), &std::io::Error::other(reason));
+        }
         result
+    }
+
+    /// Guarda o que foi lido e o prepara para quem o pediu. Sem espaço, porque
+    /// clientes lentos ocupam o cache, um conteúdo grande não pode ser entregue
+    /// na RAM: um arquivo vai em partes, e o resto falha (005 RF-05).
+    fn keep(
+        &self,
+        shelf: &mut Shelf,
+        garbage: &mut Garbage,
+        name: &Name,
+        key: &Key,
+        value: Value,
+    ) -> Result<Landed, LoadFailed> {
+        let landed = Landed::from(value.clone());
+        let (removed, is_kept) = shelf.insert(name, key.clone(), value);
+        garbage.extend(removed);
+        // Um conteúdo pequeno é copiado para a resposta e não fica preso.
+        let size = landed.value.content().map_or(0, |it| it.size());
+        if is_kept || size <= PART_MAX {
+            return Ok(landed);
+        }
+        let Value::File(file) = &landed.value else {
+            // O que nunca caberia é entregue: só ocorre com um teto minúsculo.
+            return if landed.value.cost(key) > shelf.max_bytes() {
+                Ok(landed)
+            } else {
+                Err(LoadFailed)
+            };
+        };
+        let file = file.without_content(Instant::now() + RETRY_INTERVAL);
+        let value = Value::File(Arc::new(file));
+        let (removed, _) = shelf.insert(name, key.clone(), value.clone());
+        garbage.extend(removed);
+        Ok(value.into())
+    }
+
+    /// Descarta o que saiu do cache quando terminar de ser enviado. Não há aviso
+    /// do fim de um envio; a tarefa só existe enquanto houver algum.
+    pub fn sweep_later(self: &Arc<Self>, shelf: &mut Shelf) {
+        if !shelf.has_leaving() || std::mem::replace(&mut shelf.is_swept, true) {
+            return;
+        }
+        let store = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                sleep(SWEEP_INTERVAL).await;
+                let mut shelf = store.shelf();
+                let garbage = shelf.sweep();
+                shelf.is_swept = shelf.has_leaving();
+                let is_over = !shelf.is_swept;
+                drop(shelf);
+                drop(garbage);
+                if is_over {
+                    break;
+                }
+            }
+        });
     }
 
     /// A pasta do servidor não existe mais: encerra os canais e o esquece.
@@ -241,7 +345,8 @@ impl Store {
                 label,
             }))
         };
-        self.fetch(name, Key::Server, |_| true, load).await
+        let is_valid = |it: &Opened| it.loaded.is_final();
+        self.fetch(name, Key::Server, is_valid, load).await
     }
 
     /// O item será relido no próximo pedido.
@@ -253,7 +358,7 @@ impl Store {
 }
 
 /// Espera uma leitura terminar.
-async fn landed(flight: &mut Flight) -> Result<Option<Value>, LoadFailed> {
+async fn landed(flight: &mut Flight) -> Result<Option<Landed>, LoadFailed> {
     let result = flight.wait_for(Option::is_some).await;
     // Só há erro se o runtime estiver sendo encerrado.
     let result = result.map_err(|_| LoadFailed)?;

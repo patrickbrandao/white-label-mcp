@@ -10,7 +10,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::BTreeSet,
+    collections::HashMap,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
@@ -26,6 +26,8 @@ pub const SKILL_FILE: &str = "SKILL.md";
 /// Nomes das tools automáticas de skills (007 RF-16).
 pub const LIST_SKILLS: &str = "list_skills";
 pub const READ_SKILL: &str = "read_skill";
+/// Argumentos de um prompt ou parâmetros de uma tool.
+pub const PARAMS_MAX: usize = 256;
 
 /// Nome de tool, prompt, argumento ou parâmetro: `^[A-Za-z0-9_-]{1,64}$`.
 pub fn is_item_name(text: &str) -> bool {
@@ -270,6 +272,26 @@ impl Listed for PromptInfo {
 pub struct Prompt {
     info: Arc<PromptInfo>,
     body: Template,
+    /// Achadas uma vez, na carga: montar o prompt não procura nomes.
+    citations: Box<[Citation]>,
+}
+
+/// Onde o corpo cita um argumento.
+#[derive(Clone, Copy, Debug)]
+pub struct Citation {
+    /// Posição das chaves de abertura no corpo.
+    start: u32,
+    /// Índice em [`PromptInfo::arguments`].
+    argument: u32,
+}
+
+/// Trecho de um prompt, na ordem do texto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Segment<'a> {
+    /// Texto do corpo, que pode ser vazio.
+    Text(&'a str),
+    /// Índice em [`PromptInfo::arguments`].
+    Argument(usize),
 }
 
 impl Prompt {
@@ -279,19 +301,39 @@ impl Prompt {
         if !is_item_name(&info.name) {
             return Err(format!("invalid prompt name: {:?}", info.name));
         }
-        let mut names = BTreeSet::new();
-        for argument in &info.arguments {
+        if info.arguments.len() > PARAMS_MAX {
+            return Err(format!("there are more than {PARAMS_MAX} arguments"));
+        }
+        let mut names = HashMap::new();
+        for (argument, index) in info.arguments.iter().zip(0..) {
             if !is_item_name(&argument.name) {
                 return Err(format!("invalid argument name: {:?}", argument.name));
             }
-            if !names.insert(&*argument.name) {
+            if names.insert(&*argument.name, index).is_some() {
                 return Err(format!("repeated argument: {:?}", argument.name));
             }
         }
-        if let Some(name) = body.params().find(|name| !names.contains(name)) {
-            return Err(format!("the body uses an undeclared argument: {name:?}"));
+        let mut citations = Vec::new();
+        let mut position = 0;
+        for piece in body.pieces() {
+            position += match piece {
+                Piece::Text(text) => text.len(),
+                Piece::Param(name) => {
+                    let Some(&argument) = names.get(name) else {
+                        return Err(format!("the body uses an undeclared argument: {name:?}"));
+                    };
+                    let start = u32::try_from(position).map_err(|_| "the body is too large")?;
+                    citations.push(Citation { start, argument });
+                    name.len() + "{{}}".len()
+                }
+            };
         }
-        Ok(Self { info, body })
+        drop(names);
+        Ok(Self {
+            info,
+            body,
+            citations: citations.into(),
+        })
     }
 
     pub fn info(&self) -> &Arc<PromptInfo> {
@@ -302,6 +344,29 @@ impl Prompt {
         &self.body
     }
 
+    pub fn citations(&self) -> &[Citation] {
+        &self.citations
+    }
+
+    /// Trecho de número `index`: textos nos pares, argumentos nos ímpares.
+    /// `None` depois do último.
+    pub fn segment(&self, index: usize) -> Option<Segment<'_>> {
+        let next = self.citations.get(index / 2);
+        if index % 2 == 1 {
+            return next.map(|it| Segment::Argument(it.argument as usize));
+        }
+        let start = match (index / 2).checked_sub(1) {
+            None => 0,
+            Some(before) => {
+                let before = self.citations.get(before)?;
+                let name = &self.info.arguments[before.argument as usize].name;
+                before.start as usize + name.len() + "{{}}".len()
+            }
+        };
+        let end = next.map_or(self.body.0.len(), |it| it.start as usize);
+        Some(Segment::Text(&self.body.0[start..end]))
+    }
+
     /// Monta o texto com os valores de `value`. Argumento opcional ausente vira
     /// texto vazio; o erro traz o nome do primeiro obrigatório ausente.
     pub fn render<'v>(&self, value: impl Fn(&str) -> Option<&'v str>) -> Result<String, &str> {
@@ -310,11 +375,12 @@ impl Prompt {
                 return Err(&argument.name);
             }
         }
-        let pieces = self.body.pieces().map(|piece| match piece {
-            Piece::Text(text) => text,
-            Piece::Param(name) => value(name).unwrap_or_default(),
+        let segments = (0..).map_while(|index| self.segment(index));
+        let texts = segments.map(|segment| match segment {
+            Segment::Text(text) => text,
+            Segment::Argument(index) => value(&self.info.arguments[index].name).unwrap_or_default(),
         });
-        Ok(pieces.collect())
+        Ok(texts.collect())
     }
 }
 
@@ -877,6 +943,31 @@ mod tests {
             arguments: Box::default(),
         };
         assert!(Prompt::new(Arc::new(info), Template::new("")).is_err());
+
+        let names: Vec<_> = (0..=PARAMS_MAX).map(|it| format!("a{it}")).collect();
+        let arguments: Vec<_> = names.iter().map(|it| (it.as_str(), false)).collect();
+        assert!(prompt("", &arguments).unwrap_err().contains("256"));
+        assert!(prompt("", &arguments[1..]).is_ok());
+    }
+
+    #[test]
+    fn prompt_segments_alternate_text_and_arguments() {
+        let prompt = prompt("{{b}}{{a}}é{{b}}", &[("a", true), ("b", false)]).unwrap();
+        let segments: Vec<_> = (0..).map_while(|index| prompt.segment(index)).collect();
+        assert_eq!(
+            segments,
+            [
+                Segment::Text(""),
+                Segment::Argument(1),
+                Segment::Text(""),
+                Segment::Argument(0),
+                Segment::Text("é"),
+                Segment::Argument(1),
+                Segment::Text(""),
+            ]
+        );
+        assert_eq!(prompt.segment(100), None);
+        assert_eq!(prompt.segment(101), None);
     }
 
     #[test]

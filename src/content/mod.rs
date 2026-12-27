@@ -10,6 +10,7 @@
 //! - [`site`]: a pasta montada: modo, servidores MCP e arquivos de definição;
 //! - [`server`], [`tools`], [`prompts`], [`resources`] e [`skills`]: leitura e
 //!   validação de cada tipo de conteúdo;
+//! - [`guard`]: o que já se soube do acesso a cada servidor MCP;
 //! - [`disk`], [`tree`], [`node`], [`markdown`] e [`report`]: acesso ao disco,
 //!   formatos e avisos, comuns a todos;
 //! - [`footprint`]: RAM de cada valor, para o teto do cache.
@@ -23,6 +24,7 @@
 pub mod changes;
 pub mod disk;
 pub mod footprint;
+pub mod guard;
 pub mod markdown;
 pub mod memory;
 pub mod model;

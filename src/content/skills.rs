@@ -1,6 +1,6 @@
 //! Skills: cabeçalhos, limites e digests dos arquivos.
 
-use std::{io::Read, sync::Arc};
+use std::{collections::HashMap, io::Read, sync::Arc};
 
 use sha2::{Digest as _, Sha256};
 
@@ -80,7 +80,7 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
     for name in folder.file_names(FOLDER)? {
         let label = format!("{FOLDER}/{name}");
         let dir = match base.find_dir(&name) {
-            Ok(dir) => dir,
+            Ok(dir) => dir.confined(),
             Err(error) => {
                 if folder.journal().disk(&label, None, &error) {
                     return Err(error);
@@ -116,10 +116,14 @@ pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
 pub fn load(folder: &Folder, previous: Option<&Skills>) -> Result<Skills, DiskError> {
     let scan = scan(folder)?;
     let signature = summary(&scan);
+    let known: HashMap<&str, &Piece> = previous
+        .iter()
+        .flat_map(|it| &it.pieces)
+        .map(|piece| (&*piece.name, piece))
+        .collect();
     let mut pieces = Vec::with_capacity(scan.len());
     for (name, seen) in scan {
-        let old = previous.map_or(&[][..], |it| &it.pieces);
-        let old = old.iter().find(|piece| *piece.name == *name);
+        let old = known.get(name.as_str()).copied();
         let kept = || old.map_or((None, None), |it| (it.valid, it.info.clone()));
         let (valid, info) = match old {
             Some(old) if old.seen == seen => kept(),
@@ -176,7 +180,10 @@ fn read(
         format: Format::Yaml,
         stamp,
     };
-    let read = folder.read_text(&item)?;
+    let found = folder
+        .content(FOLDER)
+        .and_then(|base| base.find_dir(name)?.confined().find_file(SKILL_FILE));
+    let read = folder.read_found(&item, found)?;
     let info = read.and_then(|(text, stamp)| match parse(name, &text) {
         Ok(info) => Ok((Arc::new(info), stamp)),
         Err(reason) => Err((Some(stamp), reason)),
@@ -222,7 +229,9 @@ impl Skills {
 
     /// Versão do `SKILL.md` que está no ar.
     pub fn valid_stamp(&self, name: &str) -> Option<Stamp> {
-        let piece = self.pieces.iter().find(|piece| *piece.name == *name)?;
+        // A varredura segue a ordem dos nomes.
+        let found = self.pieces.binary_search_by(|it| (*it.name).cmp(name));
+        let piece = &self.pieces[found.ok()?];
         piece.info.as_ref().and(piece.valid)
     }
 }
@@ -259,7 +268,7 @@ pub fn load_digests(
     };
     let found = folder
         .content(FOLDER)
-        .and_then(|base| base.find_dir(name))
+        .and_then(|base| Ok(base.find_dir(name)?.confined()))
         .and_then(|dir| Ok((files(folder, &dir, name)?, dir)));
     let (seen, dir) = match found {
         Ok(found) => found,
@@ -346,7 +355,7 @@ impl Digests {
         let files = folder
             .content(FOLDER)
             .and_then(|base| base.find_dir(&**name))
-            .and_then(|dir| files(folder, &dir, name));
+            .and_then(|dir| files(folder, &dir.confined(), name));
         match files {
             Ok(files) => Ok(summary(files) == self.signature),
             Err(DiskError::Failed(error)) => Err(DiskError::Failed(error)),
@@ -484,6 +493,34 @@ mod tests {
             first.stamp("references/a.md")
         );
         assert_eq!(second.stamp("none"), None);
+    }
+
+    /// 003 RF-04: uma skill não publica arquivos de outra, mas pode ter os seus
+    /// em uma pasta iniciada por ponto.
+    #[test]
+    fn links_stay_inside_the_skill() {
+        let folder = TestFolder::new(&[
+            ("skills/review/..data/SKILL.md", &main("x")),
+            ("skills/review/..data/a.md", "abc"),
+            ("skills/other/secret.md", "s"),
+            ("skills/.hidden/secret.md", "s"),
+        ]);
+        folder.link("..data/SKILL.md", MAIN);
+        folder.link("..data/a.md", "skills/review/a.md");
+        folder.link("../other/secret.md", "skills/review/b.md");
+        folder.link("../.hidden", "skills/review/c");
+        let skills = load_all(&folder, None);
+        let digests = digests(&folder, &skills, None);
+        assert_eq!(paths(&digests), [SKILL_FILE, "a.md"]);
+
+        folder.link("../other/secret.md", "skills/linked/SKILL.md");
+        assert!(load_all(&folder, None).list.get("linked").is_none());
+        assert!(
+            folder
+                .log()
+                .join("\n")
+                .contains("skills/linked/SKILL.md: the link leaves")
+        );
     }
 
     #[test]

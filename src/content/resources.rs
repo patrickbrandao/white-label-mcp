@@ -3,8 +3,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::ErrorKind,
+    os::unix::fs::FileExt,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -22,6 +24,10 @@ use super::{
 const NAME: &str = "resources";
 const SKILLS: &str = "skills";
 const MARKDOWN: &str = "text/markdown";
+/// Tempo de disco de cada etapa ao percorrer um arquivo grande.
+const STEP_TIME: Duration = Duration::from_millis(10);
+/// Tentativas quando o arquivo muda durante a leitura.
+const TRIES: usize = 3;
 
 // --- Descrições --------------------------------------------------------------
 
@@ -235,13 +241,40 @@ pub fn load(folder: &Folder, skills: &Skills, meta: &Meta) -> Result<Resources, 
 pub struct File {
     pub stamp: Stamp,
     pub body: FileBody,
+    /// O arquivo cabe no cache, mas faltou espaço: é enviado do disco, e a partir
+    /// deste momento vale tentar guardá-lo de novo.
+    pub retry_at: Option<tokio::time::Instant>,
+}
+
+impl File {
+    fn new(stamp: Stamp, body: FileBody) -> Self {
+        Self {
+            stamp,
+            body,
+            retry_at: None,
+        }
+    }
+
+    /// O mesmo arquivo sem o conteúdo, para ser enviado em partes.
+    pub fn without_content(&self, retry_at: tokio::time::Instant) -> Self {
+        let encoding = match &self.body {
+            FileBody::Text(_) => Encoding::Text,
+            FileBody::Blob(_) => Encoding::Blob,
+            FileBody::Large(encoding) => *encoding,
+        };
+        Self {
+            stamp: self.stamp,
+            body: FileBody::Large(encoding),
+            retry_at: Some(retry_at),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum FileBody {
     Text(Arc<str>),
     Blob(Arc<[u8]>),
-    /// Acima do limite por arquivo: só o formato fica guardado.
+    /// Sem lugar no cache: só o formato fica guardado.
     Large(Encoding),
 }
 
@@ -251,7 +284,8 @@ fn find(folder: &Folder, uri: &ResourceUri) -> Result<FoundFile, DiskError> {
         ResourceUri::Resource { path } => folder.content(NAME)?.find_file(&**path),
         ResourceUri::Skill { name, path } => {
             let skill = folder.content(SKILLS)?.find_dir(&**name)?;
-            skill.find_file(&**path)
+            // Nem outra skill, que pode ser inválida, é alcançada por links.
+            skill.confined().find_file(&**path)
         }
     }
 }
@@ -265,31 +299,123 @@ pub fn stamp(folder: &Folder, uri: &ResourceUri) -> Result<Option<Stamp>, DiskEr
     }
 }
 
-/// Lê um arquivo. `None` se ele não existir ou não puder ser lido.
-pub fn load_file(folder: &Folder, uri: &ResourceUri) -> Result<Option<File>, DiskError> {
-    let loaded = find(folder, uri).and_then(|file| match file.read(folder.site.max_file)? {
-        Content::Whole(bytes, stamp) => {
-            let body = match String::from_utf8(bytes) {
-                Ok(text) => FileBody::Text(text.into()),
-                Err(error) => FileBody::Blob(error.into_bytes().into()),
-            };
-            Ok(File { stamp, body })
+/// Resultado de uma etapa de leitura.
+#[derive(Debug)]
+pub enum Progress<T> {
+    /// `None` se o item não existir ou não puder ser lido.
+    Done(Option<T>),
+    /// Falta ler mais: chame de novo.
+    More,
+}
+
+/// Leitura de um arquivo publicado.
+///
+/// Saber se um arquivo grande é texto exige percorrê-lo inteiro (007 RF-08), o
+/// que pode levar segundos. Por isso a leitura é feita em etapas curtas, para
+/// que outras leituras usem o disco entre elas.
+pub struct FileLoad {
+    uri: Arc<ResourceUri>,
+    scan: Option<Scan>,
+    /// Vezes em que o arquivo mudou no meio.
+    changes: usize,
+}
+
+/// Arquivo grande já percorrido até `position`, sem nada que não seja UTF-8.
+#[derive(Clone, Copy)]
+struct Scan {
+    stamp: Stamp,
+    position: u64,
+}
+
+impl FileLoad {
+    pub fn new(uri: Arc<ResourceUri>) -> Self {
+        Self {
+            uri,
+            scan: None,
+            changes: 0,
         }
-        Content::TooLarge(_) => {
-            let (mut file, stamp) = file.open()?;
-            let body = FileBody::Large(detect_encoding(&mut file)?);
-            Ok(File { stamp, body })
-        }
-    });
-    match loaded {
-        Ok(file) => Ok(Some(file)),
-        Err(error) => {
-            if folder.journal().disk(&file_label(uri), None, &error) {
+    }
+
+    /// Trabalha por cerca de [`STEP_TIME`]. Depois de um erro, não chame de novo.
+    pub fn step(&mut self, folder: &Folder) -> Result<Progress<File>, DiskError> {
+        self.advance(folder).or_else(|error| {
+            if folder.journal().disk(&file_label(&self.uri), None, &error) {
                 Err(error)
             } else {
-                Ok(None)
+                Ok(Progress::Done(None))
+            }
+        })
+    }
+
+    fn advance(&mut self, folder: &Folder) -> Result<Progress<File>, DiskError> {
+        let found = find(folder, &self.uri)?;
+        let Some(mut scan) = self.scan.take() else {
+            return Ok(match found.read(folder.site.max_file)? {
+                Content::Whole(bytes, stamp) => {
+                    let body = match String::from_utf8(bytes) {
+                        Ok(text) => FileBody::Text(text.into()),
+                        Err(error) => FileBody::Blob(error.into_bytes().into()),
+                    };
+                    Progress::Done(Some(File::new(stamp, body)))
+                }
+                Content::TooLarge(stamp) => {
+                    self.scan = Some(Scan { stamp, position: 0 });
+                    Progress::More
+                }
+            });
+        };
+        let (file, stamp) = found.open()?;
+        let encoding = if stamp == scan.stamp {
+            scan.advance(&file)?
+        } else {
+            None
+        };
+        // As etapas só podem ser somadas se todas viram a mesma versão.
+        if found.open()?.1 != scan.stamp {
+            self.changes += 1;
+            if self.changes == TRIES {
+                let error = std::io::Error::other("the file keeps changing");
+                return Err(DiskError::Failed(error));
+            }
+            return Ok(Progress::More);
+        }
+        Ok(match encoding {
+            Some(encoding) => {
+                Progress::Done(Some(File::new(scan.stamp, FileBody::Large(encoding))))
+            }
+            None => {
+                self.scan = Some(scan);
+                Progress::More
+            }
+        })
+    }
+}
+
+impl Scan {
+    /// Percorre mais um trecho. Devolve o formato quando ele for conhecido.
+    fn advance(&mut self, file: &std::fs::File) -> Result<Option<Encoding>, DiskError> {
+        let started = Instant::now();
+        let mut buffer = vec![0; PART_MAX];
+        while started.elapsed() < STEP_TIME {
+            let left = self.stamp.size - self.position;
+            if left == 0 {
+                return Ok(Some(Encoding::Text));
+            }
+            let wanted = usize::try_from(left).map_or(PART_MAX, |left| left.min(PART_MAX));
+            let part = &mut buffer[..wanted];
+            match file.read_exact_at(part, self.position) {
+                Ok(()) => {}
+                // Encurtado no meio: a versão conferida em seguida será outra.
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+            match complete_text(part) {
+                // Sem avanço, restou um caractere pela metade.
+                None | Some(0) => return Ok(Some(Encoding::Blob)),
+                Some(valid) => self.position += valid as u64,
             }
         }
+        Ok(None)
     }
 }
 
@@ -298,31 +424,6 @@ fn file_label(uri: &ResourceUri) -> String {
     match uri {
         ResourceUri::Resource { path } => format!("{NAME}/{path}"),
         ResourceUri::Skill { name, path } => format!("{SKILLS}/{name}/{path}"),
-    }
-}
-
-/// Percorre o arquivo em partes para saber se todo ele é UTF-8.
-fn detect_encoding(file: &mut impl Read) -> Result<Encoding, DiskError> {
-    let mut buffer = vec![0; PART_MAX];
-    let mut filled = 0;
-    loop {
-        let read = file.read(&mut buffer[filled..])?;
-        if read == 0 {
-            // Restou um caractere pela metade?
-            return Ok(if filled == 0 {
-                Encoding::Text
-            } else {
-                Encoding::Blob
-            });
-        }
-        filled += read;
-        match complete_text(&buffer[..filled]) {
-            Some(valid) => {
-                buffer.copy_within(valid..filled, 0);
-                filled -= valid;
-            }
-            None => return Ok(Encoding::Blob),
-        }
     }
 }
 
@@ -371,7 +472,7 @@ impl Cursor {
         }
         let wanted = usize::try_from(left).map_or(PART_MAX, |left| left.min(PART_MAX));
         self.buffer.resize(wanted, 0);
-        std::os::unix::fs::FileExt::read_exact_at(&file, &mut self.buffer, self.position)?;
+        file.read_exact_at(&mut self.buffer, self.position)?;
         if self.encoding == Encoding::Text {
             let valid = complete_text(&self.buffer).filter(|valid| *valid > 0);
             self.buffer.truncate(valid.ok_or(CHANGED)?);
@@ -449,6 +550,15 @@ mod tests {
 
     fn uri(path: &str) -> ResourceUri {
         ResourceUri::resource(path).unwrap()
+    }
+
+    fn load_file(folder: &Folder, uri: &ResourceUri) -> Result<Option<File>, DiskError> {
+        let mut load = FileLoad::new(Arc::new(uri.clone()));
+        loop {
+            if let Progress::Done(file) = load.step(folder)? {
+                return Ok(file);
+            }
+        }
     }
 
     fn load_all(folder: &TestFolder) -> Resources {
@@ -614,6 +724,24 @@ mod tests {
             assert!(full.iter().all(|it| it.len() % 3 == 0));
             assert_eq!(parts.concat(), bytes);
         }
+    }
+
+    /// Texto só é texto se todas as etapas viram a mesma versão.
+    #[test]
+    fn change_between_two_steps_restarts_the_scan() {
+        let variables = [("WLM_MODE", "single"), ("WLM_CACHE_MAX_FILE", "1KiB")];
+        let folder = TestFolder::with(&[], &variables);
+        folder.write("resources/a", vec![b'x'; 2000]);
+        let mut load = FileLoad::new(Arc::new(uri("a")));
+        assert!(matches!(load.step(&folder.open()), Ok(Progress::More)));
+        folder.write("resources/a", [vec![b'x'; 2000], vec![0xff]].concat());
+        let file = loop {
+            if let Progress::Done(file) = load.step(&folder.open()).unwrap() {
+                break file.unwrap();
+            }
+        };
+        assert!(matches!(file.body, FileBody::Large(Encoding::Blob)));
+        assert_eq!(file.stamp.size, 2001);
     }
 
     #[test]

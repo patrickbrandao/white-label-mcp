@@ -186,7 +186,7 @@ impl Store {
 
     /// Espera a hora da próxima checagem. `false` se o servidor foi liberado ou
     /// deixou de existir.
-    async fn wait(&self, name: &Name, id: u64) -> bool {
+    async fn wait(self: &Arc<Self>, name: &Name, id: u64) -> bool {
         loop {
             let (wake, until) = {
                 let mut shelf = self.shelf();
@@ -197,6 +197,7 @@ impl Store {
                 let idle_at = (state.uses == 0).then(|| state.last_use + self.idle_timeout);
                 if idle_at.is_some_and(|at| at <= now) {
                     let garbage = Self::release(&mut shelf, name);
+                    self.sweep_later(&mut shelf);
                     drop(shelf);
                     drop(garbage);
                     return false;
@@ -264,6 +265,7 @@ impl Store {
                 let mut shelf = self.shelf();
                 if shelf.same_state(name, id).is_some() {
                     let garbage = self.remove_server(&mut shelf, name);
+                    self.sweep_later(&mut shelf);
                     drop(shelf);
                     drop(garbage);
                 }
