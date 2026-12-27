@@ -8,7 +8,12 @@
 #        o trabalho saiu de origin/main, incluindo arquivos sem commit. Roda
 #        todas as etapas, mesmo após uma falha. O que vem depois de `--` vai
 #        para o executor de testes e substitui a seleção pelo que mudou.
-# full   Todas as etapas. Para na primeira falha.
+# full   Todas as etapas. Na primeira falha, cancela o que falta.
+#
+# Os arquivos de teste rodam em paralelo, cada um em um `cargo test`, depois de
+# compilados todos juntos. No `full`, dependências, imagens e conformidade também
+# rodam juntas: não disputam a trava de target/. A cobertura tem os testes com
+# prazo, e a carga mede o servidor; por isso rodam sozinhas.
 #
 # WLM_BASE=<commit ou branch> troca origin/main por outro ponto de comparação.
 #
@@ -24,6 +29,8 @@ cd "$(dirname "$0")/.." || exit 1
 . scripts/env.sh
 
 MIN_COVERAGE=80
+# Testes que mais demoram. Começam primeiro, para não sobrarem sozinhos no fim.
+SLOWEST="mcp_slow"
 
 usage() {
   echo "uso: scripts/verify.sh quick [-- <filtro de testes>...]" >&2
@@ -48,7 +55,8 @@ esac
 
 # --- Apoio às etapas ---------------------------------------------------------
 
-SKIPPED=""
+SKIPPED=""  # motivo, quando a etapa não tem o que fazer
+DETAIL=""   # complemento do resultado da etapa no resumo
 skip() { SKIPPED=$1; }
 
 fail() {
@@ -73,12 +81,89 @@ integration_targets() {
   return 0
 }
 
+# --- Execução em paralelo ----------------------------------------------------
+
+WORK=$(mktemp -d) || exit 1
+
+# Metade das CPUs, no máximo 4: cada parte já usa várias threads, e os testes
+# com prazo precisam de folga nas máquinas de poucos núcleos do CI.
+LIMIT=$(($(getconf _NPROCESSORS_ONLN) / 2))
+[ "$LIMIT" -ge 1 ] || LIMIT=1
+[ "$LIMIT" -le 4 ] || LIMIT=4
+
+run_job() {
+  set +m
+  "$@"
+}
+
+# Encerra o que ainda roda, com os descendentes. Dá tempo para que cada script
+# remova o que criou, como os containers de test-image.sh.
+stop_jobs() {
+  local jobs pid attempt alive
+  jobs=$(jobs -p)
+  [ -n "$jobs" ] || return 0
+  for pid in $jobs; do kill -TERM -- "-$pid" 2>/dev/null; done
+  for ((attempt = 0; attempt < 600; attempt++)); do
+    alive=""
+    for pid in $jobs; do kill -0 -- "-$pid" 2>/dev/null && alive=yes; done
+    [ -n "$alive" ] || break
+    sleep 0.1
+  done
+  for pid in $jobs; do
+    kill -KILL -- "-$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+  done
+}
+
+# run_parallel <limite> <tipo> <item>...
+# Roda `start_<tipo> <item>` para cada item, com a saída em $WORK/<item>.log, e
+# chama `finish_<tipo> <item> <código de saída> <segundos>` quando ele termina.
+# O código vazio é de um item cancelado. Falha se algum `finish` falhar.
+run_parallel() {
+  local limit=$1 kind=$2 index pid status running=0 next=0 failed=0
+  shift 2
+  local items=("$@") pids=() started=()
+  while :; do
+    while [ "$running" -lt "$limit" ] && [ "$next" -lt "${#items[@]}" ]; do
+      # Com `set -m`, cada item ganha um grupo de processos próprio, e
+      # stop_jobs alcança os descendentes dele e mais ninguém.
+      set -m
+      run_job "start_$kind" "${items[next]}" >"$WORK/${items[next]}.log" 2>&1 </dev/null &
+      set +m
+      pids[next]=$!
+      started[next]=$SECONDS
+      running=$((running + 1))
+      next=$((next + 1))
+    done
+    [ "$running" -gt 0 ] || break
+    sleep 0.1
+    for ((index = 0; index < next; index++)); do
+      pid=${pids[index]}
+      if [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; then continue; fi
+      wait "$pid"
+      status=$?
+      pids[index]=""
+      running=$((running - 1))
+      "finish_$kind" "${items[index]}" "$status" "$((SECONDS - started[index]))" || failed=1
+    done
+    if [ "$failed" -ne 0 ] && [ "$LEVEL" = full ]; then
+      stop_jobs
+      for ((index = 0; index < ${#items[@]}; index++)); do
+        if [ "$index" -ge "$next" ] || [ -n "${pids[index]}" ]; then
+          "finish_$kind" "${items[index]}" "" 0
+        fi
+      done
+      break
+    fi
+  done
+  return "$failed"
+}
+
 # --- Seleção do `quick` ------------------------------------------------------
 
 RUN_ALL=""        # motivo para rodar todos os testes; vazio quando há seleção
 MODULES=" "       # módulos de src/ alterados
 TARGETS=" "       # testes de integração selecionados
-FILTER_MATCHES=0  # testes que correspondem ao filtro, nas duas etapas
 
 select_changes() {
   local ref=${WLM_BASE:-origin/main} base files file module target declared
@@ -134,17 +219,97 @@ EOF
   done
 }
 
-# Roda só os testes que correspondem ao filtro. Recebe os alvos do cargo.
-run_filtered() {
-  local list count
-  list=$(cargo test --locked "$@" -- --list "${FILTER[@]}") || return
-  count=$(printf '%s\n' "$list" | grep -c ': test$')
-  if [ "$count" -eq 0 ]; then
-    skip "nenhum teste corresponde ao filtro"
-    return 0
+# Partes em que os testes são divididos: `lib`, `bins`, `doc` e o nome de cada
+# teste de integração.
+PARTS=()
+
+select_parts() {
+  local part parts=""
+  if [ "${#FILTER[@]}" -gt 0 ]; then
+    parts="lib bins $(integration_targets)"
+  elif [ -n "$RUN_ALL" ]; then
+    parts="lib bins doc $(integration_targets)"
+  else
+    [ "$MODULES" = " " ] || parts="lib bins doc"
+    # shellcheck disable=SC2086 # a lista é separada por espaços
+    parts="$parts $(printf '%s\n' $TARGETS | sort -u)"
   fi
-  FILTER_MATCHES=$((FILTER_MATCHES + count))
-  cargo test --locked "$@" -- "${FILTER[@]}"
+  for part in $parts; do
+    case " $SLOWEST " in *" $part "*) PARTS+=("$part") ;; esac
+  done
+  for part in $parts; do
+    case " $SLOWEST " in *" $part "*) ;; *) PARTS+=("$part") ;; esac
+  done
+}
+
+# --- Testes ------------------------------------------------------------------
+
+LIB_ARGUMENTS=()  # testes de unidade selecionados; vazio roda todos
+DOC_ARGUMENTS=()  # o mesmo para os exemplos da documentação
+COVERAGE=""       # não vazio durante a etapa de cobertura
+PASSED=0
+FAILURES=0
+IGNORED=0
+
+# Opções do cargo que escolhem uma parte.
+part_options() {
+  case "$1" in
+    lib | bins | doc) echo "--$1" ;;
+    *) echo "--test $1" ;;
+  esac
+}
+
+start_test() {
+  local arguments=()
+  if [ "${#FILTER[@]}" -gt 0 ]; then
+    arguments=("${FILTER[@]}")
+  elif [ "$1" = lib ] && [ "${#LIB_ARGUMENTS[@]}" -gt 0 ]; then
+    arguments=("${LIB_ARGUMENTS[@]}")
+  elif [ "$1" = doc ] && [ "${#DOC_ARGUMENTS[@]}" -gt 0 ]; then
+    arguments=("${DOC_ARGUMENTS[@]}")
+  fi
+  # shellcheck source=/dev/null
+  [ -z "$COVERAGE" ] || . "$WORK/coverage.env"
+  # shellcheck disable=SC2046 # as opções são separadas por espaços
+  cargo test --locked $(part_options "$1") -- ${arguments[@]+"${arguments[@]}"}
+}
+
+finish_test() {
+  local part=$1 status=$2 seconds=$3 log="$WORK/$1.log" passed failed ignored results
+  if [ -z "$status" ]; then
+    echo "   cancelado  $part"
+    return
+  fi
+  read -r passed failed ignored results <<EOF
+$(awk '/^test result: / { p += $4; f += $6; i += $8; n++ } END { print p + 0, f + 0, i + 0, n + 0 }' "$log")
+EOF
+  PASSED=$((PASSED + passed))
+  FAILURES=$((FAILURES + failed))
+  IGNORED=$((IGNORED + ignored))
+  if [ "$status" -eq 0 ] && [ "$results" -eq 0 ]; then
+    echo "ERRO: a saída não traz o resultado dos testes" >>"$log"
+    status=1
+  fi
+  if [ "$status" -ne 0 ]; then
+    printf '\n---- FALHOU: %s (%s s)\n' "$part" "$seconds"
+    cat "$log"
+    printf -- '---- fim de %s\n\n' "$part"
+    return 1
+  fi
+  [ "${#FILTER[@]}" -gt 0 ] && [ $((passed + ignored)) -eq 0 ] && return
+  printf '%5s s  ok  %s (aprovados: %s, ignorados: %s)\n' "$seconds" "$part" "$passed" "$ignored"
+}
+
+# run_tests <parte>...
+run_tests() {
+  local status
+  PASSED=0
+  FAILURES=0
+  IGNORED=0
+  run_parallel "$LIMIT" test "$@"
+  status=$?
+  DETAIL="aprovados: $PASSED, falhas: $FAILURES, ignorados: $IGNORED"
+  return "$status"
 }
 
 # --- Etapas ------------------------------------------------------------------
@@ -153,71 +318,89 @@ step_format() { cargo fmt --all --check; }
 
 step_lint() { cargo clippy --locked --all-targets -- -D warnings; }
 
-step_unit() {
-  local list name module
-  local names=() docs=()
-  if [ "${#FILTER[@]}" -gt 0 ]; then
-    run_filtered --lib --bins
-    return
-  fi
-  if [ -n "$RUN_ALL" ]; then
-    cargo test --locked --lib --bins && cargo test --locked --doc
-    return
-  fi
-  if [ "$MODULES" = " " ]; then
-    skip "nenhum módulo de src/ mudou"
-    return
-  fi
+BROKEN=""  # não vazio quando algum teste não compila
 
-  # Além dos módulos alterados, os testes da raiz (`tests::`), que conferem as
-  # dependências entre módulos, e os do binário, que liga todos eles.
-  list=$(cargo test --locked --lib -- --list) || return
-  while IFS= read -r name; do
-    case "$name" in *": test") name=${name%: test} ;; *) continue ;; esac
-    module=${name%%::*}
-    case " tests$MODULES" in *" $module "*) names+=("$name") ;; esac
-  done <<EOF
-$list
-EOF
-  for module in $MODULES; do docs+=("src/$module/" "src/$module.rs"); done
-  if [ "${#names[@]}" -gt 0 ]; then
-    cargo test --locked --lib -- --exact "${names[@]}" || return
-  fi
-  cargo test --locked --bins && cargo test --locked --doc -- "${docs[@]}"
-}
-
-step_integration() {
-  local target
-  local arguments=()
-  if [ -z "$(integration_targets)" ]; then
-    skip "ainda não há testes em tests/"
-    return
-  fi
-  if [ "${#FILTER[@]}" -gt 0 ]; then
-    run_filtered --test '*'
-    return
-  fi
-  if [ -n "$RUN_ALL" ]; then
-    cargo test --locked --test '*'
-    return
-  fi
-  # shellcheck disable=SC2086 # a lista é separada por espaços
-  for target in $(printf '%s\n' $TARGETS | sort -u); do
-    arguments+=(--test "$target")
-  done
-  if [ "${#arguments[@]}" -eq 0 ]; then
+step_compile() {
+  local part
+  local options=()
+  if [ "${#PARTS[@]}" -eq 0 ]; then
     skip "nenhum teste ligado ao que mudou"
     return
   fi
-  cargo test --locked "${arguments[@]}"
+  for part in "${PARTS[@]}"; do
+    # Os exemplos da documentação só são compilados ao rodar.
+    # shellcheck disable=SC2207 # as opções são separadas por espaços
+    [ "$part" = doc ] || options+=($(part_options "$part"))
+  done
+  # Tudo o que compila precisa ficar pronto aqui, mesmo se um teste não
+  # compilar: refazer o binário do servidor com testes em execução os derrubaria.
+  # É o que `--no-fail-fast` faz ao compilar.
+  [ "$LEVEL" = full ] || options+=(--no-fail-fast)
+  cargo test --locked --no-run "${options[@]}" && return
+  BROKEN=yes
+  return 1
+}
+
+# Escolhe os testes de unidade dos módulos alterados. Vão junto os da raiz
+# (`tests::`), que conferem as dependências entre módulos.
+select_unit_tests() {
+  local list name module
+  # Se não compilar, a própria parte `lib` falha e mostra o erro.
+  list=$(cargo test --locked --lib -- --list 2>/dev/null) || return 0
+  LIB_ARGUMENTS=(--exact)
+  while IFS= read -r name; do
+    case "$name" in *": test") name=${name%: test} ;; *) continue ;; esac
+    module=${name%%::*}
+    case " tests$MODULES" in *" $module "*) LIB_ARGUMENTS+=("$name") ;; esac
+  done <<EOF
+$list
+EOF
+  for module in $MODULES; do DOC_ARGUMENTS+=("src/$module/" "src/$module.rs"); done
+}
+
+step_tests() {
+  if [ "${#PARTS[@]}" -eq 0 ]; then
+    skip "nenhum teste ligado ao que mudou"
+    return
+  fi
+  # Um teste que não compila não impede os outros; o produto, sim.
+  if [ -n "$BROKEN" ] && ! cargo check --locked --quiet 2>/dev/null; then
+    fail "o projeto não compila; nenhum teste rodou"
+    return
+  fi
+  if [ "${#FILTER[@]}" -eq 0 ] && [ -z "$RUN_ALL" ] && [ "$MODULES" != " " ]; then
+    select_unit_tests
+  fi
+  run_tests "${PARTS[@]}" || return
+  if [ "${#FILTER[@]}" -gt 0 ] && [ $((PASSED + IGNORED)) -eq 0 ]; then
+    fail "nenhum teste corresponde ao filtro: ${FILTER[*]}"
+  fi
+}
+
+# Roda um comando com a compilação e os dados de cobertura separados.
+with_coverage() {
+  # shellcheck source=/dev/null
+  (. "$WORK/coverage.env" && "$@")
 }
 
 # Os testes de unidade ficam dentro dos módulos e se cobrem por inteiro. Por
 # isso a conta deixa de fora o módulo de testes, que é sempre o fim do arquivo.
 step_coverage() {
   need cargo-llvm-cov "brew install cargo-llvm-cov ou cargo install --locked cargo-llvm-cov" || return
-  local report=target/coverage.lcov
-  cargo llvm-cov --locked --lcov --output-path "$report" || return
+  local report=target/coverage.lcov part status
+  local target="$PWD/target/llvm-cov-target" parts=()
+  rm -f "$report"
+  CARGO_TARGET_DIR=$target cargo llvm-cov show-env --sh >"$WORK/coverage.env" || return
+  printf 'export CARGO_TARGET_DIR=%q\n' "$target" >>"$WORK/coverage.env"
+  with_coverage cargo llvm-cov clean --workspace || return
+  with_coverage cargo test --locked --no-run --tests || return
+  for part in "${PARTS[@]}"; do [ "$part" = doc ] || parts+=("$part"); done
+  COVERAGE=yes
+  run_tests "${parts[@]}"
+  status=$?
+  COVERAGE=""
+  [ "$status" -eq 0 ] || return "$status"
+  with_coverage cargo llvm-cov report --lcov --output-path "$report" || return
   awk -v root="$PWD/" -v minimum="$MIN_COVERAGE" '
     function show(name, hit, total) {
       printf "%-40s %5d de %5d linhas  %6.2f%%\n", name, hit, total, 100 * hit / total
@@ -297,30 +480,85 @@ record() {
 "
 }
 
-# step <nome> <função>
-step() {
-  local started status
-  if [ "$FAILED" -ne 0 ] && [ "$LEVEL" = full ]; then
+# finish <nome> <código de saída> <segundos>: usa SKIPPED e DETAIL.
+finish() {
+  if [ -z "$2" ]; then
     record "$1" "cancelada" "-"
-    return
-  fi
-  printf '\n==> %s\n' "$1"
-  SKIPPED=""
-  started=$SECONDS
-  "$2"
-  status=$?
-  if [ "$status" -ne 0 ]; then
+  elif [ "$2" -ne 0 ]; then
     FAILED=1
-    record "$1" "FALHOU" "$((SECONDS - started)) s"
+    record "$1" "FALHOU" "$3 s" "$DETAIL"
   elif [ -n "$SKIPPED" ]; then
     echo "pulada: $SKIPPED"
-    record "$1" "pulada" "$((SECONDS - started)) s" "$SKIPPED"
+    record "$1" "pulada" "$3 s" "$SKIPPED"
   else
-    record "$1" "ok" "$((SECONDS - started)) s"
+    record "$1" "ok" "$3 s" "$DETAIL"
   fi
 }
 
-trap 'echo "interrompida" >&2; exit 130' INT TERM
+canceled() { [ "$FAILED" -ne 0 ] && [ "$LEVEL" = full ]; }
+
+# step <nome> <função>
+step() {
+  local began=$SECONDS
+  SKIPPED=""
+  DETAIL=""
+  if canceled; then
+    finish "$1" "" 0
+    return
+  fi
+  printf '\n==> %s\n' "$1"
+  "$2"
+  finish "$1" "$?" "$((SECONDS - began))"
+}
+
+# Etapas em paralelo. O item é o final do nome da função `step_*`.
+step_name() {
+  case "$1" in
+    dependencies) echo "Dependências" ;;
+    images) echo "Imagens" ;;
+    conformance) echo "Conformidade MCP" ;;
+  esac
+}
+
+start_step() {
+  local status
+  "step_$1"
+  status=$?
+  printf '%s' "$SKIPPED" >"$WORK/$1.skipped"
+  return "$status"
+}
+
+finish_step() {
+  SKIPPED=""
+  DETAIL=""
+  if [ -n "$2" ]; then
+    printf '\n==> %s\n' "$(step_name "$1")"
+    cat "$WORK/$1.log"
+    [ ! -f "$WORK/$1.skipped" ] || SKIPPED=$(cat "$WORK/$1.skipped")
+  fi
+  finish "$(step_name "$1")" "$2" "$3"
+  [ "$2" = 0 ]
+}
+
+steps() {
+  local item
+  if canceled; then
+    for item in "$@"; do finish_step "$item" "" 0; done
+    return
+  fi
+  printf '\n==> Em paralelo, até %s por vez: %s\n' "$LIMIT" "$*"
+  run_parallel "$LIMIT" step "$@"
+}
+
+cleanup() {
+  trap - EXIT
+  stop_jobs
+  rm -rf "$WORK"
+}
+# Os itens em paralelo estão em outros grupos e não recebem o Ctrl-C: quem os
+# encerra é o cleanup.
+trap cleanup EXIT
+trap 'echo "interrompida" >&2; exit 130' HUP INT TERM
 
 need cargo "https://rustup.rs" || exit 1
 if [ "$LEVEL" = full ]; then
@@ -335,24 +573,19 @@ else
     echo "Testes: módulos alterados:${MODULES% }; integração:${TARGETS% }"
   fi
 fi
+select_parts
 
 step "Formatação" step_format
 step "Lint" step_lint
-step "Testes de unidade" step_unit
-step "Testes de integração" step_integration
+step "Compilação dos testes" step_compile
+step "Testes de unidade e integração" step_tests
 if [ "$LEVEL" = full ]; then
   step "Cobertura" step_coverage
-  step "Conformidade MCP" step_conformance
-  step "Dependências" step_dependencies
-  step "Imagens" step_images
+  steps dependencies images conformance
   step "Carga" step_load
 fi
 
 printf '\nResumo (%s, %s s)\n%s' "$LEVEL" "$SECONDS" "$SUMMARY"
-if [ "$FAILED" -eq 0 ] && [ "${#FILTER[@]}" -gt 0 ] && [ "$FILTER_MATCHES" -eq 0 ]; then
-  fail "nenhum teste corresponde ao filtro: ${FILTER[*]}"
-  FAILED=1
-fi
 if [ "$FAILED" -ne 0 ]; then
   echo "Resultado: REPROVADA"
   exit 1

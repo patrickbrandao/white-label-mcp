@@ -36,6 +36,9 @@ cleanup() {
   local status=$?
   trap - EXIT
   set +e
+  # Construções em segundo plano, que um Ctrl-C não alcança.
+  # shellcheck disable=SC2046 # a lista é separada por linhas
+  kill $(jobs -pr) 2>/dev/null
   if [ -f "$WORK/test.env" ]; then
     if [ "$status" -ne 0 ]; then
       compose ps --all >&2
@@ -67,17 +70,40 @@ native_arch() {
   esac
 }
 
-# build <pasta> <arquitetura> <alvo> [opções]
-build() {
-  local context=$1 arch=$2 target=$3
-  shift 3
+# start_build <nome> <pasta> <arquitetura> <alvo> [opções]
+# Constrói em segundo plano, com o log em $WORK/<nome>.log. O PID fica em $!.
+start_build() {
+  local name=$1 context=$2 arch=$3 target=$4
+  shift 4
   docker buildx build --progress=plain --provenance=false --platform "linux/$arch" \
-    --target "$target" "$@" "$context" > "$WORK/build.log" 2>&1 && return
-  tail -n 40 "$WORK/build.log" >&2
-  if grep -q 'exec format error' "$WORK/build.log"; then
-    fail "falta emulação para linux/$arch; veja o início de scripts/test-image.sh"
+    --target "$target" "$@" "$context" > "$WORK/$name.log" 2>&1 &
+}
+
+# finish_build <nome> <PID>
+finish_build() {
+  wait "$2" && return
+  tail -n 40 "$WORK/$1.log" >&2
+  if grep -q 'exec format error' "$WORK/$1.log"; then
+    fail "falta emulação para outra arquitetura; veja o início de scripts/test-image.sh"
   fi
-  fail "a construção de $target para linux/$arch falhou"
+  fail "a construção \"$1\" falhou"
+}
+
+# Compila para todas as arquiteturas ao mesmo tempo. A maior parte do trabalho é
+# a otimização final, que usa um só núcleo, e as imagens aproveitam o resultado
+# pelo cache.
+compile() {
+  local arch index=0
+  local pids=()
+  echo "compilando para ${ARCHS[*]}"
+  for arch in "${ARCHS[@]}"; do
+    start_build "compile-$arch" . "$arch" build
+    pids+=("$!")
+  done
+  for arch in "${ARCHS[@]}"; do
+    finish_build "compile-$arch" "${pids[index]}"
+    index=$((index + 1))
+  done
 }
 
 # --- Compose de exemplo --------------------------------------------------------
@@ -99,13 +125,20 @@ test_compose_file() {
 # --- Cache de construção -------------------------------------------------------
 
 # Muda só o código, em uma cópia, e confere que apenas o projeto é recompilado.
-test_build_cache() {
-  local context="$WORK/context" compiled
+# Roda durante os testes dos containers, depois de compile.
+start_cache_test() {
+  local context="$WORK/context"
   mkdir "$context"
   cp -R Dockerfile .dockerignore Cargo.toml Cargo.lock rust-toolchain.toml src "$context/"
   echo "// $ID" >> "$context/src/lib.rs"
-  build "$context" "$NATIVE" build
-  compiled=$(sed -n 's/^#[0-9]* [0-9.]* *Compiling \([^ ]*\) .*/\1/p' "$WORK/build.log" | sort -u)
+  start_build cache "$context" "$NATIVE" build
+}
+
+# finish_cache_test <PID>
+finish_cache_test() {
+  local compiled
+  finish_build cache "$1"
+  compiled=$(sed -n 's/^#[0-9]* [0-9.]* *Compiling \([^ ]*\) .*/\1/p' "$WORK/cache.log" | sort -u)
   equal "pacotes recompilados ao mudar só o código" "$compiled" white-label-mcp
   echo "cache das dependências: ok"
 }
@@ -305,7 +338,8 @@ test_container() {
   local variant=$1 arch=$2 image="$ID:$1-$2" container address code
   echo "imagem $variant, linux/$arch: construindo"
   IMAGES+=("$image")
-  build . "$arch" "$variant" --load -t "$image"
+  start_build "$variant-$arch" . "$arch" "$variant" --load -t "$image"
+  finish_build "$variant-$arch" "$!"
   equal "arquitetura da imagem" "$(docker image inspect -f '{{.Architecture}}' "$image")" "$arch"
   equal "usuário da imagem" "$(docker image inspect -f '{{.Config.User}}' "$image")" 10001:10001
 
@@ -385,7 +419,10 @@ done
 
 write_content
 test_compose_file
+compile
+start_cache_test
+CACHE_TEST=$!
 for variant in $VARIANTS; do
   for arch in "${ARCHS[@]}"; do test_container "$variant" "$arch"; done
 done
-test_build_cache
+finish_cache_test "$CACHE_TEST"

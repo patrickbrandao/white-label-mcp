@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Uso: . scripts/env.sh
 # Coloca no PATH o Rust do rustup e o auxiliar de credenciais do Docker,
 # que shells não interativos no macOS não encontram.
