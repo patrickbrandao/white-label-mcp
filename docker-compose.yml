@@ -44,6 +44,13 @@ services:
       - /tmp:size=${WLM_TMP_SIZE:-64m},nr_inodes=16384,mode=1777
       - /run:size=${WLM_RUN_SIZE:-16m},nr_inodes=4096,mode=1777
       - /dev/shm:size=16m,nr_inodes=4096,mode=1777
+    # Memória, filas e semáforos System V também sobrevivem à tool. Sem teto,
+    # esgotam mem_limit e, com mensagens vazias, que o kernel não conta no
+    # container, a memória da máquina inteira.
+    sysctls:
+      kernel.shmall: 4096 # páginas; 16 MB com as de 4 KB
+      kernel.msgmni: 16 # filas; até 1 MB cada, cheias de mensagens vazias
+      kernel.sem: 250 32000 32 128 # por conjunto, no total, por operação, conjuntos
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true

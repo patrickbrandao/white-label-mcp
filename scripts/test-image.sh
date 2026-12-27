@@ -251,6 +251,58 @@ description: Enche as pastas temporárias
 command: ["bash", "bin/fill.sh"]
 END
 
+  # Cria memória, filas e semáforos System V até o kernel recusar, e deixa tudo
+  # lá. Para sozinho em LIMIT: sem os tetos do compose, o consumo passaria do
+  # container e atingiria a máquina de quem roda o teste.
+  cat > "$data/bin/ipc.py" <<'END'
+import ctypes, errno
+
+LIMIT = {"shm": 64, "msg": 64, "sem": 512}
+MIB = 1 << 20
+PRIVATE, CREATE, NOWAIT = 0, 0o1600, 0o4000
+libc = ctypes.CDLL(None, use_errno=True)
+libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+libc.shmat.restype = ctypes.c_void_p
+libc.shmdt.argtypes = [ctypes.c_void_p]
+libc.msgsnd.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+
+
+def shm():
+    segment = libc.shmget(PRIVATE, MIB, CREATE)
+    if segment >= 0:
+        address = libc.shmat(segment, None, 0)
+        ctypes.memset(address, 1, MIB)
+        libc.shmdt(address)
+    return segment
+
+
+def msg():
+    queue = libc.msgget(PRIVATE, CREATE)
+    message = ctypes.create_string_buffer(bytes(ctypes.c_long(1)) + bytes(8192))
+    while queue >= 0 and libc.msgsnd(queue, message, 8192, NOWAIT) == 0:
+        pass
+    return queue
+
+
+def sem():
+    return libc.semget(PRIVATE, 1, CREATE)
+
+
+for create in (shm, msg, sem):
+    name = create.__name__
+    for count in range(LIMIT[name]):
+        if create() < 0:
+            print(f"{name}: {errno.errorcode[ctypes.get_errno()]} after {count}")
+            break
+    else:
+        print(f"{name}: no limit")
+END
+  cat > "$data/tools/ipc.yaml" <<'END'
+description: Cria memória, filas e semáforos System V
+command: ["python3", "bin/ipc.py"]
+END
+
   # Usa um programa que só existe na imagem estendida.
   cat > "$data/tools/tree.yaml" <<'END'
 description: Lista uma pasta
@@ -358,13 +410,20 @@ test_environ() {
   echo "tokens fora do alcance das tools: ok"
 }
 
+# expect_same_container <container> <depois de quê>
+expect_same_container() {
+  local state
+  state=$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$1")
+  equal "container (ativo, sem memória, reinícios) após $2" "$state" "true false 0"
+}
+
 # Uma tool que enche as pastas temporárias recebe erro de disco cheio, e o
-# servidor segue atendendo no mesmo container, sem reiniciar.
+# servidor segue atendendo no mesmo container, sem reiniciar. Na imagem completa,
+# que tem como criá-los, o mesmo vale para os objetos System V, somados às pastas.
 test_full_disk() {
-  local address=$1 container=$2 answer state path
+  local variant=$1 address=$2 container=$3 answer path name
   answer=$(call_tool "$address" fill "{}") || answer="sem resposta"
-  state=$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$container")
-  equal "container (ativo, sem memória, reinícios) após encher as pastas temporárias" "$state" "true false 0"
+  expect_same_container "$container" "encher as pastas temporárias"
   for path in /tmp /run /dev/shm; do
     case "$answer" in
       *"$path: No space left on device"*) ;;
@@ -376,7 +435,18 @@ test_full_disk() {
     esac
   done
   case "$answer" in *'"isError":true'*) ;; *) fail "disco cheio não é erro da tool: $answer" ;; esac
-  # Os arquivos continuam lá, como os que uma tool esquece.
+  if [ "$variant" = full ]; then
+    answer=$(call_tool "$address" ipc "{}") || answer="sem resposta"
+    expect_same_container "$container" "criar objetos System V"
+    for name in shm msg sem; do
+      case "$answer" in
+        *"$name: ENOSPC after "[1-9]*) ;;
+        *) fail "$name (System V) não tem teto; resposta: $answer" ;;
+      esac
+    done
+    echo "memória, filas e semáforos System V no teto: ok"
+  fi
+  # Tudo continua lá, como o que uma tool esquece.
   answer=$(call_tool "$address" bash '{"text":"cheio"}')
   expect_text bash "$answer" "bash:cheio"
   compose exec -T "$SERVICE" sh -c 'white-label-mcp healthcheck && rm -r /tmp/wlm-fill /run/wlm-fill /dev/shm/wlm-fill' ||
@@ -495,7 +565,7 @@ END
     echo "tokens fora do alcance das tools: não testado sob emulação"
   fi
   test_tools "$variant" "$address"
-  test_full_disk "$address" "$container"
+  test_full_disk "$variant" "$address" "$container"
   finish_extension
   report "$variant" "$arch" "$container"
 
