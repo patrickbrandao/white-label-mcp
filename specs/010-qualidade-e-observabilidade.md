@@ -60,7 +60,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 
 ## Logs
 - RF-13: uma linha JSON por evento, na saída padrão, com `ts`, `level`, `event` e `server`. Em eventos do processo, `server` é `null`.
-- RF-14: cada requisição, inclusive a rotas inexistentes e exceto a `/healthz`, gera um evento `request`, que registra método MCP, item, resultado, duração, versão do protocolo e os três campos de IP definidos em [008](008-acesso-ip-e-limites.md).
+- RF-14: cada requisição, inclusive a rotas inexistentes (sem registrar o caminho, que pode conter um segredo) e exceto a `/healthz`, gera um evento `request`, que registra método MCP, item, resultado, duração, versão do protocolo e os três campos de IP definidos em [008](008-acesso-ip-e-limites.md).
 - RF-15: parâmetros, saídas de tools, conteúdo de arquivos, tokens e identificadores de sessão não são registrados em nenhum nível.
 - RF-20: a escrita do log não bloqueia o atendimento. Se a saída não for lida e a fila encher, eventos são descartados, e um aviso posterior traz a quantidade.
 - RF-16: texto vindo do cliente é limitado a 256 caracteres e tem caracteres de controle removidos.
