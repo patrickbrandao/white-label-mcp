@@ -7,15 +7,19 @@
 //! let response = client().get(server.url("/healthz")).send().await.unwrap();
 //! let exit = server.stop().await;
 //! ```
+//!
+//! O cliente MCP dos testes está em [`mcp`], e [`mcp_tests!`] os declara.
 
 // Cada arquivo de tests/ compila este módulo e usa só parte dele.
 #![allow(dead_code)]
 
+pub mod mcp;
+
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
-    net::SocketAddr,
-    path::Path,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
@@ -28,12 +32,97 @@ use tokio::sync::watch;
 /// Prazo de cada espera. Só é atingido quando há um defeito.
 pub const LIMIT: Duration = Duration::from_secs(15);
 
+/// Declara os testes de um arquivo a partir de funções comuns, que continuam
+/// formatadas e verificadas pelo lint. As de `both_modes` recebem um [`Mode`] e
+/// rodam uma vez em cada modo de operação; as de `once` não recebem nada.
+///
+/// `ignore = "motivo";` na primeira linha deixa todos fora da execução normal.
+///
+/// ```ignore
+/// mcp_tests! {
+///     both_modes: [lists_prompts]
+///     once: [unknown_folder_is_not_found]
+/// }
+/// ```
+#[macro_export]
+macro_rules! mcp_tests {
+    (ignore = $reason:literal; $($rest:tt)*) => {
+        $crate::mcp_tests! { @ [#[ignore = $reason]] $($rest)* }
+    };
+    (@ $ignore:tt
+        $(both_modes: [$($both:ident),* $(,)?])?
+        $(once: [$($once:ident),* $(,)?])?
+    ) => {
+        $($(mod $both {
+            $crate::mcp_tests! { @case $ignore single, super::$both($crate::common::Mode::Single) }
+            $crate::mcp_tests! { @case $ignore multi, super::$both($crate::common::Mode::Multi) }
+        })*)?
+        $($(mod $once {
+            $crate::mcp_tests! { @case $ignore once, super::$once() }
+        })*)?
+    };
+    (@case [$($ignore:tt)*] $name:ident, $call:expr) => {
+        #[tokio::test]
+        $($ignore)*
+        async fn $name() {
+            $call.await;
+        }
+    };
+    ($($rest:tt)*) => { $crate::mcp_tests! { @ [] $($rest)* } };
+}
+
+/// Modo de operação (003 RF-05 e RF-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Single,
+    Multi,
+}
+
+/// Pasta do servidor MCP dos testes, no modo vários.
+pub const FOLDER: &str = "demo";
+
+impl Mode {
+    /// Prepara um servidor em que `content` é um servidor MCP: a raiz ou, no
+    /// modo vários, a pasta [`FOLDER`]. O endereço dele vem de [`Server::mcp`].
+    pub fn builder(self, content: Content) -> Builder {
+        match self {
+            Self::Single => Server::builder(content).env("WLM_MODE", "single"),
+            Self::Multi => Server::builder(content.nested(FOLDER)).env("WLM_MODE", "multi"),
+        }
+    }
+
+    /// [`Self::builder`] com atualização rápida, para os testes de mudança.
+    pub fn fast(self, content: Content) -> Builder {
+        self.builder(content).env("WLM_REFRESH_INTERVAL", "100ms")
+    }
+}
+
 /// Pasta de conteúdo de um servidor, apagada no fim do teste.
-pub struct Content(TempDir);
+pub struct Content {
+    root: TempDir,
+    /// Onde os métodos escrevem: a raiz ou a pasta de um servidor MCP.
+    base: PathBuf,
+}
 
 impl Content {
     pub fn new() -> Self {
-        Self(TempDir::with_prefix("wlm-test-").unwrap())
+        let root = TempDir::with_prefix("wlm-test-").unwrap();
+        let base = root.path().to_owned();
+        Self { root, base }
+    }
+
+    /// Passa o que já existe para a subpasta `name`, e tudo o que for escrito
+    /// daqui em diante.
+    fn nested(mut self, name: &str) -> Self {
+        let base = self.base.join(name);
+        let entries: Vec<_> = fs::read_dir(&self.base).unwrap().collect();
+        fs::create_dir(&base).unwrap();
+        for entry in entries {
+            let entry = entry.unwrap();
+            fs::rename(entry.path(), base.join(entry.file_name())).unwrap();
+        }
+        self.base = base;
+        self
     }
 
     /// Cópia da pasta de exemplo usada na conformidade.
@@ -53,7 +142,7 @@ impl Content {
     /// Cria ou troca um arquivo e as pastas que faltarem. A troca é atômica: o
     /// servidor em execução nunca lê um arquivo pela metade.
     pub fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
-        let target = self.path().join(path);
+        let target = self.base.join(path);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         // Nomes iniciados por ponto são ignorados pelo servidor.
         let partial = target.with_file_name(".partial");
@@ -61,12 +150,25 @@ impl Content {
         fs::rename(partial, target).unwrap();
     }
 
-    pub fn remove(&self, path: &str) {
-        fs::remove_file(self.path().join(path)).unwrap();
+    /// Acrescenta um link simbólico ao montar a pasta.
+    pub fn link(self, path: &str, target: impl AsRef<Path>) -> Self {
+        let link = self.base.join(path);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+        self
     }
 
+    pub fn remove(&self, path: &str) {
+        fs::remove_file(self.base.join(path)).unwrap();
+    }
+
+    pub fn remove_folder(&self, path: &str) {
+        fs::remove_dir_all(self.base.join(path)).unwrap();
+    }
+
+    /// Raiz da pasta montada.
     pub fn path(&self) -> &Path {
-        self.0.path()
+        self.root.path()
     }
 }
 
@@ -187,8 +289,47 @@ impl Server {
         &self.process.content
     }
 
+    /// O servidor MCP de [`Mode::builder`].
+    pub fn mcp(&self) -> mcp::Endpoint {
+        let content = self.content();
+        let folder = content.base.strip_prefix(content.path()).unwrap();
+        self.folder(folder.to_str().unwrap())
+    }
+
+    /// O servidor MCP de uma pasta, no modo vários; vazio, o do modo único.
+    pub fn folder(&self, name: &str) -> mcp::Endpoint {
+        let prefix = if name.is_empty() { "" } else { "/" };
+        mcp::Endpoint::new(self.url(&format!("{prefix}{name}")))
+    }
+
     pub fn pid(&self) -> Pid {
         Pid::from_child(&self.process.child)
+    }
+
+    /// RAM do processo, em KiB.
+    pub fn resident_memory(&self) -> u64 {
+        let pid = self.pid().as_raw_nonzero().to_string();
+        let result = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output();
+        let text = String::from_utf8(result.unwrap().stdout).unwrap();
+        text.trim().parse().unwrap()
+    }
+
+    /// Envia bytes crus e devolve o início da resposta, até o fim dos
+    /// cabeçalhos, em minúsculas. Não envia o que faltar da requisição.
+    pub fn raw(&self, request: &str) -> String {
+        let mut stream = TcpStream::connect_timeout(&self.address, LIMIT).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        // O servidor pode responder e fechar antes de receber tudo.
+        let _ = stream.write_all(request.as_bytes());
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                end => panic!("resposta incompleta ({end:?}): {head:?}"),
+            }
+        }
+        String::from_utf8(head).unwrap().to_ascii_lowercase()
     }
 
     pub fn signal(&self, signal: Signal) {
@@ -203,6 +344,11 @@ impl Server {
     /// Espera o primeiro evento `name`, já registrado ou futuro.
     pub async fn wait_event(&self, name: &str) -> Value {
         self.process.wait_event(name).await
+    }
+
+    /// Espera um evento que atenda à condição, já registrado ou futuro.
+    pub async fn wait_log(&self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        self.process.wait_log(what, matches).await
     }
 
     /// Envia `SIGTERM` e espera o fim do processo.
@@ -252,18 +398,22 @@ impl Process {
     }
 
     async fn wait_event(&self, name: &str) -> Value {
+        self.wait_log(name, |event| event["event"] == name).await
+    }
+
+    async fn wait_log(&self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
         let mut lines = self.stdout.clone();
-        let wait = lines.wait_for(|lines| lines.iter().any(|line| parse(line)["event"] == name));
+        let wait = lines.wait_for(|lines| lines.iter().any(|line| matches(&parse(line))));
         let problem = match tokio::time::timeout(LIMIT, wait).await {
             Ok(Ok(lines)) => {
                 let mut events = lines.iter().map(|line| parse(line));
-                return events.find(|event| event["event"] == name).unwrap();
+                return events.find(|event| matches(event)).unwrap();
             }
             Ok(Err(_)) => "o servidor terminou",
             Err(_) => "o prazo venceu",
         };
         panic!(
-            "{problem} sem o evento `{name}`\nlog: {:#?}\nsaída de erro: {:#?}",
+            "{problem} sem o evento `{what}`\nlog: {:#?}\nsaída de erro: {:#?}",
             *self.stdout.borrow(),
             *self.stderr.borrow()
         );
@@ -327,4 +477,16 @@ fn capture(output: impl Read + Send + 'static) -> Lines {
 /// não recolhido.
 pub fn process_exists(pid: Pid) -> bool {
     rustix::process::test_kill_process(pid).is_ok()
+}
+
+/// Repete `probe` até ele devolver um valor.
+pub async fn eventually<T>(what: &str, mut probe: impl AsyncFnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(value) = probe().await {
+            return value;
+        }
+        assert!(started.elapsed() < LIMIT, "o prazo venceu: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

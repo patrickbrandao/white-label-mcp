@@ -41,20 +41,12 @@ fn is_healthy(address: SocketAddr) -> bool {
     result.status.success()
 }
 
-/// RAM do processo, em KiB.
-fn resident_memory(pid: Pid) -> u64 {
-    let pid = pid.as_raw_nonzero().to_string();
-    let result = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output();
-    let text = String::from_utf8(result.unwrap().stdout).unwrap();
-    text.trim().parse().unwrap()
-}
-
 /// 001 RF-01: cabeçalhos sem fim são recusados, em vez de ocupar a RAM.
 #[tokio::test]
 async fn endless_heads_are_refused_without_using_memory() {
     let server = Server::builder(Content::new()).start().await;
     assert!(is_healthy(server.address));
-    let before = resident_memory(server.pid());
+    let before = server.resident_memory();
 
     let flood = [b"GET / HTTP/1.1\r\nA: ".as_slice(), &[b'a'; 400 * 1024]].concat();
     let mut open = Vec::new();
@@ -70,7 +62,7 @@ async fn endless_heads_are_refused_without_using_memory() {
     assert_eq!(status(&mut stream), "HTTP/1.1 431");
 
     // Sem o limite, seriam 20 MiB.
-    let used = resident_memory(server.pid()).saturating_sub(before);
+    let used = server.resident_memory().saturating_sub(before);
     assert!(used < 5 * 1024, "{used} KiB");
 }
 

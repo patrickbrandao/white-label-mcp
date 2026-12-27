@@ -1,0 +1,275 @@
+//! Token global e do servidor (008 RF-01 a RF-09). A comparação em tempo
+//! constante é testada na unidade.
+
+#[macro_use]
+mod common;
+
+use common::{
+    Builder, Content, Mode,
+    mcp::{Endpoint, Session, Sse, message},
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+mcp_tests! {
+    ignore = "aguarda a tarefa 015";
+    both_modes: [
+        no_token_opens_the_server_with_a_warning,
+        global_token_alone,
+        server_token_alone,
+        either_token_is_enough,
+        every_form_of_server_token_works,
+        token_protects_every_route,
+        only_the_header_carries_the_token,
+        missing_secret_makes_the_server_unavailable,
+        invalid_token_declaration_makes_the_server_unavailable,
+    ]
+    once: [tokens_belong_to_one_server]
+}
+
+const GLOBAL: &str = "global-token-1";
+const LOCAL: &str = "server-token-2";
+const WRONG: &str = "wrong-token-33";
+
+fn content(server_file: &str) -> Content {
+    let content = Content::new().file("prompts/hello.md", "Hello.");
+    if server_file.is_empty() {
+        return content;
+    }
+    content.file("server.yaml", server_file)
+}
+
+fn local(mode: Mode) -> Builder {
+    mode.builder(content(&format!("token:\n  value: {LOCAL}\n")))
+}
+
+async fn status(endpoint: &Endpoint) -> u16 {
+    let request = endpoint.call("prompts/list", json!({}));
+    request.send().await.status.as_u16()
+}
+
+/// Confere sem token, com o global, com o do servidor e com um errado.
+async fn assert_access(builder: Builder, expected: [u16; 4]) {
+    let server = builder.start().await;
+    let endpoint = server.mcp();
+    let found = [
+        status(&endpoint).await,
+        status(&endpoint.token(GLOBAL)).await,
+        status(&endpoint.token(LOCAL)).await,
+        status(&endpoint.token(WRONG)).await,
+    ];
+    assert_eq!(found, expected, "ausente, global, do servidor, errado");
+    let logs = format!("{:?}", server.stop().await);
+    for token in [GLOBAL, LOCAL, WRONG] {
+        assert!(!logs.contains(token), "{logs}");
+    }
+}
+
+/// RF-04, primeira linha da tabela.
+async fn no_token_opens_the_server_with_a_warning(mode: Mode) {
+    assert_access(mode.builder(content("")), [200; 4]).await;
+
+    let open = mode.builder(content("")).start().await;
+    let before = open.logs();
+    assert_eq!(status(&open.mcp()).await, 200);
+    let warns = |event: &Value| event["level"] == "warn" && event.to_string().contains("token");
+    // Só quando o servidor MCP é carregado.
+    assert!(!before.iter().any(warns), "{before:#?}");
+    open.wait_log("aviso de acesso aberto", warns).await;
+
+    let closed = mode.builder(content("")).env("WLM_TOKEN", GLOBAL);
+    let closed = closed.start().await;
+    assert_eq!(status(&closed.mcp().token(GLOBAL)).await, 200);
+    let logs = closed.stop().await.logs;
+    assert!(!logs.iter().any(warns), "{logs:#?}");
+}
+
+async fn global_token_alone(mode: Mode) {
+    let expected = [401, 200, 401, 401];
+    let builder = mode.builder(content("")).env("WLM_TOKEN", GLOBAL);
+    assert_access(builder, expected).await;
+
+    let secret = Content::new().file("token", format!(" {GLOBAL}\n"));
+    let path = secret.path().join("token");
+    let builder = mode.builder(content(""));
+    let builder = builder.env("WLM_TOKEN_FILE", path.to_str().unwrap());
+    assert_access(builder, expected).await;
+}
+
+async fn server_token_alone(mode: Mode) {
+    assert_access(local(mode), [401, 401, 200, 401]).await;
+}
+
+async fn either_token_is_enough(mode: Mode) {
+    let builder = local(mode).env("WLM_TOKEN", GLOBAL);
+    assert_access(builder, [401, 200, 200, 401]).await;
+}
+
+/// RF-03 e RF-08.
+async fn every_form_of_server_token_works(mode: Mode) {
+    let expected = [401, 401, 200, 401];
+    let secret = Content::new().file("token", format!("{LOCAL}\n"));
+    let path = secret.path().join("token");
+    let file = format!("token:\n  file: {}\n", path.display());
+    assert_access(mode.builder(content(&file)), expected).await;
+
+    let env = "token:\n  env: TOKEN_ACME\n";
+    let builder = mode.builder(content(env)).env("TOKEN_ACME", LOCAL);
+    assert_access(builder, expected).await;
+
+    let server = local(mode).start().await;
+    assert_eq!(status(&server.mcp().token(LOCAL)).await, 200);
+    let warns = |event: &Value| event["level"] == "warn" && event.to_string().contains("value");
+    server.wait_log("aviso de token em `value`", warns).await;
+}
+
+/// RF-06 e RF-09.
+async fn token_protects_every_route(mode: Mode) {
+    let server = local(mode).env("WLM_TOKEN", GLOBAL).start().await;
+    let open = server.mcp();
+    let endpoint = open.token(LOCAL);
+    let session = Session::open(&endpoint, "2025-11-25").await;
+    let (sse, _) = Sse::connect(&endpoint).await;
+    let ping = message(json!(1), "ping", json!({}));
+    let mut bodies = Vec::new();
+    for header in [None, Some(format!("Bearer {WRONG}"))] {
+        for request in [
+            open.call("server/discover", json!({})),
+            open.initialize("2025-11-25"),
+            session.post(ping.clone()),
+            session.get(),
+            session.delete(),
+            sse.post(ping.clone()),
+            open.http(Method::GET, "/sse"),
+        ] {
+            // As requisições da sessão já trazem o token certo.
+            let request = request.header("authorization", "");
+            let request = match &header {
+                Some(value) => request.header("authorization", value),
+                None => request.without("authorization"),
+            };
+            let reply = request.send().await;
+            assert_eq!(reply.status, 401, "{reply:#?}");
+            let challenge = reply.header("www-authenticate").unwrap();
+            assert!(challenge.starts_with("Bearer"), "{challenge}");
+            bodies.push(reply.body);
+        }
+    }
+    // Nada na resposta distingue os casos.
+    bodies.dedup();
+    assert_eq!(bodies.len(), 1, "{bodies:#?}");
+    assert!(session.is_alive().await);
+
+    let health = common::client().get(server.url("/healthz")).send().await;
+    assert_eq!(health.unwrap().status(), 200);
+}
+
+/// RF-01.
+async fn only_the_header_carries_the_token(mode: Mode) {
+    let server = mode.builder(content("")).env("WLM_TOKEN", GLOBAL);
+    let server = server.start().await;
+    let endpoint = server.mcp();
+    for query in ["token", "access_token", "authorization"] {
+        let path = format!("/sse?{query}={GLOBAL}");
+        let reply = endpoint.http(Method::GET, &path).send().await;
+        assert_eq!(reply.status, 401, "{query}");
+    }
+    for (value, expected) in [
+        (format!("Bearer {GLOBAL}"), 200),
+        // O nome do esquema não diferencia maiúsculas (RFC 9110).
+        (format!("bearer {GLOBAL}"), 200),
+        (GLOBAL.to_owned(), 401),
+        (format!("Basic {GLOBAL}"), 401),
+        ("Bearer".to_owned(), 401),
+        ("Bearer ".to_owned(), 401),
+        (format!("Bearer {}", &GLOBAL[1..]), 401),
+        (format!("Bearer {GLOBAL}x"), 401),
+        (format!("Bearer {}", GLOBAL.to_uppercase()), 401),
+    ] {
+        let found = status(&endpoint.with("authorization", &value)).await;
+        assert_eq!(found, expected, "{value:?}");
+    }
+}
+
+/// RF-05: nem com o token global certo, pois o servidor está mal configurado.
+async fn missing_secret_makes_the_server_unavailable(mode: Mode) {
+    let secrets = Content::new().file("empty", "\n");
+    let file = |name: &str| {
+        let path = secrets.path().join(name);
+        format!("token:\n  file: {}\n", path.display())
+    };
+    for (server_file, variable) in [
+        (file("absent"), None),
+        (file("empty"), None),
+        ("token:\n  env: TOKEN_ACME\n".to_owned(), None),
+        ("token:\n  env: TOKEN_ACME\n".to_owned(), Some("")),
+    ] {
+        for global in [false, true] {
+            let mut builder = mode.builder(content(&server_file));
+            if let Some(value) = variable {
+                builder = builder.env("TOKEN_ACME", value);
+            }
+            if global {
+                builder = builder.env("WLM_TOKEN", GLOBAL);
+            }
+            let server = builder.start().await;
+            let endpoint = server.mcp();
+            let tokens = [endpoint.token(GLOBAL), endpoint.token(LOCAL)];
+            for endpoint in tokens.iter().chain([&endpoint]) {
+                assert_eq!(status(endpoint).await, 503, "{server_file}");
+            }
+            let reply = endpoint.token(GLOBAL).initialize("2025-11-25").send().await;
+            assert_eq!(reply.status, 503, "{server_file}");
+            let reply = endpoint
+                .token(GLOBAL)
+                .http(Method::GET, "/sse")
+                .send()
+                .await;
+            assert_eq!(reply.status, 503, "{server_file}");
+            let errors = |event: &Value| event["level"] == "error";
+            server.wait_log("erro do segredo", errors).await;
+        }
+    }
+}
+
+/// 003, `server.yaml`: mais de uma forma torna o arquivo inválido.
+async fn invalid_token_declaration_makes_the_server_unavailable(mode: Mode) {
+    for server_file in [
+        format!("token:\n  value: {LOCAL}\n  env: TOKEN_ACME\n"),
+        "token:\n  value: \"\"\n".to_owned(),
+        "token:\n  vault: x\n".to_owned(),
+        "token: {}\n".to_owned(),
+        "token: [\n".to_owned(),
+    ] {
+        let builder = mode.builder(content(&server_file));
+        let server = builder.env("TOKEN_ACME", LOCAL).start().await;
+        for endpoint in [server.mcp(), server.mcp().token(LOCAL)] {
+            assert_eq!(status(&endpoint).await, 503, "{server_file}");
+        }
+    }
+}
+
+/// No modo vários, um servidor protegido não afeta nem libera o vizinho.
+async fn tokens_belong_to_one_server() {
+    let content = Content::new()
+        .file("a/server.yaml", format!("token:\n  value: {LOCAL}\n"))
+        .file("b/server.yaml", format!("token:\n  value: {WRONG}\n"))
+        .file("broken/server.yaml", "token: [\n")
+        .file("open/prompts/hello.md", "Hello.");
+    let server = common::Server::builder(content).env("WLM_MODE", "multi");
+    let server = server.start().await;
+    for (folder, expected) in [
+        ("a", [401, 200, 401]),
+        ("b", [401, 401, 200]),
+        ("broken", [503, 503, 503]),
+        ("open", [200, 200, 200]),
+    ] {
+        let endpoint = server.folder(folder);
+        let found = [
+            status(&endpoint).await,
+            status(&endpoint.token(LOCAL)).await,
+            status(&endpoint.token(WRONG)).await,
+        ];
+        assert_eq!(found, expected, "{folder}");
+    }
+}
