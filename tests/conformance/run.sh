@@ -111,6 +111,8 @@ start_server() {
   fi
   mkdir -p "$root"
   cp -R "$HERE/content/." "$content"
+  # O laço abaixo pode ler o log antes de o processo em segundo plano criá-lo.
+  : >"$log"
   env WLM_ROOT="$root" WLM_LISTEN=127.0.0.1:0 WLM_MODE="$mode" \
     WLM_REFRESH_INTERVAL=200ms "$SERVER" >"$log" 2>&1 &
   SERVER_PID=$!
