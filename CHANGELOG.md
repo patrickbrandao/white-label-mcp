@@ -10,4 +10,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Esqueleto do servidor: `/healthz`, log JSON, encerramento limpo e subcomando `healthcheck`.
 - Verificação em dois níveis: `scripts/verify.sh quick` e `full`.
 - Configuração por variáveis de ambiente, com validação e limites.
+- Base dos testes de integração e execução da suíte oficial de conformidade 0.2.0.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.

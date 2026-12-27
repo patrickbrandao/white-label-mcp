@@ -26,6 +26,7 @@ Depende de: 001, 002, 004, 005, 006
 - RF-05: a suíte oficial `@modelcontextprotocol/conformance`, com versão fixada, roda contra o servidor em cada versão que ela cobre: 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28. A suíte só testa 2026-07-28 por padrão; as demais são pedidas com `--spec-version`.
 - RF-06: o servidor é testado com uma pasta de exemplo em `tests/`, com os nomes e conteúdos que a suíte espera de tools e prompts. O produto não ganha recurso nem comportamento especial para a suíte.
 - RF-07: a lista de exceções é versionada, com o motivo de cada uma, e parte da tabela abaixo. A isenção é por cenário ou, quando só parte dele não se aplica, por verificação. Entrada nova exige que o recurso esteja fora de escopo nas specs.
+- Uma recomendação (SHOULD) não atendida também reprova, e uma exceção que deixe de falhar é denunciada.
 - RF-08: a suíte v0.2.0 tem só um cenário de servidor para 2025-03-26 e nenhum para 2024-11-05. Essas versões têm testes próprios, assim como a leitura de resources.
 
 | Cenários não aplicáveis | Motivo |
@@ -36,7 +37,7 @@ Depende de: 001, 002, 004, 005, 006
 | `prompts-get-embedded-resource`, `prompts-get-with-image` | Prompts são só texto |
 | `tools-call-image`, `tools-call-audio`, `tools-call-embedded-resource`, `tools-call-mixed-content` | Tools devolvem só texto |
 | `tools-call-with-progress`, `tools-call-with-logging`, `logging-set-level` | Saída parcial e logging do protocolo fora de escopo |
-| `tools-call-sampling`, `tools-call-elicitation`, `elicitation-*`, `input-required-result-*` | Sampling e elicitation não oferecidos |
+| `tools-call-sampling`, `tools-call-elicitation`, `elicitation-*`, `input-required-result-*`, exceto `-unsupported-methods` e `-validate-input` | Sampling e elicitation não oferecidos |
 | `completion-complete` | Autocompletar não oferecido |
 | `server-sse-polling` | Retomada de stream fora de escopo |
 | `json-schema-2020-12`, `http-custom-header-server-validation` | O formato de `params` não gera os esquemas exigidos |

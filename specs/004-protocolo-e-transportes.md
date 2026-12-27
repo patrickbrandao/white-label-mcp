@@ -36,7 +36,7 @@ Pasta inexistente responde 404.
 - RF-01: o conteúdo de `INSTRUCTIONS.md` é devolvido no campo `instructions` de `server/discover` e de `initialize`. Sem o arquivo, o campo é omitido.
 - RF-02: `Origin` presente e não permitido responde 403. A regra de permissão está em [008](008-acesso-ip-e-limites.md).
 - RF-03: o corpo da requisição tem limite de 1 MiB; acima disso, 413.
-- RF-04: `tools/list`, `prompts/list` e `resources/list` devolvem os itens em ordem alfabética estável, com paginação.
+- RF-04: `tools/list`, `prompts/list` e `resources/list` devolvem os itens em ordem alfabética estável, com paginação. `resources/templates/list` devolve sempre uma lista vazia, pois modelos de URI estão fora de escopo.
 - RF-05: respostas SSE incluem `X-Accel-Buffering: no`.
 
 ### Versão 2026-07-28

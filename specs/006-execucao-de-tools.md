@@ -34,7 +34,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 
 ### Descoberta
 - RF-01: as tools do arquivo central e as da pasta `tools/` se somam. Para o mesmo nome, vale o arquivo de `tools/`, com aviso no log.
-- RF-02: o nome casa com `^[A-Za-z0-9_-]{1,64}$`. Tipos aceitos em `params`: `string`, `integer`, `number`, `boolean` e lista desses tipos.
+- RF-02: o nome casa com `^[A-Za-z0-9_-]{1,64}$`. Tipos aceitos em `params`: `string`, `integer`, `number`, `boolean` e lista desses tipos. Uma lista se declara com `type: array` e `items: <tipo>`; nela, `pattern`, `minimum`, `maximum` e `allowLeadingDash` valem para cada item. Campo desconhecido na declaração torna a tool inválida.
 - RF-03: `params` é publicado ao cliente como JSON Schema em `inputSchema`.
 
 ### Montagem do comando

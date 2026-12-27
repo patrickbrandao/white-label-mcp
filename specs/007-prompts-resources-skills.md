@@ -38,13 +38,14 @@ resources:
     description: Passo a passo para novos clientes
 ```
 
-- RF-10: caminho com `..` ou que saia de `resources/` responde como recurso inexistente (`-32602` na versão 2026-07-28; `-32002` nas anteriores).
+- RF-10: caminho com `..` ou que saia de `resources/` responde como recurso inexistente (`-32602` na versão 2026-07-28; `-32002` nas anteriores). O erro de recurso inexistente traz a URI pedida em `data.uri`.
 
 ## Skills
 Uma skill é uma pasta em `skills/` com `SKILL.md`, no formato Agent Skills.
 
 ### Extensão oficial
 - RF-11: na versão 2026-07-28, o servidor declara `io.modelcontextprotocol/skills`, junto com a capacidade `resources`, e implementa `skills/list` e `skills/get`. `skills/get` recebe em `params.uri` a URI do `SKILL.md`; skill desconhecida responde `-32602`. Os arquivos são lidos por `resources/read` em `skill://<nome>/<arquivo>`, em qualquer versão. Nas versões anteriores, para as quais a extensão não foi definida, as skills são descobertas pelas tools automáticas.
+- RF-20: o `SKILL.md` de cada skill aparece em `resources/list`, com o `name` e a `description` do cabeçalho. Os arquivos auxiliares aparecem só em `skills/list` e `skills/get`.
 - RF-12: o nome da pasta deve ser igual ao campo `name` do cabeçalho; `name` e `description` são obrigatórios. `name` tem de 1 a 64 caracteres `a-z`, `0-9` e hífen, sem hífen no início, no fim ou repetido. `description` tem de 1 a 1024 caracteres.
 - RF-13: cada entrada traz a `uri` do `SKILL.md`, o `frontmatter` com todos os campos do cabeçalho, sem alteração, e em `resources` todos os arquivos da skill, cada um com `uri`, `digest` (`sha256:<hexadecimal>`) e `size`. O digest é calculado em partes na primeira listagem; em cache ficam só os digests, não os conteúdos.
 - RF-14: se um arquivo mudou desde o cálculo do digest, a entrada da skill é refeita antes da leitura seguinte.
