@@ -1,10 +1,9 @@
 //! A documentação de uso não pode se afastar do projeto: os links relativos
 //! existem, as variáveis são as mesmas no código, no compose, no `.env.example`
-//! e nos guias, com os mesmos valores padrão, e os comandos podem ser colados em
-//! bash e em zsh. O compose de referência mantém os limites da spec 009, e a busca
-//! semanal usa as ferramentas do CI.
-//!
-//! verify: config
+//! e nos guias, com os mesmos valores padrão, os eventos do log são os que o
+//! código emite, e os comandos podem ser colados em bash e em zsh. O compose de
+//! referência mantém os limites da spec 009, e a busca semanal usa as ferramentas
+//! do CI.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -299,6 +298,45 @@ fn pages_cite_only_existing_variables() {
             .collect();
         assert!(unknown.is_empty(), "{}: {unknown:?}", page.display());
     }
+}
+
+/// Arquivos do produto em `src/`, sem os testes nem os comentários.
+fn sources(folder: &Path, texts: &mut Vec<String>) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(&path, texts);
+        } else if path.extension().is_some_and(|it| it == "rs") && !path.ends_with("tests.rs") {
+            let text = read(&path);
+            let product = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let lines = product.lines();
+            let code = lines.filter(|line| !line.trim_start().starts_with("//"));
+            texts.push(code.collect::<Vec<_>>().join("\n"));
+        }
+    }
+}
+
+/// 010 RF-13: quem procura um evento do log o acha no guia, e o guia não cita um
+/// que não existe mais.
+#[test]
+fn guide_lists_every_event() {
+    let mut texts = Vec::new();
+    sources(&root().join("src"), &mut texts);
+    let code = texts.join("\n");
+    // Direto, como `log::warn("x")`, ou com o nível à parte, como em `report.rs`.
+    let emitted = matches(
+        r#"\b(?:(?:error|warn|info|debug)\(|(?:emit|new)\(\s*Level::\w+,)\s*"([a-z_]+)""#,
+        &code,
+    );
+    assert!(emitted.contains("request") && emitted.contains("content_invalid"));
+
+    let guide = read("docs/operacao.md");
+    let (_, logs) = guide.split_once("\n## Logs\n").unwrap();
+    let logs = logs.split("\n## ").next().unwrap();
+    let rows = logs.lines().filter(|line| line.starts_with("| `"));
+    let names: Vec<_> = rows.map(|row| row.split('|').nth(1).unwrap()).collect();
+    let documented = matches("`([a-z_]+)`", &names.join("\n"));
+    assert_eq!(emitted, documented, "código e docs/operacao.md");
 }
 
 /// Copiar o exemplo por cima de um `.env` não pode desligar o token em silêncio.

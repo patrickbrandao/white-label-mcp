@@ -126,7 +126,7 @@ Valem só com o compose:
 
 ## Atualização
 
-As tags seguem a versão: `0.1.0` é fixa, `0.1` recebe correções e `latest` é a mais recente. A imagem com Python e Node acrescenta `-full`, como em `0.1.0-full`; `full` é a mais recente dela. Em produção, fixe a versão em `WLM_IMAGE` e leia o [histórico de mudanças](../CHANGELOG.md) antes de trocar.
+As tags seguem a versão: `0.1.1` é fixa, `0.1` recebe correções e `latest` é a mais recente. A imagem com Python e Node acrescenta `-full`, como em `0.1.1-full`; `full` é a mais recente dela. Em produção, fixe a versão em `WLM_IMAGE` e leia o [histórico de mudanças](../CHANGELOG.md) antes de trocar.
 
 Cada versão traz o próprio `docker-compose.yml`, com os limites dela. Atualize os dois juntos; seus ajustes ficam no `.env` e no `docker-compose.override.yml`. Com a versão fixa, troque antes a tag em `WLM_IMAGE`:
 
@@ -136,7 +136,7 @@ docker compose pull
 docker compose up -d --wait
 ```
 
-Para voltar, ponha a tag anterior em `WLM_IMAGE`, baixe o arquivo daquela versão, trocando `latest/download` por `download/v0.1.0`, por exemplo, e repita os dois últimos comandos.
+Para voltar, ponha a tag anterior em `WLM_IMAGE`, baixe o arquivo daquela versão, trocando `latest/download` por `download/v0.1.1`, por exemplo, e repita os dois últimos comandos.
 
 Sem compose, baixe a imagem, remova o container e repita o [`docker run`](#docker-sem-compose) com a tag desejada, para a frente ou para trás:
 
@@ -147,6 +147,17 @@ docker rm meu-mcp
 ```
 
 O servidor não guarda estado. Ao parar, ele espera até 10 s pelas chamadas em andamento; clientes com sessão se reconectam sozinhos ou pedem uma nova.
+
+### Conferir a imagem
+
+As imagens não têm assinatura nem SBOM. O que as identifica é o digest, igual nos dois registros:
+
+```sh
+docker buildx imagetools inspect ghcr.io/patrickbrandao/white-label-mcp:0.1.1
+docker buildx imagetools inspect docker.io/tmsoftbrasil/white-label-mcp:0.1.1
+```
+
+Para receber sempre a mesma imagem, ponha o valor de `Digest` em `WLM_IMAGE`, como `ghcr.io/patrickbrandao/white-label-mcp@sha256:...`.
 
 ## Imagem própria
 
@@ -185,7 +196,4 @@ docker compose up -d --wait
 
 ## Docker Desktop
 
-No macOS e no Windows, duas coisas mudam em relação ao Linux:
-
-- a observação do disco (`WLM_REFRESH_MODE=watch`) pode não perceber mudanças; fique com `poll`;
-- as permissões da pasta não são as reais. Um arquivo que funciona ali pode ser ilegível no Linux para o UID 10001.
+No macOS e no Windows, as permissões da pasta não são as reais: um arquivo que funciona ali pode ser ilegível no Linux para o UID 10001. A [atualização do conteúdo](conteudo.md#quando-uma-mudança-vale) também tem limites próprios.

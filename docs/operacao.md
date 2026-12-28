@@ -36,7 +36,7 @@ Em `tool`, `code` é o código de saída ou o número do sinal, `queued_ms`, a e
 | `mode` | Um ou vários servidores, e por quê |
 | `listening`, `metrics_listening` | Endereços abertos e, no primeiro, a versão |
 | `invalid_config` | Variável inválida, citada em `variable`; o servidor não inicia |
-| `startup_failed` | Outra falha na partida, como pasta ilegível ou porta ocupada |
+| `startup_failed` | Outra falha na partida: pasta ilegível, porta ocupada ou dúvida entre um e vários servidores, que [pede `WLM_MODE`](conteudo.md#um-ou-vários-servidores) |
 | `root_empty` | A pasta montada está vazia |
 | `metrics_exposed` | As métricas aceitam conexões de fora do container |
 | `connection_max_reduced` | O limite de arquivos abertos não comporta `WLM_CONNECTION_MAX` |
@@ -45,23 +45,24 @@ Em `tool`, `code` é o código de saída ou o número do sinal, `queued_ms`, a e
 
 ### Conteúdo
 
-Estes trazem `file` e `reason`, e aparecem uma vez por versão do arquivo:
+Estes trazem `reason` e quase sempre `file`, e aparecem uma vez por versão do arquivo:
 
 | Evento | Significado |
 |---|---|
-| `content_invalid` | Item fora do ar por erro no arquivo |
-| `content_read_failed` | Falha de leitura, como falta de permissão |
+| `content_invalid` | Item fora do ar e das listas, por erro no arquivo, link sem destino ou falta de permissão de leitura. Se já havia uma versão válida na memória, ela continua valendo |
+| `content_read_failed` | O disco falhou na leitura |
 | `content_changing` | O arquivo muda sem parar e não pôde ser conferido |
 | `yaml_ignored` | Existe o JSON do mesmo arquivo, que vale |
 | `yml_ignored` | A extensão aceita é `.yaml` |
 | `extension_ignored` | A extensão está em maiúsculas, como `.YAML` ou `.JSON` |
-| `server_ignored` | Pasta com nome inválido ou reservado |
+| `server_ignored` | Pasta com nome inválido ou reservado. Em `auto`, aparece também quando só pastas assim têm conteúdo |
+| `root_file_ignored` | Arquivo de servidor solto na raiz, no modo vários; não vale para ninguém |
 | `tool_overridden` | A tool de `tools.yaml` também está em `tools/`, que vale |
 | `automatic_tool_replaced` | Uma tool sua tem o nome de uma tool automática de skills |
 | `resource_missing` | `resources.yaml` cita um arquivo que não existe |
 | `access_open` | O servidor não tem token nenhum |
 | `token_in_file` | O token está escrito em `server.yaml` |
-| `watch_unavailable` | O volume não avisa de mudanças; o servidor passou a usar `poll` |
+| `watch_unavailable` | O volume não avisa de mudanças, ou falta permissão em uma pasta; o servidor passou a usar `poll` |
 
 ### Funcionamento
 
@@ -69,9 +70,9 @@ Estes trazem `file` e `reason`, e aparecem uma vez por versão do arquivo:
 |---|---|
 | `tool_not_started` | O programa não existe ou não pode ser executado |
 | `tool_failed`, `tools_unavailable` | Falha do sistema ao executar tools |
-| `client_ip_header_missing` | Conexão de faixa confiável sem os cabeçalhos do proxy |
+| `client_ip_header_missing` | Conexão de faixa confiável sem os cabeçalhos do proxy. É normal em uso local, [sem proxy](acesso.md#ip-do-cliente) |
 | `connection_limit_reached` | `WLM_CONNECTION_MAX` atingido |
-| `session_limit_reached` | `WLM_SESSION_MAX` atingido; a sessão mais antiga foi encerrada |
+| `session_limit_reached` | `WLM_SESSION_MAX` atingido; saiu uma sessão do cliente que tem mais. Clientes atrás do mesmo NAT contam como um |
 | `session_ended` | Fim de uma sessão, só em `debug` |
 | `accept_failed` | O sistema recusou uma conexão nova |
 | `log_dropped` | Eventos descartados, com a quantidade em `events` |
@@ -121,7 +122,7 @@ docker compose logs --no-log-prefix | grep -E '"level":"(error|warn)"'
 
 ### O container não inicia
 
-O motivo está no evento `invalid_config` ou `startup_failed`. Causas comuns: valor sem unidade, como `WLM_REFRESH_INTERVAL=30`; `WLM_TOKEN` e `WLM_TOKEN_FILE` juntas; pasta montada ilegível.
+O motivo está no evento `invalid_config` ou `startup_failed`. Causas comuns: valor sem unidade, como `WLM_REFRESH_INTERVAL=30`; `WLM_TOKEN` e `WLM_TOKEN_FILE` juntas; pasta montada ilegível; `server.yaml` na raiz junto com [subpastas de servidores](conteudo.md#um-ou-vários-servidores).
 
 ### O cliente recebe um erro HTTP
 
@@ -131,9 +132,14 @@ O motivo está no evento `invalid_config` ou `startup_failed`. Causas comuns: va
 | 401 | Token ausente ou errado |
 | 403 | `Origin` não aceito; veja `WLM_ALLOWED_ORIGINS` |
 | 404 | Caminho errado, pasta inexistente ou sessão expirada; o cliente deve abrir outra. Com vários servidores, o endereço é `/<pasta>/mcp` |
+| 405 | Método HTTP errado para o endereço. Confira o transporte: Streamable HTTP usa `/mcp`; HTTP+SSE, `/sse`. Na versão 2026-07-28, `/mcp` só aceita `POST` |
 | 406, 415 | `Accept` ou `Content-Type` errado |
+| 408 | O corpo parou de chegar por 5 s ou levou mais de 30 s. A rede ou o proxy está lento; repita a chamada |
 | 413 | Corpo acima de 1 MiB |
+| 431 | Endereço e cabeçalhos somam mais de 16 KiB. Retire cookies e cabeçalhos que o cliente ou o proxy acrescenta |
 | 503 | `server.yaml` inválido ou link sem destino, token citado que não existe ou servidor cheio; o log diz qual |
+
+O 431 e o 503 por excesso de conexões saem antes de a requisição ser lida, e por isso não geram o evento `request`. O segundo gera `connection_limit_reached`.
 
 ### A tool não aparece
 
@@ -175,4 +181,4 @@ Veja [IP do cliente](acesso.md#ip-do-cliente).
 
 ### Um processo sumiu
 
-Processos em segundo plano são encerrados com a tool. O mesmo vale para os deixados por `docker exec`, em cerca de 1 s.
+Processos em segundo plano são encerrados com a tool. Os deixados por `docker exec` também são, mas só quando alguma tool roda: com o servidor ocioso, eles continuam até a próxima chamada.

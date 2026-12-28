@@ -16,13 +16,15 @@ O cliente envia `Authorization: Bearer <token>`. Há dois tokens possíveis:
 | não | sim | quem traz o do servidor |
 | sim | sim | quem traz um dos dois |
 
-**Defina sempre `WLM_TOKEN`.** Sem ele, um servidor cujo `server.yaml` não exista abre sem token: basta criar a pasta e esquecer o arquivo, ou apagá-lo. Veja como [criar uma pasta com segurança](conteudo.md#um-ou-vários-servidores).
+**Defina sempre `WLM_TOKEN`.** Com ele, nenhum servidor fica aberto, mesmo que o `server.yaml` falte ou esteja incompleto. Sem ele, basta esquecer ou apagar esse arquivo para o acesso ficar livre. Veja como [criar um servidor com token próprio](conteudo.md#criar-um-servidor-com-token-próprio).
 
 O [roteiro do README](../README.md#3-crie-um-token-e-suba-o-servidor) gera um e o põe no `.env`, que não deve ir para o Git.
 
 O token tem até 4096 caracteres ASCII, sem espaços. Token errado ou ausente responde 401. Token na URL não é aceito. Não há limite de tentativas; por isso ele precisa ser longo e aleatório.
 
-### Trocar o token
+No modo vários, quem não tem token ainda descobre se uma pasta existe: a resposta é 401 se existe e 404 se não. Não ponha no nome da pasta algo reservado, como o nome de um cliente.
+
+### Trocar o token global
 
 ```sh
 unset WLM_TOKEN
@@ -58,6 +60,16 @@ services:
 | `value` | O token fica na pasta publicada, ao alcance das tools. Gera aviso no log |
 
 Se a variável ou o arquivo não existir ou estiver vazio, aquele servidor responde 503 a todos.
+
+Com `file` e `value`, a troca vale sem reiniciar, quando o servidor [percebe a mudança](conteudo.md#quando-uma-mudança-vale). Só então o token antigo deixa de valer e os canais de eventos abertos com ele são encerrados:
+
+| Situação | Quando |
+|---|---|
+| Servidor em uso | Em até `WLM_REFRESH_INTERVAL`, 30 s |
+| Servidor ocioso | Na requisição seguinte, de qualquer cliente |
+| `WLM_REFRESH_MODE=off` | Ao reiniciar, ou depois que a memória for liberada por falta de uso |
+
+O mesmo vale para retirar o token. Para cortar o acesso na hora, rode `docker compose restart`. Com `env`, mude o valor e rode `docker compose up -d --wait`, que recria o container.
 
 ### Token em arquivo
 
@@ -100,7 +112,7 @@ Cada uma tem esquema, host e, se preciso, porta, sem caminho. `*` não é aceito
 
 ## IP do cliente
 
-O IP serve ao limite de tools por cliente e aos logs. Atrás de um proxy, ele vem de `X-Forwarded-For`, lido da direita para a esquerda, até 30 entradas e 2048 caracteres, ou de `X-Real-IP`. O servidor só acredita nesses cabeçalhos se a conexão vier de um proxy confiável.
+O IP serve aos limites por cliente e aos logs. Atrás de um proxy, ele vem de `X-Forwarded-For`, lido da direita para a esquerda, até 30 entradas e 2048 caracteres, ou de `X-Real-IP`. O servidor só acredita nesses cabeçalhos se a conexão vier de um proxy confiável.
 
 Com `TRUSTED_PROXIES` vazia, são confiáveis as faixas privadas, como `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` e a própria máquina. Isso funciona sem configuração com um proxy na rede do Docker, mas um cliente que chegue direto de uma dessas faixas pode forjar o cabeçalho e escapar do limite.
 
@@ -128,9 +140,10 @@ O servidor fala só HTTP/1.1, sem TLS. Fora da máquina local, ponha-o atrás de
 - enviar `X-Forwarded-For` ou `X-Real-IP`;
 - não acumular a resposta, por causa dos canais SSE;
 - esperar mais do que a tool mais demorada, somada à espera na fila;
-- repassar o caminho sem mudá-lo.
+- repassar o caminho sem mudá-lo;
+- limitar as conexões por IP. O servidor só limita o total, em `WLM_CONNECTION_MAX`, e um cliente sozinho pode ocupá-lo.
 
-Os dois exemplos usam um `docker-compose.override.yml`, que o Docker Compose soma ao `docker-compose.yml`. Ele retira a porta publicada, põe os dois containers em uma rede e fixa o IP do proxy, para informá-lo em `TRUSTED_PROXIES`. O número é alto porque o Docker distribui os primeiros da rede aos outros containers. Se a sub-rede já estiver em uso, troque-a nos três lugares. Os exemplos foram testados com o Docker Compose 5.8.1; se o seu não reconhecer `!reset`, atualize-o. O certificado fica em `certs/`.
+Os dois exemplos usam um `docker-compose.override.yml`, que o Docker Compose soma ao `docker-compose.yml`. Ele retira a porta publicada, põe os dois containers em uma rede e fixa o IP do proxy, para informá-lo em `TRUSTED_PROXIES`. O número é alto porque o Docker distribui os primeiros da rede aos outros containers. Se a sub-rede já estiver em uso, troque-a nos três lugares. Os exemplos foram testados com o Docker Compose 5.8.1; se o seu não reconhecer `!reset`, atualize-o. O certificado fica em `certs/`. O limite de 100 por IP é um ponto de partida: aumente-o se muitos clientes saem pelo mesmo endereço. Acima dele, o Nginx responde 503, e o Traefik, 429.
 
 ### Nginx
 
@@ -161,11 +174,14 @@ networks:
 
 ```nginx
 # nginx.conf
+limit_conn_zone $binary_remote_addr zone=por_ip:10m;
+
 server {
   listen 443 ssl;
   server_name mcp.exemplo.com;
   ssl_certificate     /etc/nginx/certs/mcp.crt;
   ssl_certificate_key /etc/nginx/certs/mcp.key;
+  limit_conn por_ip 100;
 
   location / {
     proxy_pass http://white-label-mcp:8080;
@@ -218,7 +234,15 @@ http:
       rule: Host(`mcp.exemplo.com`)
       entryPoints: [websecure]
       service: mcp
+      middlewares: [por-ip]
       tls: {}
+  middlewares:
+    por-ip:
+      inFlightReq:
+        amount: 100
+        sourceCriterion:
+          ipStrategy:
+            depth: 0
   services:
     mcp:
       loadBalancer:

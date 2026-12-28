@@ -101,7 +101,7 @@ description: Escreve notas de versão. Use ao publicar uma versão nova.
 
 - `name` e `description` são obrigatórios. `name` é igual ao nome da pasta, com letras minúsculas sem acento, números e hífens simples no meio, até 64 caracteres. `description` tem até 1024 caracteres.
 - Outros campos do cabeçalho são aceitos e repassados ao cliente.
-- Cada skill tem até 512 arquivos e 16 MiB no total.
+- Cada skill tem até 512 arquivos, 512 subpastas e 16 MiB no total. Acima disso, ela sai do ar, e o log traz o motivo, como `more than 512 files or 512 folders`.
 
 O cliente chega às skills por três caminhos:
 

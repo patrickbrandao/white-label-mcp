@@ -107,7 +107,7 @@ codex mcp add meu-mcp --url http://localhost:8080/mcp --bearer-token-env-var WLM
 codex mcp list
 ```
 
-O Codex guarda o nome da variável, não o token. Ela precisa existir no terminal em que você o abre. Ao [trocar o token](docs/acesso.md#trocar-o-token), lembre que ela também vale para o `docker compose`, acima do `.env`.
+O Codex guarda o nome da variável, não o token. Ela precisa existir no terminal em que você o abre. Ao [trocar o token](docs/acesso.md#trocar-o-token-global), lembre que ela também vale para o `docker compose`, acima do `.env`.
 
 **Outros clientes**
 

@@ -32,7 +32,7 @@ tools:
     command: ["cat", "/etc/alpine-release"]
 ```
 
-As duas formas se somam. Se o nome se repetir, vale o arquivo de `tools/`.
+As duas formas se somam. Se o nome estiver nas duas, vale o arquivo de `tools/`. Se ele se repetir dentro de `tools.yaml`, todas as repetidas saem do ar, com o erro no log.
 
 ### Campos da tool
 
@@ -56,11 +56,18 @@ Nomes de tools e de parâmetros têm de 1 a 64 letras sem acento, números, `_` 
 | `description` | todos | Texto para o agente |
 | `required` | todos | `true` se o parâmetro for obrigatório; padrão `false` |
 | `default` | todos | Valor usado quando o agente não informa |
-| `pattern` | `string` | Expressão regular. Use `^` e `$`: sem eles, basta que um trecho combine. `(?=` e `(?!` não são aceitos |
+| `pattern` | `string` | [Expressão regular](#pattern) |
 | `allowLeadingDash` | `string` | Aceita texto iniciado por `-`; padrão `false` |
 | `minimum`, `maximum` | `integer`, `number` | Limites do valor |
 
 Em uma lista, `pattern`, `allowLeadingDash`, `minimum` e `maximum` valem para cada item.
+
+### `pattern`
+
+- Use `^` e `$`: sem eles, basta que um trecho combine.
+- Aceita classes, grupos, alternativas, repetições e `(?i)`, para ignorar maiúsculas. Não aceita `(?=`, `(?!`, `\1` nem `\p{L}`.
+- `\w` não inclui letras com acento. Para aceitá-las, escreva a faixa, como em `[a-zà-ú]`.
+- Escreva a expressão entre aspas simples: `'^\d+$'`. Entre aspas duplas, o YAML exige dobrar a barra: `"^\\d+$"`.
 
 ### Como o comando é montado
 
@@ -224,7 +231,7 @@ npx -y @modelcontextprotocol/inspector --cli http://localhost:8080/mcp --transpo
 | Outro código | Erro com o código, a saída padrão e a de erro |
 | Valor inválido | Erro com o motivo, sem executar nada; o agente pode corrigir e repetir |
 | Tempo esgotado | Erro `timed out`, com a saída até ali |
-| Saída acima do limite | O começo da saída e o aviso `output truncated` |
+| Saída acima do limite | O começo de cada saída e o aviso `output truncated` |
 | Programa não encontrado ou sem permissão | Erro `The command could not be started` |
 | Fila cheia ou espera vencida | Erro que pede para tentar depois |
 
@@ -251,7 +258,6 @@ Escreva mensagens de erro que ajudem o agente a corrigir a chamada, e termine o 
 - `PATH` é fixo: `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`.
 - A entrada padrão é vazia. Um programa que espera digitação termina ou falha.
 - A pasta do servidor é somente leitura. Grave em `/tmp`, que é apagada quando o container é recriado e conta na memória dele. Apague o que criar.
-- A tool roda com o mesmo usuário do servidor e lê tudo o que ele lê, inclusive `server.yaml` e as pastas dos [outros servidores do container](conteudo.md#um-ou-vários-servidores). Publique só tools em que você confia.
 
 Para dar uma variável às tools, ponha-a no container, pelo [arquivo de ajustes do compose](implantacao.md#compose), e cite-a em `env`:
 
@@ -263,12 +269,17 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
 ```
 
+### O que uma tool alcança
+
+A tool roda com o mesmo usuário do servidor. Ela lê tudo o que ele lê, inclusive `server.yaml` e as pastas de todos os servidores do container, e pode até encerrá-lo com `kill`. Publique só tools em que você confia. Para isolar clientes ou equipes, use um container para cada um.
+
 ## Limites
 
 | Limite | Padrão | Onde muda |
 |---|---|---|
 | Tempo de execução | 30 s | `timeout` na tool, `limits.toolTimeout` no servidor ou `WLM_TOOL_TIMEOUT`; vale o mais específico |
-| Saída, somadas a padrão e a de erro | 128 KiB | `limits.toolMaxOutput` no servidor ou `WLM_TOOL_MAX_OUTPUT` |
+| Saída padrão | 128 KiB | `limits.toolMaxOutput` no servidor ou `WLM_TOOL_MAX_OUTPUT` |
+| Saída de erro, à parte | um quarto do limite da saída padrão | acompanha o da saída padrão |
 | Tools simultâneas por IP de cliente | 30 | `WLM_TOOL_MAX_PER_IP` |
 | Tools simultâneas no container | 100 | `WLM_TOOL_MAX_TOTAL` |
 | Fila | 100 chamadas | fixo |
@@ -277,6 +288,7 @@ services:
 - Acima dos limites de simultaneidade, a chamada espera na fila por até o tempo máximo da tool. Metade da fila é reservada a clientes que não têm outra chamada em espera.
 - Ao vencer o tempo, o processo e os filhos recebem `SIGTERM` e, 2 s depois, `SIGKILL`.
 - **Processos em segundo plano morrem com a tool**, mesmo com `nohup` ou `setsid`. Para um trabalho longo, aumente `timeout` ou envie-o a um serviço fora do container.
-- Clientes atrás do mesmo endereço público (NAT) dividem o limite por IP. Se chamadas legítimas esperam na fila, aumente `WLM_TOOL_MAX_PER_IP`, até o valor de `WLM_TOOL_MAX_TOTAL`. Se o endereço for o do proxy ou o do gateway, corrija antes o [IP do cliente](acesso.md#ip-do-cliente).
+- Um processo em segundo plano (`cmd &`) que mantém a saída aberta prende a chamada até terminar ou o tempo vencer. Se ele só serve durante a tool, use `cmd >/dev/null 2>&1 &`.
+- Clientes atrás do mesmo endereço público (NAT) dividem os limites por IP. Se chamadas legítimas esperam na fila, aumente `WLM_TOOL_MAX_PER_IP`, até o valor de `WLM_TOOL_MAX_TOTAL`. Se o endereço for o do proxy ou o do gateway, corrija antes o [IP do cliente](acesso.md#ip-do-cliente).
 
 A memória e os processos das tools contam nos [limites do container](implantacao.md#limites-do-container).

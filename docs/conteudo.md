@@ -24,8 +24,9 @@ Regras comuns:
 - `.yml` e extensões em maiúsculas, como `.YAML`, são ignorados, com aviso no log.
 - Nomes iniciados por ponto são ignorados.
 - Um campo desconhecido ou repetido invalida o item. É assim que um erro de digitação aparece, em vez de ser ignorado.
-- Um item inválido sai do ar sozinho; o resto continua. O motivo vai para o log.
-- Links simbólicos só são seguidos se o destino estiver dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. Um link sem destino é um arquivo inválido, não ausente: em `server.yaml`, deixa o servidor em 503.
+- Um texto que parece número ou data precisa de aspas, como `version: "1.10"`. Uma chave YAML tem até 1.024 caracteres.
+- Um item inválido sai do ar sozinho; o resto continua. O motivo vai para o log. O de `server.yaml` traz só a posição do erro, sem citar o texto, que poderia ser um token.
+- Links simbólicos só são seguidos se o destino estiver dentro da pasta montada. Prefira os relativos: um absoluto precisa usar o caminho de dentro do container, como `/data/bin/x.sh`, e não o da sua máquina. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. Um link sem destino é um arquivo inválido, não ausente: em `server.yaml`, deixa o servidor em 503.
 - No Linux, o usuário do container (UID 10001) precisa poder ler os arquivos. `chmod -R a+rX data` resolve.
 
 ## Instruções
@@ -37,7 +38,7 @@ Regras comuns:
 ```yaml
 name: suporte-acme          # padrão: nome da pasta; com um só servidor, white-label-mcp
 title: Suporte da Acme      # padrão: igual a name
-version: 1.2.0              # padrão: 0.0.0
+version: "1.2.0"            # padrão: 0.0.0
 token:                      # só uma das três formas
   env: TOKEN_SUPORTE        # variável de ambiente do container
   # file: /run/secrets/suporte
@@ -48,7 +49,7 @@ limits:
 skillTools: true            # padrão: WLM_SKILL_TOOLS
 ```
 
-Todos os campos são opcionais. O token está em [Acesso](acesso.md#token). Se este arquivo for inválido ou o token citado não existir, o servidor responde 503, para nunca abrir por engano. Se o arquivo de um servidor com token for apagado, o token ainda é exigido até 5 s depois de o servidor notar a falta; então, sem `WLM_TOKEN`, o acesso abre.
+Todos os campos são opcionais. O token está em [Acesso](acesso.md#token). Se este arquivo já nascer inválido ou o token citado não existir, o servidor responde 503, para nunca abrir por engano. Depois da correção, ele volta como em [qualquer mudança](#quando-uma-mudança-vale): por padrão, em até 30 s. Se o arquivo de um servidor com token for apagado, o token ainda é exigido até 5 s depois de o servidor notar a falta; então, sem `WLM_TOKEN`, o acesso abre.
 
 ## Um ou vários servidores
 
@@ -78,15 +79,25 @@ Por padrão, `WLM_MODE=auto` escolhe ao iniciar:
 
 O evento `mode` do log mostra a escolha e o motivo. Trocar de modo exige reiniciar. Em produção, prefira fixar `WLM_MODE`: com `auto`, uma pasta `tools` criada na raiz por engano tiraria do ar todos os servidores no reinício seguinte.
 
+No caso 2, se a raiz também tiver `server.yaml` ou `server.json`, o servidor **não inicia**: o token daquele arquivo não protegeria as subpastas. O log traz `startup_failed`, com esta mensagem:
+
+```
+WLM_MODE: the root folder has server.yaml and the subfolder suporte has server files; set WLM_MODE to single, to use only the root, or to multi, to use only the subfolders
+```
+
+Ponha no `.env` `WLM_MODE=single`, para publicar só a raiz, ou `WLM_MODE=multi`, para publicar só as subpastas. A versão 0.1.1 iniciava no modo vários e ignorava o arquivo da raiz: se essa é a sua estrutura, defina `WLM_MODE` antes de atualizar.
+
 No modo vários:
 
 - criar ou remover a pasta de um servidor vale sem reiniciar;
 - **toda** subpasta com nome válido vira servidor, mesmo vazia. Não deixe na raiz pastas que não sejam servidores;
-- o nome da pasta tem até 63 letras, números, `.`, `_` e `-`, e começa por letra ou número. `mcp`, `sse`, `messages`, `healthz` e `metrics` são reservados;
-- sem `WLM_TOKEN`, um servidor sem `server.yaml` fica aberto. Veja [Acesso](acesso.md#token);
-- os servidores **não são isolados entre si**: uma tool lê as pastas de todos eles. Para separar clientes ou equipes, use um container para cada um.
+- arquivos de servidor soltos na raiz, como `server.yaml` e `tools.yaml`, não valem para ninguém e geram um aviso;
+- o nome da pasta tem até 63 letras sem acento, números, `.`, `_` e `-`, e começa por letra ou número. No endereço, ele é idêntico, inclusive nas maiúsculas. `mcp`, `sse`, `messages`, `healthz` e `metrics` são reservados;
+- os servidores **não são isolados entre si**. Para separar clientes ou equipes, use [um container para cada um](tools.md#o-que-uma-tool-alcança).
 
-Para criar um servidor com token próprio sem deixá-lo aberto enquanto você copia os arquivos, monte a pasta com um nome iniciado por ponto, que é ignorado, e renomeie-a por último:
+### Criar um servidor com token próprio
+
+Sem `WLM_TOKEN`, uma pasta nova fica aberta até o `server.yaml` chegar. Para evitar isso, monte-a com um nome iniciado por ponto, que é ignorado, e renomeie-a por último:
 
 ```sh
 mkdir -p data/.vendas/tools
