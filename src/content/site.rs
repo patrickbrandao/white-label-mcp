@@ -99,18 +99,35 @@ impl Site {
         Ok(site)
     }
 
-    /// Abre a pasta de um servidor MCP. O nome é vazio no modo único. `label` é
-    /// o campo `server` do log.
+    /// Abre a pasta de um servidor MCP. O nome é vazio no modo único e, no modo
+    /// vários, precisa ser idêntico ao da pasta (003 RF-06). `label` é o campo
+    /// `server` do log.
     pub fn open(
         self: &Arc<Self>,
         name: &str,
         label: &Arc<str>,
         trace: Option<Trace>,
     ) -> Result<Folder, DiskError> {
+        self.open_by(name, label, trace, |root| root.find_exact(name))
+    }
+
+    /// [`Self::open`] com um nome vindo de [`Self::server_names`]: conferi-lo de
+    /// novo poderia custar uma leitura da pasta montada por servidor.
+    pub fn open_listed(self: &Arc<Self>, name: &str) -> Result<Folder, DiskError> {
+        self.open_by(name, &name.into(), None, |root| root.find(name))
+    }
+
+    fn open_by(
+        self: &Arc<Self>,
+        name: &str,
+        label: &Arc<str>,
+        trace: Option<Trace>,
+        find: impl FnOnce(&Dir) -> Result<Found, DiskError>,
+    ) -> Result<Folder, DiskError> {
         // Sem a pasta montada, nada se sabe dos servidores: não é uma remoção.
         let root = Dir::open(&self.root, trace).map_err(DiskError::Failed)?;
         let dir = if self.multi {
-            let found = root.find_dir(name);
+            let found = find(&root).and_then(Found::dir);
             if matches!(
                 found,
                 Err(DiskError::Missing | DiskError::Refused(NO_TARGET))
@@ -310,7 +327,29 @@ impl Folder {
 
     /// Acha um arquivo de definição. `None` se não existir.
     pub fn item(&self, file: &str, format: Format) -> Result<Option<Item>, DiskError> {
-        let stamp = match self.dir.find_file(file) {
+        self.item_by(file, format, self.dir.find(file))
+    }
+
+    /// [`Self::item`] de um arquivo da pasta `folder` cujo nome vem do cliente e
+    /// precisa ser idêntico ao do disco.
+    pub fn item_exact(
+        &self,
+        folder: &str,
+        name: &str,
+        format: Format,
+    ) -> Result<Option<Item>, DiskError> {
+        let base = self.dir.find_dir(folder);
+        let found = base.and_then(|base| base.find_exact(name));
+        self.item_by(&format!("{folder}/{name}"), format, found)
+    }
+
+    fn item_by(
+        &self,
+        file: &str,
+        format: Format,
+        found: Result<Found, DiskError>,
+    ) -> Result<Option<Item>, DiskError> {
+        let stamp = match found.and_then(Found::file) {
             Ok(found) => Ok(found.stamp),
             Err(DiskError::Missing) => return Ok(None),
             Err(DiskError::Refused(reason)) => {

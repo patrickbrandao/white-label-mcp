@@ -173,6 +173,31 @@ pub enum Found {
     File(FoundFile),
 }
 
+impl Found {
+    pub fn dir(self) -> Result<Dir, DiskError> {
+        match self {
+            Self::Dir(dir) => Ok(dir),
+            Self::File(_) => Err(DiskError::Missing),
+        }
+    }
+
+    pub fn file(self) -> Result<FoundFile, DiskError> {
+        match self {
+            Self::File(file) => Ok(file),
+            Self::Dir(_) => Err(DiskError::Refused("not a regular file")),
+        }
+    }
+}
+
+/// Como um nome pedido é comparado com o do disco.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Match {
+    /// Pelas regras do volume.
+    System,
+    /// Byte a byte.
+    Exact,
+}
+
 /// Arquivo comum encontrado, ainda fechado.
 pub struct FoundFile {
     parent: Dir,
@@ -232,11 +257,21 @@ impl Dir {
     /// Acha o que houver em `path`, relativo a esta pasta, seguindo links que
     /// não saiam do limite.
     pub fn find(&self, path: impl AsRef<Path>) -> Result<Found, DiskError> {
-        let path = path.as_ref();
+        self.find_by(path.as_ref(), Match::System)
+    }
+
+    /// [`Self::find`] de um caminho vindo do cliente: cada nome precisa ser
+    /// idêntico ao gravado no disco. O destino de um link, escrito pelo autor do
+    /// conteúdo, segue as regras do volume.
+    pub fn find_exact(&self, path: impl AsRef<Path>) -> Result<Found, DiskError> {
+        self.find_by(path.as_ref(), Match::Exact)
+    }
+
+    fn find_by(&self, path: &Path, names: Match) -> Result<Found, DiskError> {
         let mut attempt = 1;
         loop {
             let mut links = 0;
-            match self.walk(path, &mut links) {
+            match self.walk(path, names, &mut links) {
                 // Um ConfigMap do Kubernetes troca o link `..data` e apaga a
                 // pasta anterior: o destino pode sumir no meio do caminho.
                 Err(DiskError::Missing | DiskError::Refused(NO_TARGET))
@@ -260,20 +295,44 @@ impl Dir {
     }
 
     pub fn find_dir(&self, path: impl AsRef<Path>) -> Result<Self, DiskError> {
-        match self.find(path)? {
-            Found::Dir(dir) => Ok(dir),
-            Found::File(_) => Err(DiskError::Missing),
-        }
+        self.find(path)?.dir()
     }
 
     pub fn find_file(&self, path: impl AsRef<Path>) -> Result<FoundFile, DiskError> {
-        match self.find(path)? {
-            Found::File(file) => Ok(file),
-            Found::Dir(_) => Err(DiskError::Refused("not a regular file")),
-        }
+        self.find(path)?.file()
     }
 
-    fn walk(&self, path: &Path, links: &mut usize) -> Result<Found, DiskError> {
+    /// O nome está gravado assim nesta pasta? O item já foi achado por ele, mas
+    /// os volumes do macOS, do Windows e do Docker Desktop também o acham por
+    /// outra grafia: maiúsculas, acentos compostos ou não.
+    ///
+    /// Em um volume que diferencia maiúsculas, o caso comum em produção, custa uma
+    /// chamada ao sistema: se o nome com as letras trocadas não existe, o achado é
+    /// o pedido. Só quando isso não decide a pasta é lida.
+    fn has_exact(&self, name: &OsStr) -> Result<bool, DiskError> {
+        let name = name.as_bytes();
+        if name.is_ascii() && name.iter().any(u8::is_ascii_alphabetic) {
+            let swapped: Vec<u8> = name
+                .iter()
+                .map(|byte| match byte.is_ascii_lowercase() {
+                    true => byte.to_ascii_uppercase(),
+                    false => byte.to_ascii_lowercase(),
+                })
+                .collect();
+            let found = fs::statat(&self.0.fd, &*swapped, AtFlags::SYMLINK_NOFOLLOW);
+            if found.is_err_and(|errno| errno == Errno::NOENT) {
+                return Ok(true);
+            }
+        }
+        for entry in fs::Dir::read_from(&self.0.fd)? {
+            if entry?.file_name().to_bytes() == name {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn walk(&self, path: &Path, names: Match, links: &mut usize) -> Result<Found, DiskError> {
         const OUTSIDE: DiskError = DiskError::Refused("the link leaves the allowed folder");
         // O próximo item fica no fim.
         let mut pending = Vec::new();
@@ -299,6 +358,9 @@ impl Dir {
             };
             let stat = fs::statat(&current.0.fd, &name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|errno| explain(errno.into()))?;
+            if names == Match::Exact && !is_target && !current.has_exact(&name)? {
+                return Err(DiskError::Missing);
+            }
             match FileType::from_raw_mode(stat.st_mode) {
                 FileType::Symlink => {
                     *links += 1;
@@ -657,6 +719,48 @@ mod tests {
         let base = dir.path();
         let expected = [base.to_owned(), base.join("real"), base.join("real/deep")];
         assert_eq!(*trace.lock().unwrap(), BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn exact_names_are_the_recorded_ones() {
+        let (root, dir) = tree(&[("Folder/file", "x"), ("42/7", "x"), ("a\u{e7}", "x")]);
+        let link = |target: &str, name: &str| symlink(target, root.path().join(name)).unwrap();
+        link("Folder", "link");
+        link("../Folder", "42/up");
+        for path in [
+            "Folder/file",
+            "42/7",
+            "a\u{e7}",
+            "link/file",
+            "42/up/file",
+            "link",
+        ] {
+            assert!(dir.find_exact(path).is_ok(), "{path}");
+        }
+        for path in [
+            "folder/file",
+            "FOLDER",
+            "Folder/File",
+            "A\u{e7}",
+            "ac\u{327}",
+            "Link/file",
+            "link/FILE",
+            "42/up/FILE",
+            "43",
+        ] {
+            let found = dir.find_exact(path);
+            assert!(matches!(found, Err(DiskError::Missing)), "{path}");
+        }
+
+        // O destino do link é de quem montou a pasta, e vale o que o volume aceita.
+        link("folder/FILE", "other");
+        assert_eq!(dir.find_exact("other").is_ok(), dir.find("other").is_ok());
+
+        // Em um volume que diferencia maiúsculas, são dois itens.
+        if dir.find("folder").is_err() {
+            std::fs::create_dir(root.path().join("folder")).unwrap();
+            assert!(dir.find_exact("folder").is_ok() && dir.find_exact("Folder").is_ok());
+        }
     }
 
     #[test]

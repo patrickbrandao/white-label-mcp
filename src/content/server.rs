@@ -8,12 +8,15 @@ use super::{
     disk::{DiskError, NO_TARGET, Stamp},
     guard::Known,
     model::{Identity, Limits},
-    node::{Fields, Node},
+    node::{self, Fields, Node},
     site::{Folder, Item, items_signature, signature},
 };
 use crate::config::{Token, value};
 
 const FILE: &str = "server";
+/// Campos aceitos, na ordem da spec, para as mensagens de erro.
+const FIELDS: [&str; 6] = ["name", "title", "version", "token", "limits", "skillTools"];
+const LIMIT_FIELDS: [&str; 2] = ["toolTimeout", "toolMaxOutput"];
 /// Um arquivo alterado há menos que isto pode estar sendo escrito sem troca
 /// atômica. Lido pela metade, ele poderia ficar sem o token e abrir o acesso.
 const SETTLE: Duration = Duration::from_millis(50);
@@ -221,17 +224,29 @@ type ReadResult = Result<(Declaration, Option<Stamp>), (Option<Stamp>, String)>;
 fn read(folder: &Folder, item: Option<&Item>) -> Result<ReadResult, DiskError> {
     let Some(item) = item else {
         let empty = Node::Map(Vec::new());
-        let declaration = parse(empty, folder).map_err(|reason| (None, reason));
+        let declaration = parse(empty, folder, |_| String::new());
+        let declaration = declaration.map_err(|reason| (None, reason));
         return Ok(declaration.map(|it| (it, None)));
     };
-    let read = folder.read_node(item)?;
-    Ok(read.and_then(|(node, stamp)| match parse(node, folder) {
-        Ok(declaration) => Ok((declaration, Some(stamp))),
-        Err(reason) => Err((Some(stamp), reason)),
+    let read = folder.read_text(item)?;
+    Ok(read.and_then(|(text, stamp)| {
+        let position = |path: &[&str]| node::position(item.format, &text, path);
+        let declaration = node::parse(item.format, &text);
+        match declaration.and_then(|node| parse(node, folder, position)) {
+            Ok(declaration) => Ok((declaration, Some(stamp))),
+            Err(reason) => Err((Some(stamp), reason)),
+        }
     }))
 }
 
-fn parse(node: Node, folder: &Folder) -> Result<Declaration, String> {
+/// `position` acha no arquivo o campo com este caminho. Os motivos não citam
+/// nenhum texto do arquivo: o token pode estar no lugar errado, até como nome de
+/// campo (003 RF-18).
+fn parse(
+    node: Node,
+    folder: &Folder,
+    position: impl Fn(&[&str]) -> String,
+) -> Result<Declaration, String> {
     let mut fields = Fields::new(node, "")?;
     let secret = fields.take("token").map(parse_secret);
     // Antes do resto: a variável guarda um token mesmo que o arquivo tenha outro
@@ -263,19 +278,19 @@ fn parse(node: Node, folder: &Folder) -> Result<Declaration, String> {
     let mut limits = folder.site.limits;
     if let Some(node) = fields.take("limits") {
         let mut fields = Fields::new(node, "limits")?;
-        if let Some(timeout) = fields.parsed("toolTimeout", value::duration)? {
+        if let Some(timeout) = fields.parsed("toolTimeout", unquoted(value::duration))? {
             limits.tool_timeout = timeout;
         }
         let size = |text: &str| value::size(text, value::TOOL_OUTPUT_MAX);
-        if let Some(output) = fields.parsed("toolMaxOutput", size)? {
+        if let Some(output) = fields.parsed("toolMaxOutput", unquoted(size))? {
             limits.tool_max_output = output;
         }
-        fields.finish()?;
+        fields.finish_unnamed(&LIMIT_FIELDS, |name| position(&["limits", name]))?;
     }
     let skill_tools = fields
         .boolean("skillTools")?
         .unwrap_or(folder.site.skill_tools);
-    fields.finish()?;
+    fields.finish_unnamed(&FIELDS, |name| position(&[name]))?;
     Ok(Declaration {
         identity,
         limits,
@@ -284,8 +299,17 @@ fn parse(node: Node, folder: &Folder) -> Result<Declaration, String> {
     })
 }
 
-/// Os motivos não citam nenhum texto do arquivo: o token pode estar no lugar
-/// errado, até como nome de campo.
+/// Tira o valor recusado do motivo, que o traz no começo.
+fn unquoted<T>(parse: impl Fn(&str) -> Result<T, String>) -> impl Fn(&str) -> Result<T, String> {
+    move |text| {
+        parse(text).map_err(|reason| {
+            let reason = reason.strip_prefix(&format!("{text:?} "));
+            reason.unwrap_or("is not valid").to_owned()
+        })
+    }
+}
+
+/// Como em [`parse`], sem nenhum texto do arquivo.
 fn parse_secret(node: Node) -> Result<Secret, String> {
     const SHAPE: &str = "token must have exactly one of: file, env, value";
     let Node::Map(fields) = node else {
@@ -435,7 +459,7 @@ fn for_each_server(
     };
     let mut all_visited = true;
     for name in names {
-        match site.open(&name, &name.as_str().into(), None) {
+        match site.open_listed(&name) {
             Ok(folder) => all_visited &= visit(&folder).is_ok(),
             // Removida depois da listagem.
             Err(DiskError::Missing) => {}
@@ -522,6 +546,122 @@ mod tests {
             assert_eq!(log.len(), 1, "{text}: {log:?}");
             assert!(log[0].starts_with("content_invalid server.yaml"), "{log:?}");
             assert!(!log[0].contains("s3cret"), "{log:?}");
+        }
+    }
+
+    /// 003 RF-18: um token pode ter sido digitado em qualquer lugar do arquivo.
+    #[test]
+    fn no_text_of_the_file_goes_to_the_log() {
+        const MARK: &str = "s3cret-T0ken";
+        let yaml = [
+            "name: a\nMARK: x",
+            "MARK:",
+            "MARK: 1\nMARK: 2",
+            "limits: {MARK: 1}",
+            "limits: {toolTimeout: MARK}",
+            "limits: {toolMaxOutput: MARK}",
+            "limits: MARK",
+            "limits: [MARK]",
+            "skillTools: MARK",
+            "title: [MARK]",
+            "name: {MARK: MARK}",
+            "version: {MARK: 1, MARK: 2}",
+            "token: MARK",
+            "token: {MARK: MARK}",
+            "token: {value: a, MARK: b}",
+            "token: {MARK: 1, MARK: 2}",
+            "token: {file: MARK}",
+            "token: {file: /nonexistent/MARK}",
+            "token: {env: MARK}",
+            "token: {value: 'MARK x'}",
+            "MARK",
+            "- MARK",
+            "MARK: [",
+            "name: 'MARK",
+            "name: \"\\qMARK\"",
+            "name: a: MARK",
+            "name: *MARK",
+            "&MARK MARK: x",
+            "name: !!int MARK",
+            "name: !!binary MARK",
+            "%MARK\n---\nname: [",
+            "name: a\n--- MARK",
+            "name: a\n\tMARK: x",
+            "base: &b {MARK: 1}\nlimits: *b",
+            "limits: {<<: {MARK: 1}}",
+        ];
+        let json = [
+            r#"{"name": "a", "MARK": 1}"#,
+            r#"{"MARK": 1, "MARK": 2}"#,
+            r#"{"token": {"value": "MARK", "value": "MARK"}}"#,
+            r#"{"token": {"MARK": 1, "MARK": 2}}"#,
+            r#"{"limits": {"MARK": 1}}"#,
+            r#"{"limits": {"toolTimeout": "MARK"}}"#,
+            r#"{"limits": {"toolMaxOutput": "MARK"}}"#,
+            r#"{"skillTools": "MARK"}"#,
+            r#"{"name": ["MARK"]}"#,
+            r#"{"token": "MARK"}"#,
+            r#"{"token": MARK}"#,
+            r#"{"MARK"}"#,
+            r#"{"MARK": "#,
+            r#"{MARK: 1}"#,
+            r#"{"name": "\qMARK"}"#,
+            r#"{"name": "a"} MARK"#,
+            r#"["MARK"]"#,
+            r#""MARK""#,
+            "MARK",
+        ];
+        let yaml = yaml.iter().map(|text| ("server.yaml", text));
+        let json = json.iter().map(|text| ("server.json", text));
+        for (file, text) in yaml.chain(json) {
+            let text = text.replace("MARK", MARK);
+            let folder = TestFolder::new(&[(file, &text)]);
+            let server = load(&folder.open(), None).unwrap().server;
+            assert!(server.is_none(), "{text}");
+            load_secrets(&folder.open());
+            let log = folder.log();
+            assert!(!log.is_empty(), "{text}");
+            for line in &log {
+                assert!(line.starts_with("content_invalid"), "{text}: {line}");
+                assert!(!line.to_lowercase().contains("s3cret"), "{text}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_field_is_shown_by_its_position() {
+        for (file, text, expected) in [
+            (
+                "server.yaml",
+                "name: a\nother: 1",
+                "unknown field at line 2,",
+            ),
+            (
+                "server.yaml",
+                "name: a\nlimits:\n  toolTimeout: 1s\n  other: 1",
+                "limits: unknown field at line 4,",
+            ),
+            (
+                "server.json",
+                "{\n\"limits\": {\n\"toolTimeout\": \"1s\",\n\"name\": 1}}",
+                "limits: unknown field at line 4,",
+            ),
+            (
+                "server.json",
+                "{\"name\": \"a\",\n\"other\": {}}",
+                "unknown field at line 2,",
+            ),
+        ] {
+            let folder = TestFolder::new(&[(file, text)]);
+            load(&folder.open(), None).unwrap();
+            let log = folder.log().join("\n");
+            let start = format!("content_invalid {file}: {expected}");
+            assert!(log.starts_with(&start), "{log}");
+            let accepted = match expected.starts_with("limits") {
+                true => "toolTimeout, toolMaxOutput",
+                false => "name, title, version, token, limits, skillTools",
+            };
+            assert!(log.ends_with(&format!("accepted: {accepted}")), "{log}");
         }
     }
 

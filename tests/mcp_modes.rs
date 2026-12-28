@@ -8,6 +8,7 @@ use common::{
     Builder, Content, Server, eventually,
     mcp::{Endpoint, Session, Sse, values},
 };
+use reqwest::Method;
 use serde_json::{Value, json};
 
 mcp_tests! {
@@ -18,6 +19,7 @@ mcp_tests! {
         broken_links_count_by_their_names,
         configured_mode_wins,
         invalid_folder_names_are_ignored,
+        folder_name_must_be_exact,
         folders_are_created_and_removed_without_a_restart,
         servers_do_not_share_content_or_sessions,
     ]
@@ -176,6 +178,37 @@ async fn invalid_folder_names_are_ignored() {
         };
         server.wait_log(name, warns).await;
     }
+}
+
+/// RF-06, também em volumes que não diferenciam maiúsculas: a resposta é a de uma
+/// pasta que não existe, em todas as rotas, e antes de qualquer token.
+async fn folder_name_must_be_exact() {
+    let content = Content::new()
+        .file("demo/server.yaml", "token:\n  value: server-token-2\n")
+        .file("demo/prompts/hello.md", PROMPT);
+    let server = Server::builder(content).env("WLM_MODE", "multi");
+    let server = server.start().await;
+    let absent = server
+        .folder("absent")
+        .initialize("2025-11-25")
+        .send()
+        .await;
+    assert_eq!(absent.status, 404);
+    for name in ["DEMO", "Demo", "demO"] {
+        for endpoint in [
+            server.folder(name),
+            server.folder(name).token("server-token-2"),
+        ] {
+            assert_eq!(status(&endpoint).await, 404, "{name}");
+            let reply = endpoint.initialize("2025-11-25").send().await;
+            assert_eq!((reply.status, &reply.body), (absent.status, &absent.body));
+            let reply = endpoint.http(Method::GET, "/sse").send().await;
+            assert_eq!(reply.status, 404, "{name}");
+        }
+    }
+    assert_eq!(status(&server.folder("demo")).await, 401);
+    let demo = server.folder("demo").token("server-token-2");
+    assert_eq!(status(&demo).await, 200);
 }
 
 /// RF-09.

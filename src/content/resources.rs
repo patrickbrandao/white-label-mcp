@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    disk::{Content, DiskError, FoundFile, Stamp},
+    disk::{Content, Dir, DiskError, FoundFile, Stamp},
     model::{List, ResourceInfo, Revision, SKILL_FILE},
     node::{Fields, Node},
     site::{Folder, items_signature, signature as summary},
@@ -321,15 +321,29 @@ pub enum FileBody {
     Large(Encoding),
 }
 
-/// Acha o arquivo de uma URI, sem sair de `resources/` nem de `skills/`.
+/// Acha o arquivo de uma URI, sem sair de `resources/` nem de `skills/`. O
+/// caminho precisa ser idêntico ao do disco, que é o das listas.
 fn find(folder: &Folder, uri: &ResourceUri) -> Result<FoundFile, DiskError> {
+    find_by(folder, uri, |dir, path| dir.find_exact(path)?.file())
+}
+
+/// [`find`] para continuar a leitura de um arquivo achado por ela: conferir o
+/// nome a cada parte poderia custar uma leitura de pasta.
+fn find_again(folder: &Folder, uri: &ResourceUri) -> Result<FoundFile, DiskError> {
+    find_by(folder, uri, |dir, path| dir.find_file(path))
+}
+
+fn find_by(
+    folder: &Folder,
+    uri: &ResourceUri,
+    file: impl FnOnce(&Dir, &str) -> Result<FoundFile, DiskError>,
+) -> Result<FoundFile, DiskError> {
     match uri {
         ResourceUri::Resource { path } => {
             let base = folder.content(NAME)?;
-            let file = base.find_file(&**path);
-            file.map_err(|error| folder.explain(NAME, &base, error))
+            file(&base, path).map_err(|error| folder.explain(NAME, &base, error))
         }
-        ResourceUri::Skill { name, path } => skill_dir(folder, name)?.find_file(&**path),
+        ResourceUri::Skill { name, path } => file(&skill_dir(folder, name)?, path),
     }
 }
 
@@ -403,8 +417,8 @@ impl FileLoad {
     }
 
     fn advance(&mut self, folder: &Folder) -> Result<Progress<File>, DiskError> {
-        let found = find(folder, &self.uri)?;
         let Some(mut scan) = self.scan.take() else {
+            let found = find(folder, &self.uri)?;
             return Ok(match found.read(folder.site.max_file)? {
                 Content::Whole(bytes, stamp) => {
                     let body = match String::from_utf8(bytes) {
@@ -419,6 +433,7 @@ impl FileLoad {
                 }
             });
         };
+        let found = find_again(folder, &self.uri)?;
         let (file, stamp) = found.open()?;
         let encoding = if stamp == scan.stamp {
             scan.advance(&file)?
@@ -521,7 +536,7 @@ impl Cursor {
         if left == 0 {
             return Ok(false);
         }
-        let (file, stamp) = find(folder, &self.uri)?.open()?;
+        let (file, stamp) = find_again(folder, &self.uri)?.open()?;
         if stamp != self.stamp {
             return Err(CHANGED);
         }

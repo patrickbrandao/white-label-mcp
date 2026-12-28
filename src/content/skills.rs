@@ -121,14 +121,23 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
                 continue;
             }
         };
-        let main = match dir.find_file(SKILL_FILE) {
+        let mut main = match dir.find_file(SKILL_FILE) {
             Ok(file) => Ok(Some(file.stamp)),
             Err(DiskError::Missing) => Ok(None),
             Err(DiskError::Refused(reason)) => Err(reason),
             Err(error) => return Err(folder.failed(&label, error)),
         };
         let tree = match files(folder, &dir, &name) {
-            Ok(files) => Ok(summary(files)),
+            Ok(files) => {
+                // Em um volume que não diferencia maiúsculas, `skill.md` também é
+                // achado, mas não é o nome publicado.
+                if main.is_ok_and(|it| it.is_some())
+                    && !files.iter().any(|(path, _)| path == SKILL_FILE)
+                {
+                    main = Ok(None);
+                }
+                Ok(summary(files))
+            }
             Err(DiskError::Refused(TOO_MANY)) => Err("the skill has more than 512 files"),
             Err(DiskError::Refused(reason)) => Err(reason),
             Err(DiskError::Missing) => continue,
@@ -557,6 +566,17 @@ mod tests {
         let folder = TestFolder::new(&[("skills/empty/x", "")]);
         assert!(load_all(&folder, None).list.items().is_empty());
         assert!(folder.log()[0].contains("no SKILL.md"));
+    }
+
+    /// O mesmo resultado em volumes que diferenciam maiúsculas e nos que não.
+    #[test]
+    fn main_file_must_have_the_exact_name() {
+        let text = "---\nname: review\ndescription: Reviews\n---\n";
+        let folder = TestFolder::new(&[("skills/review/skill.md", text)]);
+        let skills = load(&folder.open(), None, |_, _| None).unwrap();
+        assert!(skills.list.items().is_empty());
+        let log = folder.log().join("\n");
+        assert!(log.contains("the folder has no SKILL.md"), "{log}");
     }
 
     #[test]

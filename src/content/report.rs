@@ -1,7 +1,9 @@
 //! Avisos e erros de conteúdo no log, uma vez por versão do arquivo.
 //!
 //! O motivo de uma recusa nunca traz conteúdo do arquivo, que pode ter um token
-//! no lugar errado: só nomes de campos e de itens e a posição.
+//! no lugar errado: só nomes de campos e de itens e a posição. Os motivos de
+//! `server.json/yaml` nem isso: um campo desconhecido vem só com a posição (003
+//! RF-18).
 
 use std::{
     collections::HashSet,

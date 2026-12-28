@@ -273,6 +273,112 @@ async fn servers_are_found_by_folder_name() {
     assert_eq!(error, Some(OpenError::NotFound));
 }
 
+/// 003 RF-06, em volumes que diferenciam maiúsculas e nos que não. No macOS e no
+/// Docker Desktop, o sistema abriria a pasta certa pelo nome errado.
+#[tokio::test(start_paused = true)]
+async fn server_name_must_be_the_one_on_the_disk() {
+    let files = [
+        ("demo/server.yaml", "token: {value: s3cret}"),
+        ("Mixed.1/prompts/a.md", "x"),
+        ("42/prompts/a.md", "x"),
+        // Dobra para `k`, e a pasta é ignorada pelo nome.
+        ("\u{212a}/prompts/a.md", "x"),
+    ];
+    let rig = Rig::with(&files, &[MULTI]);
+    let status = async |name: &str| rig.source.open(Some(name)).await.err();
+    for _ in 0..2 {
+        for name in ["DEMO", "Demo", "demO", "mixed.1", "MIXED.1", "k"] {
+            assert_eq!(status(name).await, Some(OpenError::NotFound), "{name}");
+        }
+        for name in ["demo", "Mixed.1", "42"] {
+            assert_eq!(status(name).await, None, "{name}");
+        }
+    }
+    let before = rig.operations();
+    assert!(rig.source.open(Some("demo")).await.is_ok());
+    assert_eq!(rig.operations(), before);
+
+    // Sem o arquivo, nenhuma grafia abre o servidor protegido (005 RF-17).
+    rig.remove("demo/server.yaml");
+    pass(IDLE + INTERVAL).await;
+    assert_eq!(status("DEMO").await, Some(OpenError::NotFound));
+    assert_eq!(status("demo").await, Some(OpenError::Unavailable));
+
+    // Trocar só as maiúsculas é remover um servidor e criar outro.
+    let path = |name: &str| rig.folder.path().join(name);
+    // Em dois passos: em um só, o Linux não faz nada se o volume vê a mesma pasta.
+    std::fs::rename(path("Mixed.1"), path("other")).unwrap();
+    std::fs::rename(path("other"), path("mixed.1")).unwrap();
+    pass(IDLE + INTERVAL).await;
+    assert_eq!(status("Mixed.1").await, Some(OpenError::NotFound));
+    assert_eq!(status("mixed.1").await, None);
+}
+
+/// O mesmo para os itens pedidos pelo nome: vale só o que as listas publicam.
+#[tokio::test(start_paused = true)]
+async fn item_names_must_be_the_ones_on_the_disk() {
+    let composed = "gui\u{e3}o.md";
+    let decomposed = "guia\u{303}o.md";
+    let rig = Rig::new(&[
+        ("prompts/ask.md", "Ask"),
+        ("resources/Manual/a.md", "A"),
+        ("resources/guide.md", "G"),
+        (&format!("resources/{composed}"), "C"),
+        ("skills/review/SKILL.md", &skill_text("Reviews")),
+        ("skills/review/refs/extra.md", "extra"),
+    ]);
+    rig.folder.link("Manual", "resources/link");
+    let active = rig.enter().await;
+    read_everything(&active).await;
+
+    for path in ["Manual/a.md", "link/a.md", "guide.md", composed] {
+        assert!(text(&active, &uri(path)).await.is_ok(), "{path}");
+    }
+    for path in [
+        "manual/a.md",
+        "Manual/A.md",
+        "link/A.md",
+        "Link/a.md",
+        "GUIDE.md",
+        "guide.MD",
+        decomposed,
+    ] {
+        let found = text(&active, &uri(path)).await;
+        assert_eq!(found, Err(ItemError::NotFound), "{path}");
+    }
+    for path in ["SKILL.md", "refs/extra.md"] {
+        assert!(text(&active, &skill_uri(path)).await.is_ok(), "{path}");
+    }
+    for path in ["skill.md", "Refs/extra.md", "refs/EXTRA.md"] {
+        let found = text(&active, &skill_uri(path)).await;
+        assert_eq!(found, Err(ItemError::NotFound), "{path}");
+    }
+    assert!(active.prompt("ask").await.is_ok());
+    for name in ["ASK", "Ask"] {
+        assert_eq!(active.prompt(name).await.err(), Some(ItemError::NotFound));
+    }
+    assert!(active.skill("review").await.is_ok());
+
+    // Nada disso vai ao disco para o que está em cache.
+    let before = rig.operations();
+    read_everything(&active).await;
+    assert_eq!(rig.operations(), before);
+}
+
+/// Um arquivo grande não fica em cache, e a versão é conferida a cada pedido.
+#[tokio::test(start_paused = true)]
+async fn name_of_a_large_file_must_be_the_one_on_the_disk() {
+    let large = "x".repeat(2048);
+    let files = [("resources/large.txt", &*large)];
+    let rig = Rig::with(&files, &[SINGLE, ("WLM_CACHE_MAX_FILE", "1KiB")]);
+    let active = rig.enter().await;
+    for _ in 0..2 {
+        assert!(active.read(&uri("large.txt")).await.is_ok());
+        let found = active.read(&uri("LARGE.txt")).await;
+        assert_eq!(found.err(), Some(ItemError::NotFound));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn invalid_server_file_is_not_read_on_every_request() {
     let rig = Rig::new(&[("server.yaml", "token: {value: ''}")]);

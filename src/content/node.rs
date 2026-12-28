@@ -30,6 +30,7 @@ const TOO_MANY_ITEMS: &str = "the file has too many items";
 const TOO_MUCH_TEXT: &str = "the anchors expand to too much text";
 const TOO_DEEP: &str = "the file has too many nested levels";
 const REPEATED_KEY: &str = "repeated key";
+const UNKNOWN_PLACE: &str = "unknown position";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -51,6 +52,21 @@ pub enum Node {
 
 /// Interpreta um documento. O erro é o motivo, para o log.
 pub fn parse(format: Format, text: &str) -> Result<Node, String> {
+    read(format, text, &[]).map_err(|(problem, place)| format!("{problem} at {place}"))
+}
+
+/// Posição de um campo de um documento já interpretado. `path` são os nomes dos
+/// campos, a partir da raiz. Só um erro precisa dela, e por isso o documento é
+/// lido de novo, em vez de todo [`Node`] guardar a sua.
+pub fn position(format: Format, text: &str, path: &[&str]) -> String {
+    match read(format, text, path) {
+        Err((_, place)) => place,
+        Ok(_) => UNKNOWN_PLACE.to_owned(),
+    }
+}
+
+/// O erro é o motivo e a posição. Com `wanted`, a leitura para nesse campo.
+fn read(format: Format, text: &str, wanted: &[&str]) -> Result<Node, (String, String)> {
     let limits = Limits {
         nodes: Cell::new(NODES_MAX),
         text: Cell::new(text.len().saturating_mul(2).saturating_add(EXTRA_TEXT)),
@@ -59,7 +75,7 @@ pub fn parse(format: Format, text: &str) -> Result<Node, String> {
     let result = match format {
         Format::Json => {
             let mut deserializer = serde_json::Deserializer::from_str(text);
-            let seed = Seed(&limits, 0);
+            let seed = Seed(&limits, 0, wanted);
             seed.deserialize(&mut deserializer)
                 .and_then(|node| deserializer.end().map(|()| node))
                 .map_err(|error| {
@@ -70,20 +86,17 @@ pub fn parse(format: Format, text: &str) -> Result<Node, String> {
         Format::Yaml => serde_saphyr::with_deserializer_from_str_with_options(
             text,
             yaml_options(),
-            |deserializer| Seed(&limits, 0).deserialize(deserializer),
+            |deserializer| Seed(&limits, 0, wanted).deserialize(deserializer),
         )
         .map_err(|error| {
             let place = error.location().map_or_else(
-                || "unknown position".to_owned(),
+                || UNKNOWN_PLACE.to_owned(),
                 |it| format!("line {}, column {}", it.line(), it.column()),
             );
             (yaml_problem(&error).to_owned(), place)
         }),
     };
-    result.map_err(|(problem, place)| {
-        let problem = limits.problem.take().unwrap_or(problem);
-        format!("{problem} at {place}")
-    })
+    result.map_err(|(problem, place)| (limits.problem.take().unwrap_or(problem), place))
 }
 
 /// Regras do YAML 1.2, para que `no` e `010` continuem texto.
@@ -147,16 +160,28 @@ impl Limits {
     }
 }
 
-/// Lê um [`Node`] no nível indicado.
+/// Lê um [`Node`] no nível indicado. Por último, o que falta do caminho até o
+/// campo procurado, vazio fora dele.
 #[derive(Clone, Copy)]
-struct Seed<'a>(&'a Limits, usize);
+struct Seed<'a>(&'a Limits, usize, &'a [&'a str]);
 
 impl Seed<'_> {
     fn inner<E: de::Error>(self) -> Result<Self, E> {
         if self.1 == DEPTH_MAX {
             return Err(self.0.fail(TOO_DEEP));
         }
-        Ok(Self(self.0, self.1 + 1))
+        Ok(Self(self.0, self.1 + 1, &[]))
+    }
+
+    /// Para o valor do campo `name`. Falha se ele for o procurado.
+    fn field<E: de::Error>(self, name: &str) -> Result<Self, E> {
+        let inner = self.inner()?;
+        match self.2 {
+            // O leitor de YAML só põe a posição da chave neste tipo de erro.
+            [last] if *last == name => Err(E::unknown_field("", &[])),
+            [first, rest @ ..] if *first == name => Ok(Self(inner.0, inner.1, rest)),
+            _ => Ok(inner),
+        }
     }
 }
 
@@ -230,10 +255,12 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Node, A::Error> {
-        let inner = self.inner()?;
+        // Mesmo sem campos, este nível conta.
+        self.inner()?;
         let mut fields: Vec<(String, Node)> = Vec::new();
         while let Some(name) = access.next_key::<String>()? {
             self.0.take_text(name.len())?;
+            let inner = self.field(&name)?;
             fields.push((name, access.next_value_seed(inner)?));
         }
         // O leitor de YAML já recusa a repetição; o de JSON, não.
@@ -366,6 +393,22 @@ impl Fields {
             Some((name, _)) => Err(self.error(format_args!("unknown field {name:?}"))),
         }
     }
+
+    /// O mesmo sem citar o nome, que pode ser um token digitado no lugar errado.
+    /// `position` acha um campo pelo nome, e `accepted` são os que existem.
+    pub fn finish_unnamed(
+        self,
+        accepted: &[&str],
+        position: impl FnOnce(&str) -> String,
+    ) -> Result<(), String> {
+        let Some((name, _)) = self.left.first() else {
+            return Ok(());
+        };
+        let (place, accepted) = (position(name), accepted.join(", "));
+        Err(self.error(format_args!(
+            "unknown field at {place}; accepted: {accepted}"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -461,6 +504,30 @@ mod tests {
         assert!(json_text("{} {}").is_err());
         assert!(json_text("").is_err());
         assert_eq!(yaml("# nothing\n"), Ok(Value::Null));
+    }
+
+    #[test]
+    fn position_is_the_one_of_the_field_in_its_place() {
+        let find = |format, text: &str, path: &[&str]| {
+            let place = position(format, text, path);
+            assert!(!place.contains("s3cret"), "{place}");
+            place
+        };
+        let text = "x: {s3cret: 1}\nlist:\n- s3cret: 1\na:\n  b: 1\n  s3cret: 2\ns3cret: 3\n";
+        for (path, expected) in [
+            (["a", "s3cret"].as_slice(), "line 6, column 3"),
+            (&["s3cret"], "line 7, column 1"),
+            (&["x", "s3cret"], "line 1, column 5"),
+            (&["s3cret", "a"], UNKNOWN_PLACE),
+            (&[], UNKNOWN_PLACE),
+        ] {
+            assert_eq!(find(Format::Yaml, text, path), expected, "{path:?}");
+        }
+        let text = "{\n\"a\": {\n\"s3cret\": 1},\n\"s3cret\": 2}";
+        let place = find(Format::Json, text, &["a", "s3cret"]);
+        assert!(place.starts_with("line 3,"), "{place}");
+        let place = find(Format::Json, text, &["s3cret"]);
+        assert!(place.starts_with("line 4,"), "{place}");
     }
 
     #[test]

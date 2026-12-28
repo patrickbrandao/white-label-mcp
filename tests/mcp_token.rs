@@ -25,6 +25,7 @@ mcp_tests! {
         only_the_header_carries_the_token,
         missing_secret_makes_the_server_unavailable,
         invalid_token_declaration_makes_the_server_unavailable,
+        misplaced_token_never_goes_to_the_log,
         removed_file_does_not_open_a_server_never_used,
         broken_link_does_not_open_the_server,
         lost_link_target_does_not_open_the_server,
@@ -254,6 +255,40 @@ async fn invalid_token_declaration_makes_the_server_unavailable(mode: Mode) {
         for endpoint in [server.mcp(), server.mcp().token(LOCAL)] {
             assert_eq!(status(&endpoint).await, 503, "{server_file}");
         }
+    }
+}
+
+/// 003 RF-18: em `server.json/yaml`, um token no lugar errado não vai para o log,
+/// nem em `debug`.
+async fn misplaced_token_never_goes_to_the_log(mode: Mode) {
+    for (file, text) in [
+        ("server.yaml", format!("name: a\n{LOCAL}: x\n")),
+        ("server.yaml", format!("{LOCAL}: 1\n{LOCAL}: 2\n")),
+        (
+            "server.yaml",
+            format!("token: {{{LOCAL}: 1, {LOCAL}: 2}}\n"),
+        ),
+        ("server.yaml", format!("limits: {{{LOCAL}: 1}}\n")),
+        ("server.yaml", format!("limits: {{toolTimeout: {LOCAL}}}\n")),
+        ("server.yaml", format!("token: {{value: '{LOCAL}\n")),
+        ("server.yaml", format!("{LOCAL}: [\n")),
+        ("server.json", format!(r#"{{"name": "a", "{LOCAL}": 1}}"#)),
+        ("server.json", format!(r#"{{"{LOCAL}": 1, "{LOCAL}": 2}}"#)),
+        ("server.json", format!(r#"{{"limits": {{"{LOCAL}": 1}}}}"#)),
+        (
+            "server.json",
+            format!(r#"{{"limits": {{"toolMaxOutput": "{LOCAL}"}}}}"#),
+        ),
+        ("server.json", format!(r#"{{"token": {LOCAL}}}"#)),
+        ("server.json", format!(r#"{{"token": {{"value": "{LOCAL}""#)),
+    ] {
+        let builder = mode.builder(content("").file(file, &text));
+        let server = builder.env("WLM_LOG_LEVEL", "debug").start().await;
+        assert_eq!(status(&server.mcp()).await, 503, "{text}");
+        let is_error = |event: &Value| event["level"] == "error" && event["file"] == file;
+        server.wait_log("erro do arquivo", is_error).await;
+        let exit = server.stop().await;
+        assert!(!format!("{exit:?}").contains(LOCAL), "{text}: {exit:#?}");
     }
 }
 

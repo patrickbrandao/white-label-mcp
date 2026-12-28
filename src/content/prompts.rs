@@ -201,7 +201,7 @@ fn body_item(folder: &Folder, name: &str) -> Result<Option<Item>, DiskError> {
     if !is_item_name(name) {
         return Ok(None);
     }
-    folder.item(&format!("{FOLDER}/{name}{SUFFIX}"), Format::Yaml)
+    folder.item_exact(FOLDER, &format!("{name}{SUFFIX}"), Format::Yaml)
 }
 
 /// Lê e valida um arquivo. O erro interno, já no log, traz a versão dele.
