@@ -36,7 +36,7 @@ O servidor não grava dados. A pasta montada é somente leitura e é a única fo
 | Falha | Comportamento |
 |---|---|
 | Arquivo inválido | Só o item sai do ar; ver [005](005-cache-e-atualizacao.md) |
-| Pasta montada vazia | O servidor inicia no modo único, sem conteúdo, e registra aviso |
+| Pasta montada vazia | O servidor inicia sem conteúdo, no modo de `WLM_MODE` ou, em `auto`, no único, e registra aviso |
 | Pasta montada ausente ou ilegível | O processo encerra com erro que cita o caminho |
 | Configuração inválida | O processo encerra com erro que cita a variável |
 | Tool travada | Processo encerrado no tempo limite; ver [006](006-execucao-de-tools.md) |

@@ -17,4 +17,5 @@ Dois modos, com `/mcp` ou `/<pasta>/mcp`. Sem definição explícita, a raiz dec
 
 ## Consequências
 - O caso simples funciona sem configuração.
+- A combinação de `server.yaml` na raiz com subpastas de servidor foi alterada pela [0017](0017-raiz-ambigua.md).
 - Criar por engano um `INSTRUCTIONS.md` na raiz de uma pasta com vários servidores muda o modo na próxima inicialização. O log informa o modo e o motivo.

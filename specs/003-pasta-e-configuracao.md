@@ -28,16 +28,18 @@ Todos os itens são opcionais.
 - RF-02: a extensão YAML aceita é `.yaml`. Um arquivo `.yml`, ou com a extensão em maiúsculas (`.YAML`, `.JSON`), é ignorado, com aviso.
 - RF-03: arquivos e pastas iniciados por ponto são ignorados.
 - RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. A RF-03 vale para o nome publicado, não para o destino do link: volumes do Kubernetes publicam arquivos por links para uma pasta iniciada por ponto. Um link cujo destino não existe é um arquivo inválido, com erro no log, e não um arquivo ausente: um `server.yaml` nessa situação não abre o acesso, e um `.json` não deixa valer o `.yaml` ao lado.
-- RF-18: em arquivos de definição, campo desconhecido e chave repetida são erro. Em `server.json/yaml`, o erro traz a posição e os campos aceitos, mas não o nome recebido, porque ali pode estar um token digitado no lugar errado. O limite é de 64 níveis e 100 mil elementos. O cabeçalho de uma skill aceita campos adicionais.
+- RF-18: em arquivos de definição, campo desconhecido e chave repetida são erro. Em `server.json/yaml`, o erro traz a posição e os campos aceitos, mas não o nome recebido, porque ali pode estar um token digitado no lugar errado. O limite é de 64 níveis e 100 mil elementos, contados do mesmo modo em JSON e YAML. O cabeçalho de uma skill aceita campos adicionais.
 
 ### Modo de operação
 - RF-05: com `WLM_MODE=single`, a raiz é um servidor MCP em `/mcp`.
+- RF-20: um `server.json/yaml` vazio é inválido e deixa o servidor MCP em 503.
 - RF-06: com `WLM_MODE=multi`, cada subpasta é um servidor MCP em `/<pasta>/mcp`. O nome na URL precisa ser idêntico ao da pasta, inclusive em volumes que não diferenciam maiúsculas.
 - RF-07: com `WLM_MODE=auto`, o padrão, a raiz decide no carregamento:
   1. se tiver `INSTRUCTIONS.md`, `tools.json`, `tools.yaml` ou uma das pastas `tools`, `skills`, `prompts` ou `resources`, o modo é único;
   2. senão, se alguma subpasta tiver algum desses itens, o modo é vários;
   3. senão, o modo é único.
 - RF-08: o modo escolhido e o motivo vão para o log. Trocar de modo exige reiniciar o container.
+- RF-19: em `auto`, uma raiz com `server.json/yaml` e subpastas com conteúdo de servidor é ambígua, e o servidor não inicia: a mensagem pede para definir `WLM_MODE`. O token da raiz não protegeria as subpastas, e adivinhar poderia abrir servidores ([0017](decisions/0017-raiz-ambigua.md)). No modo vários, `server.*`, `tools.*`, `resources.*` e `INSTRUCTIONS.md` na raiz são ignorados, com um aviso para cada um. Se as únicas subpastas com conteúdo têm nome inválido, um aviso cita cada uma.
 - RF-09: no modo vários, pastas de servidor criadas ou removidas são percebidas sem reiniciar.
 - RF-10: no modo vários, o nome da pasta deve casar com `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` e não pode ser `mcp`, `sse`, `messages`, `healthz` nem `metrics`. Nome inválido: a pasta é ignorada, com aviso.
 
@@ -90,7 +92,7 @@ Mais de uma forma em `token` torna o arquivo inválido, e `file` exige caminho a
 - RF-12: valor inválido em qualquer variável impede a inicialização, com mensagem que cita a variável. O valor de um token nunca aparece na mensagem.
 - RF-13: variável vazia equivale a ausente.
 - RF-14: durações aceitam `ms`, `s`, `m` e `h`; tamanhos aceitam `KiB` e `MiB`. A unidade é obrigatória e o número é inteiro.
-- RF-15: valores fora destes limites são inválidos: durações, de `100ms` a `168h`; cache e maior arquivo em cache, de `1KiB` a `16384MiB`; saída de tool, de `1KiB` a `64MiB`; tools simultâneas, de 1 a 10.000; sessões, de 1 a 1.000.000; conexões, de 1 a 100.000. `WLM_CACHE_MAX_FILE` não pode passar de `WLM_CACHE_MAX_BYTES`, e `WLM_METRICS_LISTEN` não pode repetir `WLM_LISTEN`.
+- RF-15: valores fora destes limites são inválidos: durações, de `100ms` a `168h`; cache e maior arquivo em cache, de `1KiB` a `16384MiB`; saída de tool, de `1KiB` a `64MiB`; tools simultâneas, de 1 a 10.000; sessões, de 1 a 1.000.000; conexões, de 1 a 100.000. `WLM_CACHE_MAX_FILE` não pode passar de `WLM_CACHE_MAX_BYTES`; sem valor informado, usa o menor entre o padrão e esse teto. Além disso, e `WLM_METRICS_LISTEN` não pode repetir `WLM_LISTEN`.
 - RF-16: um token tem de 1 a 4096 caracteres ASCII visíveis. Valor acima do limite é recusado, nunca cortado. O arquivo de token perde os espaços e quebras de linha das pontas. Se o arquivo de `WLM_TOKEN_FILE` faltar, estiver vazio ou for ilegível, o servidor não inicia.
 - RF-17: cada origem é escrita como `esquema://host[:porta]`, por exemplo `https://exemplo.com`. `*`, `null` e origem com caminho são inválidos.
 

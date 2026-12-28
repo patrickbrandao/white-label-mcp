@@ -80,7 +80,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 O servidor não grava arquivos. A retenção dos logs é a do Docker; o compose de exemplo limita o tamanho deles.
 
 ## Critérios de aceite
-- [ ] Um push com erro de lint, teste ou conformidade reprova o CI.
+- [x] Um push com erro de lint, teste ou conformidade reprova o CI. Evidência: teste, execução 52179671986; conformidade, execução 52179001781, por defeito do roteiro da suíte; lint, só fora do GitHub, com `scripts/verify.sh` saindo com 1 no mesmo passo que o CI executa.
 - [x] O relatório de carga mostra as metas de [000](000-visao-geral.md) e o valor medido. Evidência: artefato `carga-1` do CI 52196073890.
 - [x] Um teste procura o token e os parâmetros de uma chamada nos logs em nível `debug` e não os encontra. Evidência: `tests/mcp_access.rs`, `tests/startup.rs` e `tests/tools_content.rs`.
 
