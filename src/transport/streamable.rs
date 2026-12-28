@@ -24,7 +24,7 @@ use crate::{
     },
     protocol::{
         Accepted, Answer, Batch, BatchReply, Call, Feed, Incoming, Mirror, Outcome, Protocol,
-        Request, Route, ToolRunner, Version, declared_version,
+        Rejection, Request, Route, ToolRunner, Version, declared_version,
     },
 };
 
@@ -183,6 +183,12 @@ where
         let initialized = request.is_initialize().then(|| request.version());
         let is_tool = request.method() == "tools/call";
         let call = session.map(|id| self.calls.start(id.key(), request.id().clone()));
+        // A sessão pode ter acabado depois de conferida. As leituras terminam
+        // sozinhas; uma tool não pode sobreviver ao `DELETE` (004 RF-16).
+        if is_tool && session.is_some_and(|id| !self.sessions.contains(id)) {
+            let status = StatusCode::NOT_FOUND;
+            return visit.tracker.refuse_with(status, UNKNOWN_SESSION);
+        }
         let job = Job {
             protocol: self.protocol,
             request,
@@ -233,7 +239,8 @@ where
         response
     }
 
-    /// Como em uma tool, a queda da conexão não interrompe o lote.
+    /// Como em uma tool, a queda da conexão não interrompe o lote. O `DELETE`
+    /// da sessão, sim.
     async fn answer_batch(
         self: &Arc<Self>,
         visit: Visit<'_, S::Server>,
@@ -252,6 +259,11 @@ where
             (self.calls.clone(), session.key()),
             visit.tracker.into_batch(),
         );
+        // Como em `answer`, só depois do registro.
+        let is_ended = !self.sessions.contains(session);
+        if is_ended {
+            reply.cancel();
+        }
         let sessions = Arc::clone(&self.sessions);
         // Cada parte vai com a informação de que é a última.
         let (sender, mut parts) = mpsc::channel(1);
@@ -269,6 +281,10 @@ where
             sessions.touch(session);
         });
         match parts.recv().await {
+            Some(Ok((part, true))) if part == b"[]" && is_ended => {
+                let rejection = Rejection::invalid_request(UNKNOWN_SESSION);
+                stream::json(StatusCode::NOT_FOUND, rejection.to_message())
+            }
             // Todas foram canceladas: não há o que responder.
             Some(Ok((part, true))) if part == b"[]" => StatusCode::ACCEPTED.into_response(),
             Some(Ok((part, true))) => stream::json(StatusCode::OK, part),

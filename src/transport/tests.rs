@@ -28,6 +28,7 @@ use super::{
     body::BODY_MAX,
     observer::Record,
     server::{Limits, ShutdownTrigger},
+    session::SessionId,
     *,
 };
 use crate::{
@@ -1379,6 +1380,129 @@ async fn batch_survives_the_connection_and_can_be_cancelled() {
     let (reply, ()) = tokio::join!(harness.send(batch()), cancel);
     assert_eq!(reply.status(), 202);
     assert_eq!(reply.text().await.0, "");
+}
+
+fn stuck_batch(session: &str) -> Request {
+    let calls = ["stuck", "echo", "echo"].map(|name| json!({"name": name}));
+    let calls = calls.map(|params| message(json!(7), "tools/call", params));
+    raw("2025-03-26", session, json!(calls).to_string())
+}
+
+impl Harness {
+    fn is_busy(&self, session: &str) -> bool {
+        let id = SessionId::parse(session.as_bytes()).unwrap();
+        self.service.calls.is_active(id.key())
+    }
+}
+
+/// 004 RF-16.
+#[tokio::test]
+async fn delete_cancels_the_calls_of_a_batch_that_did_not_start() {
+    let harness = Harness::new();
+    let session = harness.open("2025-03-26").await;
+    let end = async {
+        harness.tools.wait_running(1).await;
+        harness.send(without_body(Method::DELETE, &session)).await
+    };
+    let (batch, end) = tokio::join!(harness.send(stuck_batch(&session)), end);
+    assert_eq!((batch.status(), end.status()), (202, 204));
+    assert_eq!((harness.tools.running(), harness.tools.finished()), (0, 0));
+    eventually("o fim do lote", || !harness.is_busy(&session)).await;
+    assert_eq!(harness.server.uses(), 0);
+    // Cada requisição continua com o seu registro.
+    harness.log.assert(&[
+        "DELETE /mcp demo 2025-03-26 - - - Accepted",
+        "POST /mcp demo 2025-03-26 tools/call - stuck Cancelled",
+        "POST /mcp demo 2025-03-26 tools/call - echo Cancelled",
+        "POST /mcp demo 2025-03-26 tools/call - echo Cancelled",
+    ]);
+}
+
+/// 004 RF-18: um lote protege a sessão dele. Se ainda assim ela ceder o lugar, as
+/// chamadas terminam: só o cliente as cancela.
+#[tokio::test]
+async fn batch_survives_the_session_limit() {
+    let harness = Harness::with(&[("WLM_SESSION_MAX", "2")]);
+    let session = harness.open("2025-03-26").await;
+    let open = async || harness.open("2025-11-25").await;
+    let limit = async {
+        harness.tools.wait_running(1).await;
+        let ping = async |version, session: &str| {
+            let reply = harness.call(version, session, "ping", json!({}));
+            reply.await.status()
+        };
+        let (idle, busy) = (open().await, open().await);
+        // A do lote é a mais antiga, e fica.
+        assert_eq!(ping("2025-11-25", &idle).await, 404);
+        assert_eq!(ping("2025-03-26", &session).await, 200);
+        let stuck = json!({"name": "stuck"});
+        let request = harness.call("2025-11-25", &busy, "tools/call", stuck);
+        let end = async {
+            harness.tools.wait_running(2).await;
+            ping("2025-11-25", &busy).await;
+            // Com as duas ocupadas, sai a usada há mais tempo.
+            open().await;
+            assert_eq!(ping("2025-03-26", &session).await, 404);
+            harness.tools.release();
+            harness.tools.release();
+        };
+        let (reply, ()) = tokio::join!(request, end);
+        assert_eq!(reply.status(), 200);
+    };
+    let (reply, ()) = tokio::join!(harness.send(stuck_batch(&session)), limit);
+    assert_eq!(reply.json().await.as_array().unwrap().len(), 3);
+    eventually("o fim do lote", || !harness.is_busy(&session)).await;
+}
+
+/// 004 RF-16: o lote é uma chamada em andamento até o cliente ler tudo, também
+/// entre um item e outro.
+#[tokio::test(start_paused = true)]
+async fn batch_that_waits_for_the_client_keeps_the_session() {
+    let harness = Harness::with(&[("WLM_SESSION_TIMEOUT", "1m")]);
+    let session = harness.open("2025-03-26").await;
+    let read = json!({"uri": "wlm://resources/big.txt"});
+    let batch = [1, 2].map(|id| message(json!(id), "resources/read", read.clone()));
+    let batch = raw("2025-03-26", &session, json!(batch).to_string());
+    let mut reply = harness.send(batch).await;
+    reply.chunk().await.unwrap().unwrap();
+    sleep(Duration::from_secs(300)).await;
+    assert_eq!(harness.sessions(), 1);
+    // Lido o resto, o prazo recomeça.
+    reply.text().await;
+    eventually("o fim do lote", || !harness.is_busy(&session)).await;
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(harness.sessions(), 1);
+    sleep(Duration::from_secs(31)).await;
+    assert_eq!(harness.sessions(), 0);
+}
+
+/// A sessão pode acabar entre a conferência dela e o registro da chamada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_call_outlives_a_session_that_ends_at_the_same_time() {
+    let harness = Harness::new();
+    for round in 0..3000 {
+        let session = harness.open("2025-03-26").await;
+        let request = if round % 2 == 0 {
+            stuck_batch(&session)
+        } else {
+            call(
+                "2025-03-26",
+                &session,
+                "tools/call",
+                json!({"name": "stuck"}),
+            )
+        };
+        let end = without_body(Method::DELETE, &session);
+        let [request, end] = [request, end].map(|request| {
+            let service = Arc::clone(&harness.service);
+            tokio::spawn(async move { service.handle(request).await.status().as_u16() })
+        });
+        assert_eq!(end.await.unwrap(), 204);
+        let status = timeout(LIMIT, request).await.expect("a chamada ficou");
+        assert!(matches!(status.unwrap(), 202 | 404));
+        eventually("o fim da chamada", || !harness.is_busy(&session)).await;
+    }
+    assert_eq!((harness.tools.running(), harness.tools.finished()), (0, 0));
 }
 
 #[tokio::test]

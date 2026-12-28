@@ -8,7 +8,7 @@ use std::{
 use super::{
     Answer, Protocol,
     call::ToolRunner,
-    cancel::Calls,
+    cancel::{Call, Calls},
     error::Rejection,
     message::Batch,
     reply::{Outcome, Reply},
@@ -39,6 +39,10 @@ pub struct BatchReply<A: ActiveServer, T> {
     tools: T,
     calls: Calls,
     session: u128,
+    /// Mantém a sessão ocupada entre uma chamada e outra.
+    whole: Call,
+    /// O lote inteiro foi cancelado?
+    cancelled: bool,
     items: vec::IntoIter<Result<Request, Rejection>>,
     current: Option<Reply<A::Parts>>,
     observe: Box<dyn FnMut(&Finished<'_>) + Send>,
@@ -49,8 +53,9 @@ pub struct BatchReply<A: ActiveServer, T> {
 }
 
 impl<A: ActiveServer, T: ToolRunner<A>> BatchReply<A, T> {
-    /// As chamadas ficam registradas em `calls`, na sessão indicada, para que
-    /// possam ser canceladas. `observe` é chamada ao fim de cada requisição.
+    /// O lote já fica registrado em `calls`, na sessão indicada, e cada chamada,
+    /// enquanto é atendida. [`Calls::cancel_all`] cancela também as que ainda não
+    /// começaram. `observe` é chamada ao fim de cada requisição.
     pub fn new(
         protocol: Protocol,
         batch: Batch,
@@ -60,6 +65,8 @@ impl<A: ActiveServer, T: ToolRunner<A>> BatchReply<A, T> {
         observe: impl FnMut(&Finished<'_>) + Send + 'static,
     ) -> Self {
         Self {
+            whole: calls.start_batch(session),
+            cancelled: false,
             protocol,
             server,
             tools,
@@ -100,6 +107,11 @@ impl<A: ActiveServer, T: ToolRunner<A>> BatchReply<A, T> {
         Ok((!part.is_empty()).then_some(part))
     }
 
+    /// Cancela as chamadas que ainda não começaram.
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
     /// A última parte já foi entregue?
     pub fn is_done(&self) -> bool {
         self.done
@@ -113,14 +125,7 @@ impl<A: ActiveServer, T: ToolRunner<A>> BatchReply<A, T> {
             Ok(request) => {
                 let method = request.method();
                 let name = request.item().map(Box::<str>::from);
-                let call = self.calls.start(self.session, request.id().clone());
-                let answer = self.protocol.answer(request, &self.server, &self.tools);
-                let reply = match call.run(answer).await {
-                    Some(Answer::Reply(reply)) => Some(reply),
-                    // Assinaturas não existem na versão que tem lotes.
-                    Some(Answer::Listen(_)) | None => None,
-                };
-                (Some(method), name, reply)
+                (Some(method), name, self.run(request).await)
             }
         };
         (self.observe)(&Finished {
@@ -130,5 +135,23 @@ impl<A: ActiveServer, T: ToolRunner<A>> BatchReply<A, T> {
             elapsed: start.elapsed(),
         });
         reply
+    }
+
+    /// `None` como em [`Self::answer`].
+    async fn run(&mut self, request: Request) -> Option<Reply<A::Parts>> {
+        if self.cancelled {
+            return None;
+        }
+        let call = self.calls.start(self.session, request.id().clone());
+        let answer = self.protocol.answer(request, &self.server, &self.tools);
+        match self.whole.run(call.run(answer)).await {
+            Some(Some(Answer::Reply(reply))) => Some(reply),
+            // Assinaturas não existem na versão que tem lotes.
+            Some(Some(Answer::Listen(_)) | None) => None,
+            None => {
+                self.cancelled = true;
+                None
+            }
+        }
     }
 }

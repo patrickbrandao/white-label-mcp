@@ -162,6 +162,12 @@ impl Sessions {
         Some(version)
     }
 
+    /// A sessão ainda existe? Conferido depois de registrar uma chamada, garante
+    /// que [`Self::end`] a alcança.
+    pub fn contains(&self, id: SessionId) -> bool {
+        self.current().sessions.contains_key(&id)
+    }
+
     /// Registra o fim de uma chamada demorada, se a sessão ainda existir.
     pub fn touch(&self, id: SessionId) {
         self.current().touch(id);
@@ -176,6 +182,7 @@ impl Sessions {
         }
         table.remove(id, "deleted");
         drop(table);
+        // Nesta ordem: quem registra uma chamada confere depois a sessão.
         self.calls.cancel_all(id.key());
         true
     }
@@ -350,11 +357,7 @@ mod tests {
         }
 
         fn alive(&self, ids: &[SessionId]) -> usize {
-            ids.iter().filter(|id| self.has(**id)).count()
-        }
-
-        fn has(&self, id: SessionId) -> bool {
-            self.current().sessions.contains_key(&id)
+            ids.iter().filter(|id| self.contains(**id)).count()
         }
     }
 
@@ -400,8 +403,8 @@ mod tests {
             advance(TIMEOUT / 2).await;
             sessions.enter(used, None);
         }
-        assert!(sessions.has(used));
-        assert!(!sessions.has(forgotten));
+        assert!(sessions.contains(used));
+        assert!(!sessions.contains(forgotten));
         advance(TIMEOUT).await;
         assert_eq!(sessions.len(), 0);
         assert!(sessions.current().idle.is_empty());
@@ -413,13 +416,13 @@ mod tests {
         let id = sessions.open(None);
         let channel = sessions.connect(id, None).unwrap();
         advance(10 * TIMEOUT).await;
-        assert!(sessions.has(id));
+        assert!(sessions.contains(id));
         // O prazo recomeça quando ele se fecha.
         drop(channel);
         advance(TIMEOUT / 2).await;
-        assert!(sessions.has(id));
+        assert!(sessions.contains(id));
         advance(TIMEOUT / 2).await;
-        assert!(!sessions.has(id));
+        assert!(!sessions.contains(id));
     }
 
     #[tokio::test(start_paused = true)]
@@ -433,10 +436,10 @@ mod tests {
         };
         let call = sessions.calls.start(id.key(), request.id().clone());
         advance(3 * TIMEOUT).await;
-        assert!(sessions.has(id));
+        assert!(sessions.contains(id));
         drop(call);
         advance(TIMEOUT).await;
-        assert!(!sessions.has(id));
+        assert!(!sessions.contains(id));
     }
 
     #[tokio::test]
@@ -448,17 +451,21 @@ mod tests {
         sessions.enter(first, None);
 
         let third = sessions.open(None);
-        assert!(!sessions.has(second));
-        assert!([connected, first, third].iter().all(|id| sessions.has(*id)));
+        assert!(!sessions.contains(second));
+        assert!(
+            [connected, first, third]
+                .iter()
+                .all(|id| sessions.contains(*id))
+        );
 
         // Só com canais, sai a menos usada, e o canal dela se fecha.
         let channels = [first, third].map(|id| sessions.connect(id, None).unwrap());
         let last = sessions.open(None);
-        assert!(!sessions.has(connected));
+        assert!(!sessions.contains(connected));
         assert!(is_closed(&channel).await);
         drop(channel);
         assert_eq!(sessions.len(), 3);
-        assert!(sessions.has(last));
+        assert!(sessions.contains(last));
         assert!(!is_closed(&channels[0]).await);
     }
 
@@ -481,13 +488,13 @@ mod tests {
         assert_eq!(sessions.alive(&others), 3);
         assert!(!is_closed(&channel).await);
         // Das dele, saem antes as que não têm canal.
-        assert!(sessions.has(connected) && sessions.has(last));
+        assert!(sessions.contains(connected) && sessions.contains(last));
         assert!(!is_closed(&greedy_channel).await);
 
         // Quem chega depois também toma o lugar das dele.
         let late = sessions.open_from("45.80.10.3");
         assert_eq!(sessions.alive(&others), 3);
-        assert!(sessions.has(late) && sessions.has(last));
+        assert!(sessions.contains(late) && sessions.contains(last));
         sessions.current().assert_consistent();
     }
 
@@ -500,13 +507,17 @@ mod tests {
         let block = ["2804:1:2:3::1", "2804:1:2:3::2", "2804:1:2:3:f:1:2:3"];
         let block = block.map(|ip| sessions.open_from(ip));
         // Com duas de cada, o empate levou a sem uso há mais tempo.
-        assert!(!sessions.has(ipv4));
+        assert!(!sessions.contains(ipv4));
         assert_eq!(sessions.alive(&block), 3);
         // Só o bloco tem três.
         let next = sessions.open_from("45.80.10.2");
-        assert!([neighbor, mapped, next].iter().all(|id| sessions.has(*id)));
+        assert!(
+            [neighbor, mapped, next]
+                .iter()
+                .all(|id| sessions.contains(*id))
+        );
         assert_eq!(sessions.alive(&block), 2);
-        assert!(!sessions.has(block[0]));
+        assert!(!sessions.contains(block[0]));
         sessions.current().assert_consistent();
     }
 
@@ -519,20 +530,20 @@ mod tests {
         // A mais antiga do primeiro foi usada: a vez é da do segundo.
         sessions.enter(ids[0], None);
         let third = sessions.open_from("45.80.10.3");
-        assert!(!sessions.has(ids[1]));
+        assert!(!sessions.contains(ids[1]));
         // Desfeito o empate, sai uma do primeiro.
         let fourth = sessions.open_from("45.80.10.4");
-        assert!(!sessions.has(ids[2]));
-        assert!(sessions.has(alone));
+        assert!(!sessions.contains(ids[2]));
+        assert!(sessions.contains(alone));
         // Com uma de cada, vale só o uso, e as com canal ficam por último.
         let _channel = sessions.connect(ids[3], None).unwrap();
         sessions.enter(third, None);
         for (client, ended) in [(5, alone), (6, ids[0]), (7, fourth)] {
-            assert!(sessions.has(ended));
+            assert!(sessions.contains(ended));
             sessions.open_from(&format!("45.80.10.{client}"));
-            assert!(!sessions.has(ended));
+            assert!(!sessions.contains(ended));
         }
-        assert!(sessions.has(third) && sessions.has(ids[3]));
+        assert!(sessions.contains(third) && sessions.contains(ids[3]));
         sessions.current().assert_consistent();
     }
 
@@ -553,13 +564,13 @@ mod tests {
         let _calls = [first, third, fourth].map(busy);
         let _channel = sessions.connect(second, None).unwrap();
         let fifth = sessions.open_from(greedy);
-        assert!(!sessions.has(second));
+        assert!(!sessions.contains(second));
         assert_eq!(sessions.alive(&[first, third, fourth, fifth]), 4);
 
         // Todas ocupadas: ainda assim, sai uma dele.
         let _last = busy(fifth);
         let sixth = sessions.open_from(greedy);
-        assert!(!sessions.has(first));
+        assert!(!sessions.contains(first));
         assert_eq!(sessions.alive(&[third, fourth, fifth, sixth]), 4);
         assert_eq!(sessions.alive(&others), 2);
         sessions.current().assert_consistent();
@@ -577,13 +588,13 @@ mod tests {
         // A segunda do primeiro cliente é mais antiga que as do segundo.
         let _calls = [ids[0], ids[2]].map(busy);
         let third = sessions.open_from("45.80.10.3");
-        assert!(!sessions.has(ids[1]));
+        assert!(!sessions.contains(ids[1]));
         // O segundo tem mais, e é a vez da que não tem chamada.
         let fourth = sessions.open_from("45.80.10.4");
-        assert!(!sessions.has(ids[3]));
+        assert!(!sessions.contains(ids[3]));
         // Uma de cada: antes das ocupadas, as outras duas.
         sessions.open_from("45.80.10.5");
-        assert!(!sessions.has(third) && sessions.has(fourth));
+        assert!(!sessions.contains(third) && sessions.contains(fourth));
         assert_eq!(sessions.alive(&[ids[0], ids[2]]), 2);
         sessions.current().assert_consistent();
     }

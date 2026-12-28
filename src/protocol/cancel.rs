@@ -20,13 +20,25 @@ pub struct Calls(Arc<Mutex<Sessions>>);
 type Sessions = HashMap<u128, Vec<Arc<Entry>>>;
 
 struct Entry {
-    id: RequestId,
+    /// `None` em um lote inteiro.
+    id: Option<RequestId>,
     cancelled: Notify,
 }
 
 impl Calls {
     /// Registra uma chamada, até o valor devolvido ser descartado.
     pub fn start(&self, session: u128, id: RequestId) -> Call {
+        self.register(session, Some(id))
+    }
+
+    /// Registra um lote inteiro, além de cada chamada dele. Só
+    /// [`Self::cancel_all`] o cancela, e assim alcança também as chamadas que
+    /// ainda não começaram.
+    pub(super) fn start_batch(&self, session: u128) -> Call {
+        self.register(session, None)
+    }
+
+    fn register(&self, session: u128, id: Option<RequestId>) -> Call {
         let entry = Arc::new(Entry {
             id,
             cancelled: Notify::new(),
@@ -48,14 +60,14 @@ impl Calls {
     /// acontece.
     pub fn cancel(&self, session: u128, id: &RequestId) {
         for entry in self.lock().get(&session).into_iter().flatten() {
-            if entry.id == *id {
+            if entry.id.as_ref() == Some(id) {
                 entry.cancelled.notify_one();
             }
         }
     }
 
     /// Cancela todas as chamadas da sessão, para quando ela é encerrada
-    /// (004 RF-24).
+    /// (004 RF-16 e RF-24).
     pub fn cancel_all(&self, session: u128) {
         for entry in self.lock().get(&session).into_iter().flatten() {
             entry.cancelled.notify_one();
@@ -154,6 +166,20 @@ mod tests {
         dropped.notified().await;
         assert_eq!(task.await.unwrap(), None);
         assert!(!calls.is_active(1));
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_cancelled_only_with_the_session() {
+        let calls = Calls::default();
+        let batch = calls.start_batch(1);
+        assert!(calls.is_active(1));
+        calls.cancel(1, &id("a"));
+        assert_eq!(batch.run(ready(1)).await, Some(1));
+        // Vale também se nada estiver em execução no momento.
+        calls.cancel_all(1);
+        assert_eq!(batch.run(ready(1)).await, None);
+        drop(batch);
+        assert!(calls.lock().is_empty());
     }
 
     #[test]

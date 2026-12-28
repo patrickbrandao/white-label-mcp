@@ -1,6 +1,8 @@
 //! Versão 2025-03-26: lotes JSON-RPC e requisições sem o cabeçalho de versão
 //! (004 RF-13, RF-15 e RF-20). As listas, os prompts e os resources dela estão
-//! em `mcp_content.rs`, com os das demais versões.
+//! em `mcp_content.rs`, com os das demais versões. Aqui também estão o fim da
+//! sessão, a queda da conexão e o cancelamento no meio de um lote (RF-16 e
+//! RF-25).
 
 #[macro_use]
 mod common;
@@ -13,6 +15,7 @@ use common::{
         Endpoint, HEADER_MISMATCH, INVALID_REQUEST, MODERN, Session, UNSUPPORTED_VERSION,
         initialize_params, message, notification,
     },
+    tools::{self, Hold, KILL_LIMIT, Mark, hang_up, no_children, output, script, send},
 };
 use serde_json::{Value, json};
 
@@ -26,6 +29,10 @@ mcp_tests! {
         header_of_another_version_does_not_change_the_session,
         missing_version_header_uses_the_session,
         missing_version_header_and_session_is_2025_03_26,
+        ending_the_session_stops_the_batch,
+        answers_before_the_end_of_the_session_are_delivered,
+        cancelling_an_item_keeps_the_others,
+        closing_the_connection_does_not_stop_the_batch,
     ]
 }
 
@@ -208,4 +215,89 @@ async fn missing_version_header_and_session_is_2025_03_26(mode: Mode) {
             assert!(!reply.body.contains(&code.to_string()), "{reply:#?}");
         }
     }
+}
+
+// --- Fim no meio de um lote --------------------------------------------------
+
+/// Chamada que deixa um arquivo na pasta do servidor MCP.
+fn leave_file(id: i32) -> Value {
+    let params = script(&format!(": > .ran.{id}; echo {id}"));
+    message(json!(id), "tools/call", params)
+}
+
+fn sleeping(id: i32, mark: &Mark) -> Value {
+    message(json!(id), "tools/call", script(&format!("sleep {mark}")))
+}
+
+fn has_run(server: &Server, id: i32) -> bool {
+    server.content().has(&format!(".ran.{id}"))
+}
+
+/// RF-16: o `DELETE` cancela também as chamadas que ainda não começaram.
+async fn ending_the_session_stops_the_batch(mode: Mode) {
+    let server = mode.builder(tools::content()).start().await;
+    let session = Session::open(&server.mcp(), BATCHES).await;
+    let mark = Mark::new();
+    let mut batch = vec![sleeping(1, &mark)];
+    batch.extend((2..=50).map(leave_file));
+    let call = send(session.post(Value::from(batch)));
+    mark.appear(1).await;
+    assert_eq!(session.delete().send().await.status, 204);
+    mark.vanish(KILL_LIMIT).await;
+    // Só termina depois de passar por todos os itens. Nenhum teve resposta.
+    call.await.unwrap().assert_accepted();
+    no_children(&server).await;
+    let run: Vec<_> = (2..=50).filter(|id| has_run(&server, *id)).collect();
+    assert!(run.is_empty(), "rodaram depois do DELETE: {run:?}");
+}
+
+async fn answers_before_the_end_of_the_session_are_delivered(mode: Mode) {
+    let server = mode.builder(tools::content()).start().await;
+    let session = Session::open(&server.mcp(), BATCHES).await;
+    let mark = Mark::new();
+    let batch = json!([leave_file(1), sleeping(2, &mark), leave_file(3), ping(4)]);
+    let call = send(session.post(batch));
+    mark.appear(1).await;
+    assert_eq!(session.delete().send().await.status, 204);
+    let reply = call.await.unwrap();
+    assert_eq!(reply.status, 200, "{reply:#?}");
+    let messages = reply.messages();
+    assert_eq!(messages.len(), 1, "{messages:#?}");
+    assert_eq!(messages[0]["id"], 1);
+    assert_eq!(output(&messages[0]["result"]), ("1\n", false));
+    assert!(!has_run(&server, 3));
+}
+
+/// RF-25.
+async fn cancelling_an_item_keeps_the_others(mode: Mode) {
+    let server = mode.builder(tools::content()).start().await;
+    let session = Session::open(&server.mcp(), BATCHES).await;
+    let mark = Mark::new();
+    let batch = json!([leave_file(1), sleeping(2, &mark), leave_file(3)]);
+    let call = send(session.post(batch));
+    mark.appear(1).await;
+    let mut cancel = notification("notifications/cancelled");
+    cancel["params"] = json!({"requestId": 2});
+    session.post(cancel).send().await.assert_accepted();
+    let messages = call.await.unwrap().messages();
+    let ids: Vec<_> = messages.iter().map(|it| it["id"].as_u64()).collect();
+    assert_eq!(ids, [Some(1), Some(3)], "{messages:#?}");
+    mark.vanish(KILL_LIMIT).await;
+    assert!(has_run(&server, 3));
+    assert!(session.is_alive().await);
+}
+
+/// RF-25: a queda da conexão não cancela chamadas, nem as que não começaram.
+async fn closing_the_connection_does_not_stop_the_batch(mode: Mode) {
+    let server = mode.builder(tools::content()).start().await;
+    let session = Session::open(&server.mcp(), BATCHES).await;
+    let hold = Hold::new(&server);
+    let first = message(json!(1), "tools/call", hold.params("first"));
+    let call = send(session.post(json!([first, leave_file(2), leave_file(3)])));
+    hold.started("first").await;
+    hang_up(call).await;
+    hold.release("first");
+    common::eventually("o lote parou", async || has_run(&server, 3).then_some(())).await;
+    assert!(has_run(&server, 2));
+    assert!(session.is_alive().await);
 }
