@@ -38,7 +38,7 @@ Cada release no GitHub traz o `docker-compose.yml` da versão como anexo, e o RE
 O padrão de 256 MB de memória no compose reserva espaço para os processos das tools. A meta de 32 MB vale para o servidor e é medida à parte.
 
 ## Versionamento
-SemVer. Antes da 1.0.0, uma quebra de compatibilidade muda o segundo número e é destacada no `CHANGELOG.md`. São contrato público: formato da pasta, variáveis de ambiente, URLs e tags das imagens.
+SemVer. Antes da 1.0.0, uma quebra de compatibilidade muda o segundo número e é destacada no `CHANGELOG.md`. São contrato público: formato da pasta, variáveis de ambiente, URLs e tags das imagens. Exceção: os métodos e o formato da extensão de skills do MCP (007 RF-11 e RF-13) acompanham a extensão oficial, que ainda é Beta; se ela mudar de forma incompatível, o servidor muda junto em uma versão menor, com destaque no `CHANGELOG.md`. A pasta `skills/` e as tools automáticas de skills seguem o contrato normal.
 
 ## Critérios de aceite
 - [x] As duas variantes iniciam nas duas plataformas com raiz somente leitura e sem privilégios. Evidência: `scripts/test-image.sh`, nos jobs nativos amd64 e arm64 do CI.
