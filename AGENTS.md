@@ -36,6 +36,7 @@ A partir da fase 1 do plano:
 - Compilar: `cargo build`
 - Verificação rápida: `./scripts/verify.sh quick`
 - Verificação completa: `./scripts/verify.sh full`
+- Teste de resistência, cerca de 70 minutos, sozinho na máquina: `./tests/load/run.sh --endurance`
 - Entradas aleatórias, 10 minutos por alvo: `./scripts/fuzz.sh 600`
 
 ## Estrutura

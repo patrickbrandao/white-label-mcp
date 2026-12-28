@@ -18,6 +18,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Um número inteiro grande escrito com fração, como `9007199254740991.0`, chega à tool com o valor exato.
 
 ### Adicionado
+- Teste de resistência de 1 hora, com os três tipos de cliente, tools e arquivos que mudam.
 - Testes com entradas aleatórias (fuzzing) para mensagens, definições, cabeçalhos de IP e comandos.
 - Busca semanal de vulnerabilidades nas imagens publicadas e nas dependências.
 
