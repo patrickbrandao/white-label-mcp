@@ -14,7 +14,7 @@ use crate::{
     config::{RefreshMode, Token},
     content::{
         changes::{Interest, Subscription},
-        disk::Stamp,
+        disk::{DiskError, Stamp},
         grant::Grant,
         model::{
             Identity, Limits, List, Prompt, PromptInfo, ResourceInfo, SKILL_FILE, Skill, SkillInfo,
@@ -236,6 +236,9 @@ impl ToolHost for Active {
 }
 
 /// Listas e itens que dependem de mais de um arquivo.
+///
+/// As leituras de listas só resultam em `None` quando a pasta do servidor foi
+/// removida depois de o acesso ser conferido: ele não publica mais nada.
 impl Store {
     pub async fn rebuild(self: &Arc<Self>, name: &Name, kind: ListKind) -> Result<(), LoadFailed> {
         match kind {
@@ -280,7 +283,9 @@ impl Store {
             |_| true,
             |folder, previous: Option<&Tools>| tools::load(folder, previous).map(Some),
         );
-        let tools = load.await?.ok_or(LoadFailed)?;
+        let Some(tools) = load.await? else {
+            return Ok(Arc::default());
+        };
         let list = if automatic {
             let label = self.label(name);
             tools.with_skills(self.site.journal(&label))
@@ -301,7 +306,9 @@ impl Store {
                 prompts::load(folder, previous, served).map(Some)
             },
         );
-        let prompts = load.await?.ok_or(LoadFailed)?;
+        let Some(prompts) = load.await? else {
+            return Ok(Arc::default());
+        };
         Ok(self.publish(name, ListKind::Prompts, &prompts.list))
     }
 
@@ -336,7 +343,9 @@ impl Store {
                 resources::load(folder, previous, &used.0, &used.1, is_served).map(Some)
             },
         );
-        let resources = load.await?.ok_or(LoadFailed)?;
+        let Some(resources) = load.await? else {
+            return Ok(Arc::default());
+        };
         Ok(self.publish(name, ListKind::Resources, &resources.list))
     }
 
@@ -347,7 +356,7 @@ impl Store {
             |_| true,
             |folder, previous| resources::load_meta(folder, previous).map(Some),
         );
-        load.await?.ok_or(LoadFailed)
+        Ok(load.await?.unwrap_or_default())
     }
 
     async fn skills(self: &Arc<Self>, name: &Name) -> Result<Arc<Skills>, LoadFailed> {
@@ -361,7 +370,7 @@ impl Store {
                 skills::load(folder, previous, kept).map(Some)
             },
         );
-        load.await?.ok_or(LoadFailed)
+        Ok(load.await?.unwrap_or_default())
     }
 
     /// Texto do `SKILL.md` de uma skill nesta versão, se estiver em cache.
@@ -412,6 +421,9 @@ impl Store {
             }
             // Os cabeçalhos em cache não são mais os do disco.
             self.mark_stale(name, &Key::Skills);
+        }
+        if last.is_none() && self.skills(name).await?.list.get(&skill).is_none() {
+            return Err(SkillError::NotFound);
         }
         last.ok_or_else(|| {
             let label = self.label(name);
@@ -477,6 +489,8 @@ impl Store {
                     match stamp.await? {
                         Ok(Some(stamp)) if stamp == file.stamp => return Ok(file),
                         Ok(_) => self.mark_stale(name, &key),
+                        // A pasta do servidor foi removida.
+                        Err(DiskError::Missing) => return Err(ItemError::NotFound),
                         Err(_) => return Err(ItemError::Failed),
                     }
                 }

@@ -3,7 +3,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    disk::{DiskError, Names, Stamp},
+    disk::{DiskError, Names, Stamp, existing},
     footprint::block,
     markdown,
     model::{List, Prompt, PromptArgument, PromptInfo, Template, is_item_name},
@@ -26,21 +26,34 @@ pub fn load_instructions(
     folder: &Folder,
     previous: Option<&Instructions>,
 ) -> Result<Instructions, DiskError> {
-    let item = instructions_item(folder)?;
-    let text = match &item {
-        None => None,
-        Some(item) => match folder.read_text(item)? {
-            Ok((text, _)) => {
-                folder.journal().valid(&item.file);
-                Some(text.into())
-            }
-            Err((stamp, reason)) => {
-                folder.journal().invalid(&item.file, stamp, &reason);
-                previous.and_then(|it| it.text.clone())
-            }
-        },
+    folder.rescan(|| read_instructions(folder, previous))
+}
+
+fn read_instructions(
+    folder: &Folder,
+    previous: Option<&Instructions>,
+) -> Result<Instructions, DiskError> {
+    let none = || Instructions {
+        text: None,
+        signature: items_signature(&None),
     };
-    let signature = items_signature(&item);
+    let Some(item) = instructions_item(folder)? else {
+        return Ok(none());
+    };
+    let Some(read) = existing(folder.read_text(&item))? else {
+        return Ok(none());
+    };
+    let text = match read {
+        Ok((text, _)) => {
+            folder.journal().valid(&item.file);
+            Some(text.into())
+        }
+        Err((stamp, reason)) => {
+            folder.journal().invalid(&item.file, stamp, &reason);
+            previous.and_then(|it| it.text.clone())
+        }
+    };
+    let signature = items_signature([&item]);
     Ok(Instructions { text, signature })
 }
 
@@ -96,18 +109,17 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Item)>, DiskError> {
         };
         if let Some(item) = folder.item(&format!("{FOLDER}/{file}"), Format::Yaml)? {
             items.push((name.to_owned(), item));
+        } else {
+            folder.lose();
         }
     }
     Ok(items)
 }
 
-fn scan_signature(items: &[(String, Item)]) -> u64 {
-    items_signature(items.iter().map(|(_, item)| item))
-}
-
 /// Resumo dos arquivos de prompts como estão no disco.
 pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
-    Ok(scan_signature(&scan(folder)?))
+    let items = scan(folder)?;
+    Ok(items_signature(items.iter().map(|(_, item)| item)))
 }
 
 /// Lê o que mudou desde `previous`. O corpo é validado e descartado.
@@ -120,6 +132,14 @@ pub fn load(
     previous: Option<&Prompts>,
     served: impl Fn(&str) -> Option<Arc<PromptInfo>>,
 ) -> Result<Prompts, DiskError> {
+    folder.rescan(|| load_once(folder, previous, &served))
+}
+
+fn load_once(
+    folder: &Folder,
+    previous: Option<&Prompts>,
+    served: impl Fn(&str) -> Option<Arc<PromptInfo>>,
+) -> Result<Prompts, DiskError> {
     let items = scan(folder)?;
     let known: HashMap<&str, &Piece> = previous
         .iter()
@@ -127,16 +147,19 @@ pub fn load(
         .map(|piece| (&*piece.name, piece))
         .collect();
     let mut pieces = Vec::with_capacity(items.len());
+    let mut seen = Vec::with_capacity(items.len());
     for (name, item) in &items {
         let old = known.get(name.as_str()).copied();
         let old = old.filter(|it| it.stamp.is_some() && it.stamp == item.version());
         let (stamp, valid) = match old {
             Some(old) => (old.stamp, old.info.clone().filter(|_| !old.is_held)),
-            None => match read(folder, name, item)? {
-                Ok((prompt, stamp)) => (Some(stamp), Some(Arc::clone(prompt.info()))),
-                Err(stamp) => (stamp, None),
+            None => match existing(read(folder, name, item))? {
+                Some(Ok((prompt, stamp))) => (Some(stamp), Some(Arc::clone(prompt.info()))),
+                Some(Err(stamp)) => (stamp, None),
+                None => continue,
             },
         };
+        seen.push(item);
         let is_held = valid.is_none();
         pieces.push(Piece {
             name: name.as_str().into(),
@@ -148,7 +171,7 @@ pub fn load(
     let infos = pieces.iter().filter_map(|piece| piece.info.clone());
     Ok(Prompts {
         list: Arc::new(List::new(infos.collect())),
-        signature: scan_signature(&items),
+        signature: items_signature(seen),
         pieces: pieces.into(),
     })
 }
@@ -179,17 +202,20 @@ pub fn load_body(
     name: &str,
     previous: Option<&Body>,
 ) -> Result<Option<Body>, DiskError> {
-    let Some(item) = body_item(folder, name, None)? else {
-        return Ok(None);
-    };
-    let prompt = match read(folder, name, &item)? {
-        Ok((prompt, _)) => Some(Arc::new(prompt)),
-        Err(_) => previous.map(|it| Arc::clone(&it.prompt)),
-    };
-    Ok(prompt.map(|prompt| Body {
-        prompt,
-        signature: items_signature([&item]),
-    }))
+    folder.rescan(|| {
+        let Some(item) = body_item(folder, name, None)? else {
+            return Ok(None);
+        };
+        let prompt = match existing(read(folder, name, &item))? {
+            Some(Ok((prompt, _))) => Some(Arc::new(prompt)),
+            Some(Err(_)) => previous.map(|it| Arc::clone(&it.prompt)),
+            None => None,
+        };
+        Ok(prompt.map(|prompt| Body {
+            prompt,
+            signature: items_signature([&item]),
+        }))
+    })
 }
 
 impl Body {

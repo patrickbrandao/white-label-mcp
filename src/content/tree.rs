@@ -34,23 +34,29 @@ impl Room {
 /// Percorre a pasta e as subpastas, em ordem de nome. `file` recebe o caminho
 /// relativo e cada arquivo, fechado; `problem`, o que não será publicado e o
 /// motivo. Falha se houver mais itens do que cabe em `room`.
+///
+/// `false` se algo sumiu durante a varredura: ele fica de fora, e só ele.
 pub fn walk(
     dir: &Dir,
     room: Room,
     file: &mut dyn FnMut(&str, &FoundFile),
     problem: &mut dyn FnMut(&str, &'static str),
-) -> Result<(), DiskError> {
+) -> Result<bool, DiskError> {
     let mut walk = Walk {
         room,
+        is_whole: true,
         chain: Vec::new(),
         file,
         problem,
     };
-    walk.visit(dir, "")
+    walk.visit(dir, "")?;
+    Ok(walk.is_whole)
 }
 
 struct Walk<'a> {
     room: Room,
+    /// Tudo o que foi listado ainda existia ao ser visitado.
+    is_whole: bool,
     /// Pastas em visita, pelo caminho real: um link para uma delas é um ciclo.
     chain: Vec<PathBuf>,
     file: &'a mut dyn FnMut(&str, &FoundFile),
@@ -87,11 +93,16 @@ impl Walk<'_> {
                         (self.problem)(&path, reason);
                         self.chain.truncate(depth);
                     }
+                    // Sem isto, o que vem depois dela ficaria fora da lista.
+                    Err(DiskError::Missing) => {
+                        self.is_whole = false;
+                        self.chain.truncate(depth);
+                    }
                     result => result?,
                 },
                 Err(DiskError::Refused(reason)) => (self.problem)(&path, reason),
                 // Removido depois da listagem.
-                Err(DiskError::Missing) => {}
+                Err(DiskError::Missing) => self.is_whole = false,
                 Err(error) => return Err(error),
             }
         }
@@ -140,6 +151,34 @@ mod tests {
         }
         assert_eq!(found[..4], ["a", "b/c/file", "same/file", "z"]);
         assert_eq!(problems[..2], ["b/up", "etc"]);
+    }
+
+    /// Uma subpasta apagada antes de ser lida não corta a varredura no meio.
+    #[test]
+    fn removed_folder_leaves_only_itself_out() {
+        use crate::content::disk::testing::{Step, before};
+
+        for step in [Step::Open, Step::List] {
+            let root = tempfile::TempDir::new().unwrap();
+            for path in ["a", "b/file", "c/file", "d"] {
+                write(root.path(), path, "x");
+            }
+            let gone = root.path().join("b");
+            before(step, &gone.clone(), move || {
+                std::fs::remove_dir_all(gone).unwrap();
+            });
+            let dir = Dir::open(root.path(), None).unwrap();
+            let mut files = Vec::new();
+            let room = Room {
+                files: 9,
+                folders: None,
+            };
+            let mut file = |path: &str, _: &FoundFile| files.push(path.to_owned());
+            let is_whole = walk(&dir, room, &mut file, &mut |_, _| {}).unwrap();
+            assert_eq!(files, ["a", "c/file", "d"]);
+            // Lida depois de apagada, a pasta pode só parecer vazia.
+            assert!(!is_whole || step == Step::List);
+        }
     }
 
     #[test]

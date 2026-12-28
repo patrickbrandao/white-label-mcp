@@ -29,7 +29,7 @@ use crate::{
         grant::Requirement,
         resources::Progress,
         server,
-        site::{Folder, Site},
+        site::{Folder, RESCAN_DELAY, Site},
         source::{LoadFailed, PART_MAX},
     },
 };
@@ -252,6 +252,9 @@ impl Store {
         previous: Option<Arc<T>>,
         mut step: impl FnMut(&Folder, Option<&T>) -> Result<Progress<T>, DiskError> + Send + 'static,
     ) -> Result<Option<Value>, LoadFailed> {
+        // A pasta do servidor existia quando ele foi aberto: ela pode estar em troca.
+        // Um nome que nunca existiu não custa uma espera.
+        let mut may_be_back = *key != Key::Server;
         let loaded: Result<(bool, Loaded), LoadFailed> = loop {
             let old = previous.clone();
             let work = self.on_disk(name, None, move |folder| {
@@ -263,6 +266,11 @@ impl Store {
             });
             match work.await {
                 Ok(((_, Ok(Progress::More)), next)) => step = next,
+                Ok(((false, Err(DiskError::Missing)), next)) if may_be_back => {
+                    may_be_back = false;
+                    step = next;
+                    sleep(RESCAN_DELAY).await;
+                }
                 Ok(((has_folder, Ok(Progress::Done(value))), _)) => {
                     let value = value.map(|it| T::wrap(Arc::new(it)));
                     break Ok((has_folder, Ok(value)));

@@ -108,7 +108,8 @@ pub trait ServerHandle: Send + Sync + 'static {
 /// As listas vêm prontas, em ordem e sem repetição, e podem estar vazias. Em
 /// qualquer método, [`LoadFailed`] é uma falha passageira de leitura, sem versão
 /// anterior em cache. Não a trate como lista vazia: o cliente descartaria o que
-/// já conhece.
+/// já conhece. Um arquivo apagado durante a leitura não é uma falha: ele fica fora
+/// da lista. Se a própria pasta do servidor foi removida, as listas vêm vazias.
 pub trait ActiveServer: Send + Sync + 'static {
     type Parts: PartReader;
 

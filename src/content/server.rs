@@ -1,6 +1,6 @@
 //! `server.json` ou `server.yaml`: identidade, acesso e limites.
 
-use std::{path::Path, sync::Arc, thread, time::Duration};
+use std::{io, path::Path, sync::Arc, thread, time::Duration};
 
 use tokio::time::Instant;
 
@@ -247,7 +247,15 @@ fn read(folder: &Folder, item: Option<&Item>) -> Result<ReadResult, DiskError> {
         let declaration = declaration.map_err(|reason| (None, reason));
         return Ok(declaration.map(|it| (it, None)));
     };
-    let read = folder.read_text(item)?;
+    let read = folder.read_text(item).map_err(|error| match error {
+        // Apagado ou em troca depois de achado. Não é o mesmo que não haver um: este
+        // podia pedir um token.
+        DiskError::Missing => {
+            let error = io::Error::new(io::ErrorKind::NotFound, "the file is being replaced");
+            folder.failed(&item.file, DiskError::Failed(error))
+        }
+        error => error,
+    })?;
     Ok(read.and_then(|(text, stamp)| {
         let position = |path: &[&str]| node::position(item.format, &text, path);
         let declaration = node::parse(item.format, &text);

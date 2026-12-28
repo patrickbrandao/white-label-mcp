@@ -30,6 +30,8 @@ use crate::content::{
     uri::ResourceUri,
 };
 
+mod vanishing;
+
 const INTERVAL: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(120);
 const SINGLE: (&str, &str) = ("WLM_MODE", "single");

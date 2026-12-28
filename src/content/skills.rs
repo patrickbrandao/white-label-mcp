@@ -5,7 +5,7 @@ use std::{collections::HashMap, io::Read, sync::Arc};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    disk::{Dir, DiskError, FoundFile, Stamp, TOO_MANY},
+    disk::{Dir, DiskError, Found, FoundFile, Stamp, TOO_MANY, existing},
     markdown,
     model::{Digest, List, SKILL_FILE, Skill, SkillFile, SkillInfo, is_skill_name},
     node::{Fields, Format, Node},
@@ -25,7 +25,7 @@ const DESCRIPTION_MAX: usize = 1024;
 const TRIES: usize = 3;
 
 /// Cabeçalhos das skills, com o que evita reler o que não mudou.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Skills {
     pub list: Arc<List<SkillInfo>>,
     pub(super) pieces: Box<[Piece]>,
@@ -87,7 +87,7 @@ fn files(folder: &Folder, dir: &Dir, name: &str) -> Result<Vec<(String, Stamp)>,
     let mut files = Vec::new();
     let journal = folder.journal();
     let label = format!("{FOLDER}/{name}");
-    tree::walk(
+    let is_whole = tree::walk(
         dir,
         tree::Room {
             files: FILES_MAX,
@@ -102,6 +102,9 @@ fn files(folder: &Folder, dir: &Dir, name: &str) -> Result<Vec<(String, Stamp)>,
         },
         &mut |path, reason| journal.invalid(&format!("{label}/{path}"), None, reason),
     )?;
+    if !is_whole {
+        folder.lose();
+    }
     if files.iter().map(|(_, stamp)| stamp.size).sum::<u64>() > BYTES_MAX {
         return Err(DiskError::Refused("the skill is larger than 16 MiB"));
     }
@@ -122,7 +125,11 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
     };
     for name in folder.file_names(FOLDER)? {
         let label = format!("{FOLDER}/{name}");
-        let dir = match base.find_dir(&name) {
+        let found = base.find(&name);
+        if matches!(found, Err(DiskError::Missing)) {
+            folder.lose();
+        }
+        let dir = match found.and_then(Found::dir) {
             Ok(dir) => dir.confined(),
             Err(error) => {
                 let error = folder.explain(FOLDER, &base, error);
@@ -154,7 +161,10 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
                 Err("the skill has more than 512 files or 512 folders")
             }
             Err(DiskError::Refused(reason)) => Err(reason),
-            Err(DiskError::Missing) => continue,
+            Err(DiskError::Missing) => {
+                folder.lose();
+                continue;
+            }
             Err(error) => return Err(folder.failed(&label, error)),
         };
         skills.push((name, Seen { main, tree }));
@@ -177,20 +187,32 @@ pub fn load(
     previous: Option<&Skills>,
     kept: impl Fn(&str, Stamp) -> Option<Arc<str>>,
 ) -> Result<Skills, DiskError> {
+    folder.rescan(|| load_once(folder, previous, &kept))
+}
+
+fn load_once(
+    folder: &Folder,
+    previous: Option<&Skills>,
+    kept: impl Fn(&str, Stamp) -> Option<Arc<str>>,
+) -> Result<Skills, DiskError> {
     let scan = scan(folder)?;
-    let signature = summary(&scan);
     let known: HashMap<&str, &Piece> = previous
         .iter()
         .flat_map(|it| &it.pieces)
         .map(|piece| (&*piece.name, piece))
         .collect();
     let mut pieces = Vec::with_capacity(scan.len());
+    let mut found = Vec::with_capacity(scan.len());
     for (name, mut seen) in scan {
         let old = known.get(name.as_str()).copied();
         let current = match old {
             Some(old) if old.seen == seen => old.version().filter(|_| old.held().is_none()),
-            _ => read(folder, &name, &seen, old)?,
+            _ => match existing(read(folder, &name, &seen, old))? {
+                Some(read) => read,
+                None => continue,
+            },
         };
+        found.push((name.clone(), seen.clone()));
         let version = if let Some((_, stamp)) = &current {
             // Pode ter mudado entre a varredura e a leitura.
             seen.main = Ok(Some(*stamp));
@@ -212,11 +234,12 @@ pub fn load(
     Ok(Skills {
         list: Arc::new(List::new(infos.collect())),
         pieces: pieces.into(),
-        signature,
+        signature: summary(found),
     })
 }
 
 /// Lê o cabeçalho de uma skill. `None` se ela for inválida, já com o registro.
+/// [`DiskError::Missing`] se o `SKILL.md` sumiu depois de achado.
 fn read(
     folder: &Folder,
     name: &str,
@@ -359,6 +382,16 @@ pub fn load_digests(
     previous: Option<&Digests>,
     kept: impl Fn(&str, Stamp) -> Option<Arc<str>>,
 ) -> Result<DigestsResult, DiskError> {
+    folder.rescan(|| load_digests_once(folder, name, skills, previous, &kept))
+}
+
+fn load_digests_once(
+    folder: &Folder,
+    name: &str,
+    skills: &Skills,
+    previous: Option<&Digests>,
+    kept: impl Fn(&str, Stamp) -> Option<Arc<str>>,
+) -> Result<DigestsResult, DiskError> {
     let (Some(info), Some(valid)) = (skills.list.get(name), skills.valid_stamp(name)) else {
         return Ok(DigestsResult::Gone);
     };
@@ -427,6 +460,13 @@ pub fn load_digests(
                 stamps.push(stamp);
             }
             Err(error) => {
+                if matches!(error, DiskError::Missing) {
+                    folder.lose();
+                    if is_main {
+                        // Sem ele, não há skill para publicar.
+                        return Ok(DigestsResult::Outdated);
+                    }
+                }
                 let label = format!("{FOLDER}/{name}/{path}");
                 if folder.journal().disk(&label, None, &error) {
                     return Err(error);

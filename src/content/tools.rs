@@ -8,7 +8,7 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    disk::{DiskError, Stamp},
+    disk::{DiskError, Stamp, existing},
     footprint::{block, shared},
     model::{
         Command, Environment, LIST_SKILLS, List, PARAMS_MAX, Param, ParamType, Pattern, READ_SKILL,
@@ -97,8 +97,11 @@ impl Tools {
 /// Lê o que mudou desde `previous`. Um item inválido mantém a versão anterior
 /// dele, se houver.
 pub fn load(folder: &Folder, previous: Option<&Tools>) -> Result<Tools, DiskError> {
-    let scan = Scan::new(folder)?;
-    let signature = scan.signature();
+    folder.rescan(|| load_once(folder, previous))
+}
+
+fn load_once(folder: &Folder, previous: Option<&Tools>) -> Result<Tools, DiskError> {
+    let mut scan = Scan::new(folder)?;
     let known: HashMap<&str, &Piece> = previous
         .iter()
         .flat_map(|it| &it.pieces)
@@ -108,18 +111,29 @@ pub fn load(folder: &Folder, previous: Option<&Tools>) -> Result<Tools, DiskErro
     let mut pieces = Vec::new();
     let mut tools = Vec::new();
     let mut taken = BTreeSet::new();
-    for (name, item) in &scan.individual {
-        let piece = load_piece(folder, item, old(&item.file), |node| {
-            let tool = individual(node, name)?;
+    let mut found = Vec::with_capacity(scan.individual.len());
+    for (name, item) in scan.individual {
+        let piece = load_piece(folder, &item, old(&item.file), |node| {
+            let tool = individual(node, &name)?;
             Ok(vec![(Some(name.clone()), Ok(tool))])
-        })?;
+        });
+        let Some(piece) = existing(piece)? else {
+            continue;
+        };
         tools.extend(piece.tools.iter().cloned());
         pieces.push(piece);
         // Mesmo inválido, o arquivo de `tools/` vale sobre o central.
-        taken.insert(name.as_str());
+        taken.insert(name.clone());
+        found.push((name, item));
     }
-    if let Some(item) = &scan.central {
-        let piece = load_piece(folder, item, old(&item.file), central)?;
+    scan.individual = found;
+    let piece = match &scan.central {
+        Some(item) => existing(load_piece(folder, item, old(&item.file), central))?,
+        None => None,
+    };
+    // O que sumiu depois de achado não faz parte do que foi visto.
+    scan.central = scan.central.filter(|_| piece.is_some());
+    if let (Some(item), Some(piece)) = (&scan.central, piece) {
         for tool in &piece.tools {
             if taken.contains(tool.name()) {
                 let reason = format!(
@@ -141,7 +155,7 @@ pub fn load(folder: &Folder, previous: Option<&Tools>) -> Result<Tools, DiskErro
         list: Arc::new(List::new(tools)),
         with_skills: Arc::new(List::new(with_skills)),
         pieces: pieces.into(),
-        signature,
+        signature: scan.signature(),
     })
 }
 

@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    disk::{Content, DENIED, Dir, DiskError, FoundFile, Names, Stamp},
+    disk::{Content, DENIED, Dir, DiskError, FoundFile, Names, Stamp, existing},
     model::{List, ResourceInfo, Revision, SKILL_FILE},
     node::{Fields, Node},
     site::{Folder, items_signature, signature as summary},
@@ -32,7 +32,7 @@ const TRIES: usize = 3;
 // --- Descrições --------------------------------------------------------------
 
 /// Conteúdo de `resources.json/yaml`.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Meta {
     pub(super) entries: BTreeMap<Box<str>, Description>,
     pub(super) file: Option<Box<str>>,
@@ -48,12 +48,19 @@ pub(super) struct Description {
 }
 
 pub fn load_meta(folder: &Folder, previous: Option<&Meta>) -> Result<Meta, DiskError> {
-    let item = folder.definition(NAME)?;
+    folder.rescan(|| load_meta_once(folder, previous))
+}
+
+fn load_meta_once(folder: &Folder, previous: Option<&Meta>) -> Result<Meta, DiskError> {
+    let found = match folder.definition(NAME)? {
+        Some(item) => existing(folder.read_node(&item))?.map(|read| (item, read)),
+        None => None,
+    };
+    let (item, read) = found.unzip();
     let mut entries = BTreeMap::new();
     let mut stamp = None;
-    if let Some(item) = &item {
+    if let (Some(item), Some(read)) = (&item, read) {
         let journal = folder.journal();
-        let read = folder.read_node(item)?;
         let parsed = read.and_then(|(node, stamp)| match parse_meta(node) {
             Ok(parsed) => Ok((parsed, stamp)),
             Err(reason) => Err((Some(stamp), reason)),
@@ -196,7 +203,7 @@ fn paths(folder: &Folder) -> Result<Paths, DiskError> {
             files: folder.site.max_items,
             folders: None,
         };
-        tree::walk(
+        let is_whole = tree::walk(
             &dir,
             room,
             &mut |path, file| {
@@ -213,6 +220,9 @@ fn paths(folder: &Folder) -> Result<Paths, DiskError> {
                 paths.broken.insert(path.to_owned());
             },
         )?;
+        if !is_whole {
+            folder.lose();
+        }
         folder.listed(NAME, &dir);
         Ok(())
     });
@@ -272,7 +282,7 @@ pub fn load(
     meta: &Meta,
     is_served: impl Fn(&Arc<ResourceUri>) -> bool,
 ) -> Result<Resources, DiskError> {
-    let mut paths = paths(folder)?;
+    let mut paths = folder.rescan(|| paths(folder))?;
     let signature = summary(&paths);
     let held = previous.map_or_else(Box::default, |it| paths.keep(it, is_served));
     let mut infos = Vec::with_capacity(paths.found.len() + skills.list.items().len());
@@ -432,7 +442,7 @@ pub enum Progress<T> {
 pub struct FileLoad {
     uri: Arc<ResourceUri>,
     scan: Option<Scan>,
-    /// Vezes em que o arquivo mudou no meio.
+    /// Vezes em que o arquivo mudou ou sumiu no meio.
     changes: usize,
 }
 
@@ -477,8 +487,14 @@ impl FileLoad {
 
     fn advance(&mut self, folder: &Folder) -> Result<Progress<File>, DiskError> {
         let Some(mut scan) = self.scan.take() else {
-            let found = find(folder, &self.uri, None)?;
-            return Ok(match found.read(folder.site.max_file)? {
+            let read = folder.rescan(|| {
+                let read = find(folder, &self.uri, None)?.read(folder.site.max_file);
+                if matches!(read, Err(DiskError::Missing)) {
+                    folder.lose();
+                }
+                read
+            });
+            return Ok(match read? {
                 Content::Whole(bytes, stamp) => {
                     let body = match String::from_utf8(bytes) {
                         Ok(text) => FileBody::Text(text.into()),
@@ -492,17 +508,24 @@ impl FileLoad {
                 }
             });
         };
-        let found = find_again(folder, &self.uri)?;
-        let (file, stamp) = found.open()?;
+        // Se ele sumir, a leitura recomeça, e quem diz se ele ainda existe é ela.
+        let found = find_again(folder, &self.uri);
+        let opened = existing(found.and_then(|found| Ok((found.open()?, found))))?;
+        let Some(((file, stamp), found)) = opened else {
+            return self.restart(folder);
+        };
         let encoding = if stamp == scan.stamp {
             scan.advance(&file)?
         } else {
             None
         };
+        let Some((_, after)) = existing(found.open())? else {
+            return self.restart(folder);
+        };
         // As etapas só podem ser somadas se todas viram a mesma versão.
-        if found.open()?.1 != scan.stamp {
+        if after != scan.stamp {
             self.changes += 1;
-            if self.changes == TRIES {
+            if self.changes >= TRIES {
                 let error = std::io::Error::other("the file keeps changing");
                 return Err(DiskError::Failed(error));
             }
@@ -517,6 +540,16 @@ impl FileLoad {
                 Progress::More
             }
         })
+    }
+
+    /// O arquivo sumiu no meio.
+    fn restart(&mut self, folder: &Folder) -> Result<Progress<File>, DiskError> {
+        self.changes += 1;
+        if self.changes >= TRIES {
+            return Err(DiskError::Missing);
+        }
+        folder.await_return();
+        Ok(Progress::More)
     }
 }
 

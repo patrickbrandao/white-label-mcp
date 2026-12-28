@@ -77,6 +77,27 @@ impl From<Errno> for DiskError {
     }
 }
 
+impl DiskError {
+    /// O item virou outro tipo entre ser conferido e aberto: um link no lugar de um
+    /// arquivo, por exemplo. Só [`changed`] produz estes códigos.
+    fn is_swap(&self) -> bool {
+        let Self::Failed(error) = self else {
+            return false;
+        };
+        let errno = error.raw_os_error().map(Errno::from_raw_os_error);
+        matches!(errno, Some(Errno::LOOP | Errno::NOTDIR | Errno::MLINK))
+    }
+}
+
+/// `None` no lugar da falta do item.
+pub fn existing<T>(result: Result<T, DiskError>) -> Result<Option<T>, DiskError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(DiskError::Missing) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Versão de um arquivo: se nada disto mudou, ele não é relido.
 ///
 /// O instante de `changed` percebe a troca por outro arquivo de mesma data e
@@ -423,6 +444,7 @@ impl Dir {
                 {
                     attempt += 1;
                 }
+                Err(error) if error.is_swap() && attempt < TRIES => attempt += 1,
                 Ok(Found::File(mut file)) => {
                     file.origin = (links > 0).then(|| (self.clone(), path.to_owned()));
                     return Ok(Found::File(file));
@@ -485,7 +507,10 @@ impl Dir {
     /// Itens da pasta, na ordem do volume.
     fn entries(&self) -> Result<fs::Dir, DiskError> {
         #[cfg(test)]
-        testing::LISTINGS.set(testing::LISTINGS.get() + 1);
+        {
+            testing::LISTINGS.set(testing::LISTINGS.get() + 1);
+            testing::reach(testing::Step::List, &self.0.path);
+        }
         Ok(fs::Dir::read_from(&self.0.fd)?)
     }
 
@@ -572,6 +597,8 @@ impl Dir {
         if self.0.depth == DEPTH_MAX {
             return Err(DiskError::Refused("too many nested folders"));
         }
+        #[cfg(test)]
+        testing::reach(testing::Step::Open, &self.0.path.join(name));
         let fd = fs::openat(&self.0.fd, name, DIR_FLAGS, Mode::empty()).map_err(changed)?;
         let dir = Self(Arc::new(OpenDir {
             fd: Arc::new(fd),
@@ -658,15 +685,19 @@ impl FoundFile {
     }
 
     /// Abre o arquivo e confere, no descritor, se é comum. Se o destino de um
-    /// link sumiu depois de achado, ele é procurado de novo.
+    /// link sumiu depois de achado, ou se há um link no lugar do arquivo, ele é
+    /// procurado de novo, com as mesmas regras.
     pub fn open(&self) -> Result<(File, Stamp), DiskError> {
         match (self.open_here(), &self.origin) {
             (Err(DiskError::Missing), Some((dir, path))) => dir.find_file(path)?.open_here(),
+            (Err(error), _) if error.is_swap() => self.parent.find_file(&self.name)?.open_here(),
             (result, _) => result,
         }
     }
 
     fn open_here(&self) -> Result<(File, Stamp), DiskError> {
+        #[cfg(test)]
+        testing::reach(testing::Step::Open, &self.parent.0.path.join(&self.name));
         let fd = fs::openat(&self.parent.0.fd, &self.name, FILE_FLAGS, Mode::empty());
         let file = File::from(fd.map_err(changed)?);
         let metadata = file.metadata()?;
@@ -705,7 +736,48 @@ impl FoundFile {
 
 #[cfg(test)]
 pub mod testing {
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        path::{Path, PathBuf},
+        sync::{Mutex, PoisonError},
+    };
+
+    /// Momento em que um teste pode mudar o disco.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Step {
+        /// O item já foi achado, e será aberto.
+        Open,
+        /// A pasta já foi aberta, e será lida.
+        List,
+        /// Algo sumiu, e o servidor MCP desta pasta será varrido de novo.
+        Rescan,
+    }
+
+    type Action = Box<dyn FnOnce() + Send>;
+
+    /// Vale para todas as threads: cada teste usa a sua pasta temporária.
+    static ACTIONS: Mutex<Vec<(Step, PathBuf, Action)>> = Mutex::new(Vec::new());
+
+    /// Roda `action` uma vez, logo antes de `step` em `path`. As do mesmo momento
+    /// rodam uma por vez, na ordem em que foram registradas.
+    pub fn before(step: Step, path: &Path, action: impl FnOnce() + Send + 'static) {
+        let parent = path.parent().unwrap().canonicalize().unwrap();
+        let path = parent.join(path.file_name().unwrap());
+        let mut actions = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        actions.push((step, path, Box::new(action)));
+    }
+
+    pub fn reach(step: Step, path: &Path) {
+        let action = {
+            let mut actions = ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+            let place = actions.iter().position(|it| it.0 == step && it.1 == path);
+            place.map(|place| actions.remove(place).2)
+        };
+        // Sem a trava: a ação pode registrar outra.
+        if let Some(action) = action {
+            action();
+        }
+    }
 
     thread_local! {
         /// Pastas lidas por esta thread.
@@ -815,6 +887,41 @@ mod tests {
         std::fs::remove_dir_all(path("..v2")).unwrap();
         let lost = found.read(1024);
         assert!(matches!(lost, Err(DiskError::Refused(NO_TARGET))));
+    }
+
+    /// Um link posto no lugar do que já foi achado é seguido pelas mesmas regras.
+    #[test]
+    fn link_in_the_place_of_a_found_item_is_followed_inside_the_limit() {
+        use super::testing::{Step, before};
+
+        let (outside, _) = tree(&[("secret", "secret")]);
+        let (root, dir) = tree(&[
+            ("file", "old"),
+            ("new", "new"),
+            ("a/x", "old"),
+            ("b/x", "b"),
+        ]);
+        let path = |name: &str| root.path().join(name);
+        let swap = |name: &str, target: PathBuf| {
+            let path = path(name);
+            before(Step::Open, &path.clone(), move || {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path).unwrap();
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                symlink(target, path).unwrap();
+            });
+        };
+        swap("file", "new".into());
+        assert_eq!(text(&dir, "file").unwrap(), "new");
+        swap("a", "b".into());
+        assert_eq!(text(&dir, "a/x").unwrap(), "b");
+
+        swap("new", outside.path().join("secret"));
+        assert!(is_refused(text(&dir, "new")));
+        swap("b", outside.path().to_owned());
+        assert!(is_refused(text(&dir, "b/secret")));
     }
 
     #[test]

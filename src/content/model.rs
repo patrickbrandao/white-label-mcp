@@ -141,6 +141,12 @@ impl<T: Listed> List<T> {
     }
 }
 
+impl<T: Listed> Default for List<T> {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
 /// Parte de uma lista.
 #[derive(Debug)]
 pub struct Page<'a, T> {

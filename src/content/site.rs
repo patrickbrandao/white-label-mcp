@@ -2,11 +2,14 @@
 //! pasta de cada um.
 
 use std::{
+    cell::Cell,
     ffi::{OsStr, OsString},
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
+    time::Duration,
 };
 
 use super::{
@@ -159,6 +162,7 @@ impl Site {
             dir,
             name: name.into(),
             label: Arc::clone(label),
+            has_lost: Cell::new(false),
         })
     }
 
@@ -292,6 +296,12 @@ fn has_uppercase_extension(name: &str) -> bool {
     })
 }
 
+/// Varreduras de uma pasta em que algo some a cada uma, contando a primeira.
+const SCANS: usize = 3;
+/// Espera pela volta do que sumiu: editores e o Git apagam e recriam um arquivo em
+/// vez de trocá-lo.
+pub const RESCAN_DELAY: Duration = Duration::from_millis(20);
+
 /// Pasta aberta de um servidor MCP, durante uma operação.
 pub struct Folder {
     pub site: Arc<Site>,
@@ -299,6 +309,8 @@ pub struct Folder {
     dir: Dir,
     name: Box<str>,
     label: Arc<str>,
+    /// Ver [`Self::rescan`].
+    has_lost: Cell<bool>,
 }
 
 /// Arquivo achado em uma varredura, ainda não lido.
@@ -344,6 +356,38 @@ impl Folder {
 
     pub fn root(&self) -> &Dir {
         &self.root
+    }
+
+    /// Roda `scan`, que acha arquivos e os lê. Se algum sumiu no meio, espera um
+    /// pouco e a roda de novo, como se ela tivesse começado depois: o que foi
+    /// apagado não é mais achado, e o que estava em troca é lido.
+    ///
+    /// `scan` deixa de fora o que sumiu. O resultado da última vez vale assim mesmo:
+    /// a ausência não é uma falha, e quem apaga arquivos sem parar não impede a
+    /// resposta. O arquivo do servidor não passa por aqui, porque a falta dele
+    /// poderia abrir o acesso (005 RF-17).
+    pub fn rescan<T>(&self, mut scan: impl FnMut() -> T) -> T {
+        for _ in 1..SCANS {
+            self.has_lost.set(false);
+            let result = scan();
+            if !self.has_lost.get() {
+                return result;
+            }
+            self.await_return();
+        }
+        scan()
+    }
+
+    /// Dá tempo para que o que sumiu volte.
+    pub fn await_return(&self) {
+        #[cfg(test)]
+        super::disk::testing::reach(super::disk::testing::Step::Rescan, self.path());
+        thread::sleep(RESCAN_DELAY);
+    }
+
+    /// Algo que a varredura já tinha achado não existe mais.
+    pub fn lose(&self) {
+        self.has_lost.set(true);
     }
 
     /// Subpasta de conteúdo cujos caminhos vêm do cliente (`resources` e
@@ -511,13 +555,14 @@ impl Folder {
     /// Acha as definições de uma pasta, um item por nome, em ordem.
     pub fn definitions(&self, folder: &str) -> Result<Vec<(String, Item)>, DiskError> {
         let mut stems: Vec<String> = Vec::new();
-        for name in self.file_names(folder)? {
+        let names = self.file_names(folder)?;
+        for name in &names {
             let stem = [".json", ".yaml", ".yml"]
                 .iter()
                 .find_map(|suffix| name.strip_suffix(suffix));
             if let Some(stem) = stem {
                 stems.push(stem.to_owned());
-            } else if has_uppercase_extension(&name) {
+            } else if has_uppercase_extension(name) {
                 self.warn_uppercase(&format!("{folder}/{name}"));
             }
         }
@@ -527,6 +572,12 @@ impl Folder {
         for stem in stems {
             if let Some(item) = self.definition(&format!("{folder}/{stem}"))? {
                 items.push((stem, item));
+                continue;
+            }
+            // Só com o `.yml`, que não vale, nada sumiu. Os nomes estão em ordem.
+            let is_listed = |it: &str| names.binary_search(&format!("{stem}.{it}")).is_ok();
+            if ["json", "yaml"].into_iter().any(is_listed) {
+                self.lose();
             }
         }
         Ok(items)
@@ -557,7 +608,8 @@ impl Folder {
     }
 
     /// Lê um arquivo de definição como texto. O erro interno é o motivo para o
-    /// item ficar fora do ar, com a versão lida.
+    /// item ficar fora do ar, com a versão lida. [`DiskError::Missing`] se ele sumiu
+    /// depois de achado; ver [`Self::rescan`].
     pub fn read_text(&self, item: &Item) -> Result<TextResult, DiskError> {
         self.read_found(item, self.dir.find_file(&item.file))
     }
@@ -587,11 +639,9 @@ impl Folder {
                 "the file is larger than WLM_CACHE_MAX_FILE".to_owned(),
             ),
             Err(DiskError::Refused(reason)) => invalid(None, reason.to_owned()),
-            // Apagado ou em troca depois de achado: vale a versão anterior até a
-            // próxima leitura, que verá qual dos dois é o caso.
             Err(DiskError::Missing) => {
-                let error = io::Error::new(io::ErrorKind::NotFound, "the file is being replaced");
-                Err(self.failed(&item.file, DiskError::Failed(error)))
+                self.lose();
+                Err(DiskError::Missing)
             }
             Err(error) => Err(self.failed(&item.file, error)),
         }
