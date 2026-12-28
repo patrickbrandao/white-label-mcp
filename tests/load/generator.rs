@@ -3,6 +3,7 @@
 //!
 //! Uso: generator content <pasta>
 //!      generator run <host:porta> <cliente> <fase> <segundos> [taxa]
+//!      generator endurance-...: o teste de resistência, em endurance.rs
 //!
 //! `content` escreve a pasta que o servidor publica: o gerador conhece cada item
 //! e sabe o que esperar da resposta. `run` abre os clientes, mede uma fase e
@@ -25,6 +26,8 @@
 //! Só usa a biblioteca padrão, para não trazer dependências ao projeto. Cada
 //! cliente é uma thread com sockets bloqueantes, e toda resposta é comparada,
 //! byte a byte, com a primeira do mesmo item, que tem o conteúdo conferido.
+
+mod endurance;
 
 use std::{
     env, fs,
@@ -55,6 +58,14 @@ fn main() -> ExitCode {
         ["run", address, client, phase, seconds] => run(address, client, phase, seconds, "0"),
         ["run", address, client, phase, seconds, rate] => {
             run(address, client, phase, seconds, rate)
+        }
+        ["endurance-content", folder] => endurance::write_content(Path::new(folder)),
+        ["endurance-settings"] => {
+            println!("{}", endurance::settings());
+            Ok(())
+        }
+        ["endurance", address, metrics, folder, seconds, injection] => {
+            endurance::run(address, metrics, Path::new(folder), seconds, injection)
         }
         _ => Err("argumentos inválidos; veja o início de generator.rs".into()),
     };
@@ -133,6 +144,40 @@ impl Group {
         self.extension != "png"
     }
 
+    fn write(&self, root: &Path) -> std::io::Result<()> {
+        for index in 0..self.files {
+            let file = format!("resources/{}.{}", self.name(index), self.extension);
+            fs::write(root.join(file), self.content(index))?;
+        }
+        Ok(())
+    }
+
+    /// Uma leitura de cada arquivo.
+    fn requests(&self) -> Category {
+        let requests = (0..self.files).map(|index| {
+            let name = self.name(index);
+            let uri = format!("wlm://resources/{name}.{}", self.extension);
+            let mut markers = vec![format!("\"{uri}\"")];
+            if self.is_text() {
+                markers.push(format!("# Início de {name}"));
+                markers.push(format!("Fim de {name}."));
+            } else {
+                // Os primeiros bytes de um PNG, em Base64.
+                markers.push("\"blob\":\"iVBORw0KGg".into());
+            }
+            Request::new(
+                "resources/read",
+                Some(uri.clone()),
+                format!("\"uri\":\"{uri}\""),
+                markers,
+            )
+        });
+        Category {
+            weight: self.weight,
+            requests: requests.collect(),
+        }
+    }
+
     /// Texto com acentos, aspas e quebras de linha, que o JSON precisa escapar.
     fn content(&self, index: usize) -> Vec<u8> {
         let name = self.name(index);
@@ -185,13 +230,7 @@ fn write_content(root: &Path) -> std::io::Result<()> {
         );
         fs::write(root.join(format!("prompts/estilo-{index:02}.md")), prompt)?;
     }
-    for group in &RESOURCES {
-        for index in 0..group.files {
-            let file = format!("resources/{}.{}", group.name(index), group.extension);
-            fs::write(root.join(file), group.content(index))?;
-        }
-    }
-    Ok(())
+    RESOURCES.iter().try_for_each(|group| group.write(root))
 }
 
 // --- Requisições -----------------------------------------------------------------
@@ -324,30 +363,7 @@ fn content_mix() -> Vec<Category> {
         weight: 20,
         requests: prompts.collect(),
     });
-    for group in &RESOURCES {
-        let requests = (0..group.files).map(|index| {
-            let name = group.name(index);
-            let uri = format!("wlm://resources/{name}.{}", group.extension);
-            let mut markers = vec![format!("\"{uri}\"")];
-            if group.is_text() {
-                markers.push(format!("# Início de {name}"));
-                markers.push(format!("Fim de {name}."));
-            } else {
-                // Os primeiros bytes de um PNG, em Base64.
-                markers.push("\"blob\":\"iVBORw0KGg".into());
-            }
-            Request::new(
-                "resources/read",
-                Some(uri.clone()),
-                format!("\"uri\":\"{uri}\""),
-                markers,
-            )
-        });
-        mix.push(Category {
-            weight: group.weight,
-            requests: requests.collect(),
-        });
-    }
+    mix.extend(RESOURCES.iter().map(Group::requests));
     mix
 }
 
@@ -755,14 +771,23 @@ impl Client {
 
     /// Envia a requisição e confere a resposta. Devolve o `Mcp-Session-Id`.
     fn call(&mut self, request: &Request) -> Result<Option<String>> {
+        let id = self.send(request.method, request.name.as_deref(), &request.params)?;
+        let head = self
+            .receive(200)
+            .map_err(|e| format!("{}: {e}", request.label()))?;
+        request.check(id, &self.body)?;
+        Ok(head.session)
+    }
+
+    /// Envia uma requisição e devolve o `id` dela.
+    fn send(&mut self, method: &str, name: Option<&str>, params: &str) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
-        let (method, params) = (request.method, &request.params);
         let mut headers = String::new();
         let mut meta = String::new();
         if self.kind == Kind::Stateless {
             headers = format!("Mcp-Method: {method}\r\n");
-            if let Some(name) = &request.name {
+            if let Some(name) = name {
                 headers += &format!("Mcp-Name: {name}\r\n");
             }
             let comma = if params.is_empty() { "" } else { "," };
@@ -776,29 +801,24 @@ impl Client {
             ),
             &headers,
         )?;
-        let session = match &mut self.events {
-            Some(events) if self.kind == Kind::HttpSse => {
-                let head = self.posts.response(&mut self.body)?;
-                if head.status != 202 {
-                    return Err(format!("{}: resposta {}", request.label(), head.status));
-                }
-                loop {
-                    events.event(&mut self.body)?;
-                    // Um aviso não tem `id`.
-                    if !self.body.starts_with(br#"{"jsonrpc":"2.0","method":"#) {
-                        break;
-                    }
-                }
-                None
+        Ok(id)
+    }
+
+    /// Lê a resposta para `body`, com o código HTTP esperado. No HTTP+SSE ela vem
+    /// pelo canal, e o POST responde sempre 202.
+    fn receive(&mut self, status: u16) -> Result<Head> {
+        if self.kind != Kind::HttpSse {
+            return self.expect(status);
+        }
+        let head = self.expect(202)?;
+        let events = self.events.as_mut().ok_or("cliente sem canal")?;
+        loop {
+            events.event(&mut self.body)?;
+            // Um aviso não tem `id`.
+            if !self.body.starts_with(br#"{"jsonrpc":"2.0","method":"#) {
+                return Ok(head);
             }
-            _ => {
-                self.expect(200)
-                    .map_err(|e| format!("{}: {e}", request.label()))?
-                    .session
-            }
-        };
-        request.check(id, &self.body)?;
-        Ok(session)
+        }
     }
 
     fn close(mut self) -> Result<()> {

@@ -4,6 +4,11 @@
 #
 # Uso: tests/load/run.sh [--image <imagem>] [stateless|session|http-sse]...
 #      tests/load/run.sh --self-test
+#      tests/load/run.sh --endurance [duração, como 60s, 10m ou 1h] [--image <imagem>]
+#      tests/load/run.sh --endurance --self-test
+#
+# `--endurance` é o teste de resistência, de 1 hora sem outra duração; ver
+# endurance.sh. O resto deste texto é sobre o teste de carga.
 #
 # Sem tipo de cliente, mede os três, cada um em um container novo. `--image` usa
 # uma imagem pronta, em vez de construir a do código atual. `--self-test` leva
@@ -63,11 +68,14 @@ die() {
 usage() {
   echo "uso: tests/load/run.sh [--image <imagem>] [stateless|session|http-sse]..." >&2
   echo "     tests/load/run.sh --self-test" >&2
+  echo "     tests/load/run.sh --endurance [60s|10m|1h] [--image <imagem>]" >&2
+  echo "     tests/load/run.sh --endurance --self-test" >&2
   exit 2
 }
 
 IMAGE=""
 SELF_TEST=""
+ENDURANCE=""  # segundos do teste de resistência
 CLIENTS=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -77,11 +85,25 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --self-test) SELF_TEST=yes ;;
+    --endurance)
+      ENDURANCE=3600
+      if [[ "${2:-}" =~ ^([1-9][0-9]{0,5})([smh])$ ]]; then
+        ENDURANCE=${BASH_REMATCH[1]}
+        case "${BASH_REMATCH[2]}" in m) ENDURANCE=$((ENDURANCE * 60)) ;; h) ENDURANCE=$((ENDURANCE * 3600)) ;; esac
+        shift
+      fi
+      [ "$ENDURANCE" -ge 60 ] || usage
+      ;;
     stateless | session | http-sse) CLIENTS="$CLIENTS $1" ;;
     *) usage ;;
   esac
   shift
 done
+# A resistência usa sempre os três tipos.
+if [ -n "$ENDURANCE" ]; then
+  [ -z "$CLIENTS" ] || usage
+  OUTPUT=target/endurance
+fi
 [ -n "$CLIENTS" ] || CLIENTS=$ALL_CLIENTS
 
 for tool in docker jq; do
@@ -109,6 +131,7 @@ cleanup() {
   kill $(jobs -pr) 2>/dev/null
   docker rm --force "$GENERATOR" >/dev/null 2>&1
   [ ! -f "$WORK/override.yml" ] || compose down --volumes --timeout 5 >/dev/null 2>&1
+  docker volume rm "$ID-data" >/dev/null 2>&1
   if [ "${#OWN_IMAGES[@]}" -gt 0 ]; then docker image rm "${OWN_IMAGES[@]}" >/dev/null 2>&1; fi
   rm -rf "$WORK"
   exit "$status"
@@ -151,10 +174,12 @@ if [ -z "$IMAGE" ]; then
   IMAGE="$ID:minimal"
 fi
 
-mkdir "$WORK/data"
-VOLUME=(--user "$(id -u):$(id -g)" --volume "$WORK/data:/data")
-generator content /data
-VOLUME=()
+if [ -z "$ENDURANCE" ]; then
+  mkdir "$WORK/data"
+  VOLUME=(--user "$(id -u):$(id -g)" --volume "$WORK/data:/data")
+  generator content /data
+  VOLUME=()
+fi
 NETWORK="${ID}_default"
 
 # O swap igual à memória proíbe o uso dele. Sem reinício, uma queda aparece.
@@ -167,6 +192,14 @@ services:
     restart: "no"
     ports: !reset []
     memswap_limit: \${WLM_MEMORY}
+END
+[ -z "$ENDURANCE" ] || cat >>"$WORK/override.yml" <<END
+    volumes:
+      - content:/data:ro
+volumes:
+  content:
+    external: true
+    name: $ID-data
 END
 
 rm -rf "$OUTPUT"
@@ -201,6 +234,21 @@ phase() {
   fi
 }
 
+start_server() {
+  if ! compose up --detach --wait --wait-timeout 60 >"$WORK/up.log" 2>&1; then
+    cat "$WORK/up.log" >&2
+    die "o servidor não iniciou"
+  fi
+}
+
+# Situação do container do servidor, em JSON.
+state_of_server() {
+  docker inspect "$SERVER" --format '{"running":{{.State.Running}},"oom_killed":{{.State.OOMKilled}},"exit_code":{{.State.ExitCode}},"restarts":{{.RestartCount}},"memory_limit":{{.HostConfig.Memory}},"swap_limit":{{.HostConfig.MemorySwap}},"cpus":{{.HostConfig.NanoCpus}}}'
+}
+
+machine() { docker info --format '{{.NCPU}} CPUs, {{.Architecture}}, Linux {{.KernelVersion}}'; }
+commit() { git rev-parse HEAD 2>/dev/null || true; }
+
 DISTURBANCE=""  # função que atrapalha a fase `fixed`, no --self-test
 
 # measure <cliente>: mede em um container novo. O resultado fica em
@@ -209,10 +257,7 @@ measure() {
   local client=$1 before after_fixed after_max after_tools
   printf 'WLM_DATA_DIR=%s\nWLM_MEMORY=%s\nWLM_CPUS=1\n' "$WORK/data" "$MEMORY" >"$WORK/test.env"
   [ -z "$DISTURBANCE" ] || echo "WLM_REFRESH_INTERVAL=1s" >>"$WORK/test.env"
-  if ! compose up --detach --wait --wait-timeout 60 >"$WORK/up.log" 2>&1; then
-    cat "$WORK/up.log" >&2
-    die "o servidor não iniciou"
-  fi
+  start_server
   before=$(usage_of_server)
   [ "$(jq '.peak != null' <<<"$before")" = true ] || die "o kernel não informa memory.peak (cgroup v2, Linux 5.19)"
 
@@ -224,7 +269,7 @@ measure() {
   phase tools "$client" "$TOOLS_SECONDS" "$TOOLS_RATE" >"$WORK/tools.json"
   after_tools=$(usage_of_server)
 
-  docker inspect "$SERVER" --format '{"running":{{.State.Running}},"oom_killed":{{.State.OOMKilled}},"exit_code":{{.State.ExitCode}},"restarts":{{.RestartCount}},"memory_limit":{{.HostConfig.Memory}},"swap_limit":{{.HostConfig.MemorySwap}},"cpus":{{.HostConfig.NanoCpus}}}' >"$WORK/container.json"
+  state_of_server >"$WORK/container.json"
   { docker logs "$SERVER" 2>&1 | grep -vE '"event":"(request|tool)"' | tail -n 200; } >"$OUTPUT/$client.log" || true
   compose down --volumes --timeout 15 >/dev/null 2>&1
 
@@ -304,6 +349,19 @@ assess() {
   done
 }
 
+# --- Resistência ---------------------------------------------------------------------
+
+if [ -n "$ENDURANCE" ]; then
+  # shellcheck source=tests/load/endurance.sh
+  . "$HERE/endurance.sh"
+  if [ -n "$SELF_TEST" ]; then
+    test_endurance
+  else
+    run_endurance "$ENDURANCE"
+  fi
+  exit
+fi
+
 # --- Autoteste -----------------------------------------------------------------------
 
 remove_a_resource() { rm "$WORK/data/resources/nota-00.md"; }
@@ -346,8 +404,7 @@ for client in $CLIENTS; do
 done
 
 jq -s --arg result "$RESULT" --argjson rate "$MIN_RATE" --argjson p95 "$MAX_P95_MS" \
-  --arg machine "$(docker info --format '{{.NCPU}} CPUs, {{.Architecture}}, Linux {{.KernelVersion}}')" \
-  --arg commit "$(git rev-parse HEAD 2>/dev/null || true)" '
+  --arg machine "$(machine)" --arg commit "$(commit)" '
   {result: $result, commit: $commit, machine: $machine,
    goals: {requests_per_second_min: $rate, p95_ms_below: $p95, clients: 200, memory: "32 MB", cpus: 1},
    measurements: .}' "$WORK/all.json" >"$OUTPUT/report.json"
