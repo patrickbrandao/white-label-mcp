@@ -60,8 +60,12 @@ RUN touch src/main.rs src/lib.rs \
 # --- Execução -----------------------------------------------------------------
 
 FROM ${ALPINE} AS runtime
+# A imagem base demora a trazer as correções que o repositório do Alpine já tem;
+# por isso o upgrade. Com esta camada em cache, elas só chegam com --no-cache ou
+# uma base nova; o CI constrói sempre sem cache.
 # O tmpfs montado em /run herda a permissão da pasta, que por padrão é só do root.
-RUN apk add --no-cache bash curl jq \
+RUN apk upgrade --no-cache \
+  && apk add --no-cache bash curl jq \
   && addgroup -g 10001 wlm \
   && adduser -D -H -u 10001 -G wlm -s /sbin/nologin wlm \
   && mkdir /data \

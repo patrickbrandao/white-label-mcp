@@ -218,6 +218,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: imagens-*
@@ -237,18 +241,9 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/bin" grype
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      # Mostra tudo o que tem correção e reprova só o que é crítico. Todas as
-      # imagens são lidas, mesmo após uma falha.
-      - name: Procurar falhas críticas com correção
-        run: |
-          status=0
-          for variant in minimal full; do
-            for arch in amd64 arm64; do
-              echo "==> $variant, linux/$arch"
-              grype "docker-archive:$RUNNER_TEMP/images/$variant-$arch.tar" --only-fixed --fail-on critical || status=1
-            done
-          done
-          exit "$status"
+      # O resumo do job mostra as altas; só as críticas reprovam.
+      - name: Procurar falhas com correção disponível
+        run: ./scripts/scan-images.sh "$RUNNER_TEMP/images"
 
   # A carga mede o servidor: nada mais roda na máquina dela.
   load:
