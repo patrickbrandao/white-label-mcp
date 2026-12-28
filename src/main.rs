@@ -759,8 +759,7 @@ mod tests {
         let _open: Vec<_> = (0..METRICS_CONNECTIONS + 8)
             .map(|_| connect(metrics))
             .collect();
-        // Sem enviar nada: a recusa não espera a requisição, e a que chegasse
-        // depois de a conexão fechar trocaria a resposta por um erro.
+        // Sem enviar nada: a recusa não espera a requisição.
         let mut response = String::new();
         connect(metrics).read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");

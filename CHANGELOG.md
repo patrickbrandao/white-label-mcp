@@ -26,6 +26,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Uma sessão com chamada em andamento é a última do cliente a ser encerrada quando falta espaço.
 - Pastas com muitos nomes acentuados são conferidas com uma leitura por checagem, e não uma por arquivo.
 - Com um teto de cache muito pequeno, o modo `watch` não confere mais a pasta sem parar.
+- Uma recusa por excesso de conexões, token, tamanho ou demora chega ao cliente. Antes, ele podia ver só a conexão derrubada.
 - Encerrar uma sessão cancela também os itens de lote que ainda não começaram, e uma sessão não vence no meio de um lote.
 - No HTTP+SSE, a memória reservada para respostas de tools cobre o tamanho real delas.
 - Um número inteiro grande escrito com fração, como `9007199254740991.0`, chega à tool com o valor exato, e zero negativo chega como `0`.
