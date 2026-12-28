@@ -1,0 +1,2 @@
+2025-06-18|||
+[{"jsonrpc":"2.0","id":"list","method":"prompts/list","params":{}},{"jsonrpc":"2.0","method":"notifications/initialized"}]

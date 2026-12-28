@@ -1,0 +1,7 @@
+command: [x, -v, '--a={{a}}-{{b}}', '{{ a }}', '{{list}}', '{{b}}', end]
+params:
+  a: {type: string}
+  b: {type: integer, default: 3}
+  list: {type: array, items: string}
+===
+{}

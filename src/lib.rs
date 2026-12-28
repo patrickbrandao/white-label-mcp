@@ -13,6 +13,13 @@ pub mod protocol;
 pub mod tools;
 pub mod transport;
 
+/// O mesmo arquivo de `tools`, de onde só sai o processo pronto. Existe apenas
+/// nos alvos de `fuzz/`, para conferir os argumentos sem criar processos.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+#[path = "tools/arguments.rs"]
+pub mod fuzzing_arguments;
+
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path};

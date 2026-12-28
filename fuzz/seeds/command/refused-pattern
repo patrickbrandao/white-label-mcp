@@ -1,0 +1,6 @@
+command: [x, '{{a}}', '{{n}}']
+params:
+  a: {type: string, required: true, pattern: '^[a-z-]+$'}
+  n: {type: integer, minimum: 1, maximum: 5}
+===
+{"a":"Secret value here","n":6}

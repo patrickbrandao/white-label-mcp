@@ -1,0 +1,6 @@
+command: [x, '{{i}}', '{{l}}']
+params:
+  i: {type: integer}
+  l: {type: array, items: integer}
+===
+{"i":9007199254740991.0,"l":[8383708557433457.0,-9.223372036854776e+93]}

@@ -1,0 +1,2 @@
+|auto||
+{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"wlm://resources/b%20c.bin","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}

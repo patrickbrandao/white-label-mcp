@@ -1,0 +1,8 @@
+command: [x, '{{i}}', '{{n}}', '{{b}}', '{{l}}']
+params:
+  i: {type: integer, default: 3.0, minimum: -5, maximum: 2000}
+  n: {type: number, default: 1.5}
+  b: {type: boolean}
+  l: {type: array, items: boolean, default: [true, false]}
+===
+{"i":1e3,"n":-1E5,"b":true}

@@ -1,0 +1,4 @@
+resources.yaml
+resources:
+  a.txt: {title: A, description: "Sobre A", mimeType: text/x-a}
+  b/c: {title: C}

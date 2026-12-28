@@ -412,7 +412,8 @@ run_tests() {
 LOAD_GENERATOR=tests/load/generator.rs
 
 step_format() {
-  cargo fmt --all --check && rustfmt --edition 2024 --check "$LOAD_GENERATOR"
+  cargo fmt --all --check && rustfmt --edition 2024 --check "$LOAD_GENERATOR" &&
+    cargo fmt --manifest-path fuzz/Cargo.toml --check
 }
 
 step_lint() {

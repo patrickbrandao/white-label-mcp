@@ -1,0 +1,7 @@
+command: [x, '{{a}}-{{b}}', '{{a}}{{c}}', '{{a}}{{b}}']
+params:
+  a: {type: string, default: ''}
+  b: {type: string, default: '', allowLeadingDash: true}
+  c: {type: integer, default: -5}
+===
+{"a":"x","b":"-n"}

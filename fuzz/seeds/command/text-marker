@@ -1,0 +1,4 @@
+command: [x, '{{a}}']
+params: {a: {type: string, required: true}}
+===
+{"a": "\u00e9 {{a}} \ud83e\udd80"}

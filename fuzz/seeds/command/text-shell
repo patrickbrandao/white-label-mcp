@@ -1,0 +1,4 @@
+command: [x, '{{a}}']
+params: {a: {type: string, required: true}}
+===
+{"a": "; $(id) `id` ${HOME} | & < > * ? ~"}

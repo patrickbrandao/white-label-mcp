@@ -1,0 +1,9 @@
+prompt.md
+---
+description: Greets
+arguments:
+  - name: who
+    required: true
+  - {name: extra}
+---
+Hello, {{who}}!{{extra}} {{ who }}

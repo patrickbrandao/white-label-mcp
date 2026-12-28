@@ -1,0 +1,17 @@
+description: Testa a resposta de um host
+command: ["ping", "-c", "{{count}}", "{{host}}"]
+params:
+  host:
+    type: string
+    description: Nome ou IP
+    required: true
+    pattern: "^[A-Za-z0-9.:-]+$"
+  count:
+    type: integer
+    default: 3
+    minimum: 1
+    maximum: 10
+env: none
+timeout: 30s
+===
+{"host":"example.com","count":5}

@@ -1,0 +1,10 @@
+server.yaml
+name: suporte-acme
+title: Suporte da Acme
+version: 1.2.0
+token:
+  env: TOKEN
+limits:
+  toolTimeout: 30s
+  toolMaxOutput: 128KiB
+skillTools: true

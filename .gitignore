@@ -10,3 +10,6 @@
 *.log
 .DS_Store
 *.profraw
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/

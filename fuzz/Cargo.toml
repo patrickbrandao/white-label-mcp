@@ -1,0 +1,63 @@
+# Alvos de fuzzing (specs/010, RF-22 e RF-23). Rode com `scripts/fuzz.sh`.
+#
+# É um projeto à parte: nada daqui entra no Cargo.lock nem no binário do produto.
+# O Cargo.lock desta pasta começou como cópia do principal; ao atualizar
+# dependências lá, copie-o de novo e rode o script, que acrescenta o que falta.
+[package]
+name = "white-label-mcp-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+libfuzzer-sys = "0.4.13"
+serde = "1.0.230"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+white-label-mcp = { path = "..", features = ["fuzzing"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+# Como o binário publicado, mas com as conferências que ele não faz: estouro de
+# inteiro e `debug_assert` também são falhas aqui.
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "jsonrpc"
+path = "targets/jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "definitions"
+path = "targets/definitions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_ip"
+path = "targets/client_ip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "command"
+path = "targets/command.rs"
+test = false
+doc = false
+bench = false

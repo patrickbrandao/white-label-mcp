@@ -1,0 +1,8 @@
+tools.yaml
+tools:
+  - name: a
+    command: [x]
+  - name: b
+    command: ["y", "{{ a }}"]
+  - name: a
+    command: [z]

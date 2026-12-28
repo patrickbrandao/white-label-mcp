@@ -150,14 +150,21 @@ jobs:
       - name: Verificação
         run: ./scripts/verify.sh full --only conformance,dependencies
 
+      # Aqui porque este é o job com mais folga. São 30 s por alvo, em paralelo; os
+      # 10 minutos de specs/010, RF-23, rodam antes de cada versão principal.
+      - name: Entrada aleatória
+        run: ./scripts/fuzz.sh 30
+
       # O log do servidor não tem parâmetros, saídas nem tokens (specs/010,
-      # RF-15), e o conteúdo é o de exemplo.
+      # RF-15), e o conteúdo é o de exemplo. As entradas do fuzzing são inventadas.
       - name: Guardar o relatório da falha
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conformidade-${{ github.run_attempt }}
-          path: target/conformance
+          path: |
+            target/conformance
+            fuzz/artifacts
           if-no-files-found: ignore
           retention-days: 7
 

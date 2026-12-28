@@ -1,0 +1,6 @@
+tool.yaml
+command: [./x, "{{list}}", "--a={{b}}"]
+params:
+  list: {type: array, items: string, allowLeadingDash: true, default: [-a, b]}
+  b: {type: number, default: 1.5}
+env: [API_URL]

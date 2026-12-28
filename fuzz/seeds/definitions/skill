@@ -1,0 +1,7 @@
+skill.md
+---
+name: s
+description: Reviews code
+metadata: {a: [1, true, 2.5]}
+---
+Do it.

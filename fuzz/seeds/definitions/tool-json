@@ -1,0 +1,2 @@
+tool.json
+{"command":["echo","{{a}}"],"params":{"a":{"type":"boolean","default":true}},"env":"all"}
