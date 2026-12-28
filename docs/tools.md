@@ -291,4 +291,15 @@ A tool roda com o mesmo usuário do servidor. Ela lê tudo o que ele lê, inclus
 - Um processo em segundo plano (`cmd &`) que mantém a saída aberta prende a chamada até terminar ou o tempo vencer. Se ele só serve durante a tool, use `cmd >/dev/null 2>&1 &`.
 - Clientes atrás do mesmo endereço público (NAT) dividem os limites por IP. Se chamadas legítimas esperam na fila, aumente `WLM_TOOL_MAX_PER_IP`, até o valor de `WLM_TOOL_MAX_TOTAL`. Se o endereço for o do proxy ou o do gateway, corrija antes o [IP do cliente](acesso.md#ip-do-cliente).
 
+Clientes antigos, por HTTP+SSE, têm ainda um limite de tools ao mesmo tempo, porque o servidor reserva memória para cada resposta:
+
+| Saída máxima | Por conexão | No container |
+|---|---|---|
+| 128 KiB | 8 | 22 |
+| 256 KiB | 4 | 12 |
+| 512 KiB | 2 | 6 |
+| 1 MiB ou mais | 1 | 2 |
+
+Uma chamada que não consegue espaço em 35 s recebe o erro `-32603`. Com saída de 1 MiB ou mais, duas conexões ocupadas bastam para isso. Prefira manter o padrão e gravar resultados grandes em outro lugar.
+
 A memória e os processos das tools contam nos [limites do container](implantacao.md#limites-do-container).
