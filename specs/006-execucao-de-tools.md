@@ -75,6 +75,7 @@ O arquivo central usa uma lista: `tools:` seguido dos mesmos campos, com `name` 
 - Uma tool que apague de propósito a própria marca pode manter um processo por até cerca de 1 s fora dos limites.
 - Depois do limite de saída, o restante é descartado com pausas, para não ocupar a CPU: uma tool que escreve muitos gigabytes pode esgotar o tempo.
 - Uma tool lê tudo o que o usuário do container pode ler, inclusive `server.json`. Um token em `value` fica ao alcance dela; por isso `file` ou `env` são preferíveis.
+- O programa é conferido antes de ser executado pelo caminho; quem altera a pasta montada nesse intervalo muda o que roda. Essa pessoa já pode trocar a declaração da tool.
 - Com `file`, o arquivo do token também é legível pela tool. A forma mais protegida é `env`.
 
 ## Critérios de aceite

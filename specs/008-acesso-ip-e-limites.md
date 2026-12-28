@@ -16,6 +16,7 @@ Quem acessa o servidor pode executar as tools. O MVP protege por token opcional 
 - RF-07: a comparação é feita em tempo constante. O token não aparece em logs, métricas nem mensagens de erro.
 - RF-08: token em `value` gera aviso no log, sem o valor.
 - RF-09: `/healthz` e as métricas não exigem token.
+- RF-21: quando a troca de token ou a remoção dele muda quem pode acessar um servidor, os canais de eventos já abertos com um token que deixou de valer são encerrados no intervalo de atualização seguinte. Cada requisição já confere o token de novo.
 
 | Token global | Token do servidor | Aceita |
 |---|---|---|

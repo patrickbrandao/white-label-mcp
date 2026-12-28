@@ -62,7 +62,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 ## CI
 - GitHub Actions. A verificação completa roda a cada push no `main` e em cada tag de versão; a publicação depende dela.
 - Vulnerabilidade conhecida em dependência ou licença incompatível com Apache 2.0 reprova.
-- Falha crítica com correção disponível na imagem impede a release. Uma busca sem resultado legível também reprova. As falhas altas com correção aparecem no resumo do CI. A busca roda também a cada push no `main`, e a base do Alpine é atualizada antes de cada versão.
+- Falha crítica com correção disponível na imagem impede a release. Uma busca sem resultado legível também reprova. As falhas altas com correção aparecem no resumo do CI. Uma execução semanal agendada repete a busca nas imagens e nas dependências, para achar falhas novas sem depender de commits. A busca roda também a cada push no `main`, e a base do Alpine é atualizada antes de cada versão.
 
 ## Logs
 - RF-13: uma linha JSON por evento, na saída padrão, com `ts`, `level`, `event` e `server`. Em eventos do processo, `server` é `null`.
