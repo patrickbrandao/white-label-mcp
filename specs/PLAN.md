@@ -42,7 +42,7 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - [x] Conformidade aprovada em todos os cenários aplicáveis.
 
 ## Fase 4 — Versão 0.1.0
-- **Objetivo:** primeira versão pública, para uso inicial.
+- **Objetivo:** primeira versão pública, para uso inicial. A tag `v0.1.0` não gerou imagens, por falha na publicação; a versão que cumpre a fase é a 0.1.1.
 - **Specs:** 000, 009, 010.
 - **Depende de:** fase 3.
 - **Frentes em paralelo:**

@@ -4,8 +4,8 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 
 ## [Não lançado]
 
-## [0.1.0] - 2026-12-27
-Primeira versão pública, para uso inicial.
+## [0.1.1] - 2026-12-27
+Primeira versão com imagens publicadas, para uso inicial.
 
 ### Adicionado
 - Servidor MCP que publica o conteúdo de uma pasta: tools, prompts, resources, skills e instruções. Um servidor por container ou vários, um por subpasta.
@@ -22,3 +22,6 @@ Primeira versão pública, para uso inicial.
 - A extensão de skills do MCP ainda é experimental e pode mudar.
 - Clientes atrás do mesmo NAT dividem os limites por cliente.
 - Uma tool lê as pastas de todos os servidores do mesmo container. Para isolar clientes, use um container para cada um.
+
+## [0.1.0] - 2026-12-27
+Versão sem imagens: a publicação falhou depois da verificação. O conteúdo saiu na 0.1.1.

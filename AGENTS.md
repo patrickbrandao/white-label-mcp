@@ -29,6 +29,7 @@ Consulte `specs/decisions/`, começando por `HISTORY.md`. Não reabra uma decis�
 - Preparar o shell: `. scripts/env.sh` (Rust e credenciais do Docker no PATH)
 - Copiar uma versão do GHCR para o Docker Hub: `./scripts/publish-hub.sh <tag>`
 - Conferir a versão, listar as tags ou extrair as notas: `./scripts/release.sh`
+- Ensaiar a publicação em um registro local: `./scripts/rehearse-release.sh <pasta>`
 - Testar uma versão publicada nos dois registros: `./scripts/check-release.sh <versão>`
 
 A partir da fase 1 do plano:

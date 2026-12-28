@@ -1,6 +1,6 @@
 [package]
 name = "white-label-mcp"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.101"
 description = "Servidor MCP em container que publica, via HTTP, o conteúdo de uma pasta montada"
