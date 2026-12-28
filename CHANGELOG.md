@@ -14,7 +14,11 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - `WLM_CACHE_MAX_BYTES` menor que 512 KiB funciona sem ajustar também `WLM_CACHE_MAX_FILE`.
 - `TRUSTED_PROXIES` recusa faixas IPv4 escritas em IPv6 com prefixo menor que 96, que cobririam endereços demais.
 
+### Corrigido
+- Um número inteiro grande escrito com fração, como `9007199254740991.0`, chega à tool com o valor exato.
+
 ### Adicionado
+- Testes com entradas aleatórias (fuzzing) para mensagens, definições, cabeçalhos de IP e comandos.
 - Busca semanal de vulnerabilidades nas imagens publicadas e nas dependências.
 
 ## [0.1.1] - 2026-12-27

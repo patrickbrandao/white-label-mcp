@@ -28,7 +28,7 @@ Todos os itens são opcionais.
 - RF-02: a extensão YAML aceita é `.yaml`. Um arquivo `.yml`, ou com a extensão em maiúsculas (`.YAML`, `.JSON`), é ignorado, com aviso.
 - RF-03: arquivos e pastas iniciados por ponto são ignorados.
 - RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. A RF-03 vale para o nome publicado, não para o destino do link: volumes do Kubernetes publicam arquivos por links para uma pasta iniciada por ponto. Um link cujo destino não existe é um arquivo inválido, com erro no log, e não um arquivo ausente: um `server.yaml` nessa situação não abre o acesso, e um `.json` não deixa valer o `.yaml` ao lado.
-- RF-18: em arquivos de definição, campo desconhecido e chave repetida são erro. Em `server.json/yaml`, o erro traz a posição e os campos aceitos, mas não o nome recebido, porque ali pode estar um token digitado no lugar errado. O limite é de 64 níveis e 100 mil elementos, contados do mesmo modo em JSON e YAML. O cabeçalho de uma skill aceita campos adicionais.
+- RF-18: em arquivos de definição, campo desconhecido e chave repetida são erro. Em `server.json/yaml`, o erro traz a posição e os campos aceitos, mas não o nome recebido, porque ali pode estar um token digitado no lugar errado. O limite é de 64 níveis e 100 mil elementos, contados do mesmo modo em JSON e YAML. Em YAML, uma chave tem até 1.024 caracteres, regra do próprio formato. O cabeçalho de uma skill aceita campos adicionais.
 
 ### Modo de operação
 - RF-05: com `WLM_MODE=single`, a raiz é um servidor MCP em `/mcp`.

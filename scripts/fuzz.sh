@@ -42,6 +42,7 @@ RUSTFLAGS="$FLAGS" cargo build --release --bins --target "$HOST" \
 
 WORK=$(mktemp -d)
 PIDS=()
+# shellcheck disable=SC2329  # chamada pelo trap
 cleanup() {
   [ "${#PIDS[@]}" -eq 0 ] || kill "${PIDS[@]}" 2>/dev/null || true
   wait

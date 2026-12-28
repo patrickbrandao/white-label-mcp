@@ -36,6 +36,7 @@ A partir da fase 1 do plano:
 - Compilar: `cargo build`
 - Verificação rápida: `./scripts/verify.sh quick`
 - Verificação completa: `./scripts/verify.sh full`
+- Entradas aleatórias, 10 minutos por alvo: `./scripts/fuzz.sh 600`
 
 ## Estrutura
 - `specs/`: especificações; `specs/decisions/`: decisões

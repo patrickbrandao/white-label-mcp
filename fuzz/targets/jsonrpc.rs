@@ -187,7 +187,7 @@ fn check_request(request: Request, text: &str, id: Id) {
             assert_eq!(method, "subscriptions/listen");
             let mut feed = listen.open(|interest| {
                 assert!(interest.uris.len() <= Interest::MAX_URIS);
-                SERVER.subscribe(interest)
+                SERVER.subscribe_with(interest, white_label_mcp::content::grant::Grant::always())
             });
             let mut first = Vec::new();
             while let Some((part, _)) = feed.confirmation() {
