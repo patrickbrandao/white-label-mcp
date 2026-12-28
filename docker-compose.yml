@@ -1,4 +1,4 @@
-# Exemplo de referência. A imagem ainda não foi publicada; ver specs/PLAN.md.
+# Exemplo de referência. Guia de implantação: docs/implantacao.md.
 services:
   white-label-mcp:
     image: ${WLM_IMAGE:-ghcr.io/patrickbrandao/white-label-mcp:latest}

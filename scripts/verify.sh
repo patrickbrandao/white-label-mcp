@@ -240,6 +240,10 @@ select_changes() {
         # Código de apoio ou conteúdo de exemplo, comum a vários testes.
         for target in $(integration_targets); do TARGETS="$TARGETS$target "; done
         ;;
+      README.md | docs/* | .env.example | docker-compose.yml)
+        # tests/docs.rs confere links, variáveis e padrões entre eles.
+        TARGETS="${TARGETS}docs "
+        ;;
       tests/*.rs)
         [ -f "$file" ] && TARGETS="$TARGETS$(basename "$file" .rs) "
         ;;
