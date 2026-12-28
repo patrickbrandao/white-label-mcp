@@ -27,4 +27,6 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - README com roteiro até a primeira tool e guias de uso em `docs/`.
 - Publicação automática no GHCR por tag de versão, com cópia conferida para o Docker Hub.
 - Teste de carga da imagem mínima, com 200 clientes, 1 núcleo e 32 MB, também no CI.
+- Limite de memória do compose sem swap extra.
+- Busca de vulnerabilidades nas imagens, com as correções do Alpine aplicadas na construção.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
