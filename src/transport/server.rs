@@ -24,7 +24,7 @@ use axum::{
 };
 use hyper::{
     body::{Body, Frame, Incoming, SizeHint},
-    rt::{Read, ReadBuf, ReadBufCursor, Write},
+    rt::{Read, ReadBufCursor, Write},
     server::conn::http1,
     service::{Service, service_fn},
 };
@@ -53,10 +53,11 @@ const LOOPBACK_RESERVE: usize = 8;
 /// Recusas por teto atingido que esperam o cliente fechar, ao mesmo tempo. As
 /// demais fecham na hora.
 const LINGERING_MAX: usize = 16;
-/// Espera para o cliente receber uma recusa e fechar.
+/// Espera para o cliente receber o fim da conexão e fechar o lado dele.
 const LINGER_TIME: Duration = Duration::from_secs(1);
-/// Bytes descartados nessa espera. Cabe a maior requisição aceita.
-const LINGER_BYTES: usize = 1024 * 1024 + HEAD_MAX;
+/// Bytes descartados nessa espera. Cabe a maior requisição aceita, de 1 MiB, e
+/// uma recusada por passar um pouco disso.
+const LINGER_BYTES: usize = 2 * 1024 * 1024;
 /// Memória do sistema para o que chega a uma recusa, que o Linux dobra. Sem o
 /// valor fixo, ela cresceria até megabytes.
 const LINGER_BUFFER: usize = 64 * 1024;
@@ -311,6 +312,7 @@ async fn handle(
     let io = MonitoredIo {
         io: TokioIo::new(stream),
         activity: activity.clone(),
+        left: LINGER_BYTES,
     };
     let mut connection = pin!(
         http1::Builder::new()
@@ -339,7 +341,8 @@ async fn handle(
         let limit = match current {
             Waiting::Service => return Poll::Pending,
             // Sem os cabeçalhos completos, não há requisição a esperar.
-            Waiting::Head { .. } if stopping => return Poll::Ready(()),
+            Waiting::Head { .. } | Waiting::Close if stopping => return Poll::Ready(()),
+            Waiting::Close => LINGER_TIME,
             Waiting::Head { .. } => limits.head_timeout,
             Waiting::Write { .. } => limits.write_timeout,
         };
@@ -363,6 +366,8 @@ enum Waiting {
     Head { requests: u32 },
     /// Pelo cliente, que não lê o que já foi enviado.
     Write { writes: u32 },
+    /// Pelo cliente, que ainda não fechou o lado dele.
+    Close,
 }
 
 /// O que acontece em uma conexão. Só a tarefa dela lê e escreve; os atômicos
@@ -373,11 +378,14 @@ struct Activity {
     requests: AtomicU32,
     write_blocked: AtomicBool,
     writes: AtomicU32,
+    closing: AtomicBool,
 }
 
 impl Activity {
     fn waiting(&self) -> Waiting {
-        if self.write_blocked.load(Relaxed) {
+        if self.closing.load(Relaxed) {
+            Waiting::Close
+        } else if self.write_blocked.load(Relaxed) {
             Waiting::Write {
                 writes: self.writes.load(Relaxed),
             }
@@ -443,10 +451,12 @@ impl Body for TrackedBody {
     }
 }
 
-/// Socket que anota o andamento das escritas.
+/// Socket que anota o andamento das escritas e do fechamento.
 struct MonitoredIo {
     io: TokioIo<TcpStream>,
     activity: Arc<Activity>,
+    /// Bytes que ainda pode descartar ao fechar.
+    left: usize,
 }
 
 impl Read for MonitoredIo {
@@ -487,14 +497,14 @@ impl Write for MonitoredIo {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = Pin::new(&mut self.io).poll_shutdown(cx);
-        if let Poll::Ready(Ok(())) = result {
-            // Pelo mesmo motivo de `refuse`: sem isto, um 431 poderia se perder.
-            let mut discarded = [MaybeUninit::uninit(); 4096];
-            let mut buffer = ReadBuf::uninit(&mut discarded);
-            let _ = Pin::new(&mut self.io).poll_read(cx, buffer.unfilled());
+        if !self.activity.closing.load(Relaxed) {
+            ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
+            self.activity.closing.store(true, Relaxed);
         }
-        result
+        // Pelo mesmo motivo de `refuse`: o resto de uma requisição recusada pela
+        // metade, como a do 401 ou do 413, esconderia a resposta.
+        let Self { io, left, .. } = &mut *self;
+        poll_discard(io.inner_mut(), cx, left).map(Ok)
     }
 }
 
@@ -646,6 +656,51 @@ mod tests {
             let answer = read_to_close(&mut stream).await;
             assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn early_answer_reaches_a_client_still_sending() {
+        // Responde sem ler o corpo e fecha, como nas recusas 401, 408 e 413.
+        let refusal = ([("connection", "close")], "refused\n");
+        let app = Router::new().route("/", post(move || async move { refusal }));
+        let (address, trigger, server) = start(app, Limits::default()).await;
+        let body = format!("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {HEAD_MAX}\r\n\r\n");
+        // O segundo, para o 431.
+        for (first, status) in [(body, "200"), (head_of(HEAD_MAX + 1), "431")] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(first.as_bytes()).await.unwrap();
+            for _ in 0..2 {
+                sleep(Duration::from_millis(20)).await;
+                stream.write_all(&[b'a'; HEAD_MAX / 2]).await.unwrap();
+            }
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+        }
+
+        // Quem não fecha perde a conexão no prazo, ou já no encerramento.
+        for stops in [false, true] {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(b"X\r\n\r\n").await.unwrap();
+            assert!(
+                read_to_close(&mut stream)
+                    .await
+                    .starts_with("HTTP/1.1 400 ")
+            );
+            let started = Instant::now();
+            if stops {
+                trigger.start();
+            }
+            while stream.write_all(b"a").await.is_ok() {
+                assert!(started.elapsed() < LIMIT, "a conexão continuou aberta");
+                sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(started.elapsed() < LINGER_TIME / 2, stops);
+        }
+        assert_eq!(server.await.unwrap(), 0);
     }
 
     #[tokio::test]

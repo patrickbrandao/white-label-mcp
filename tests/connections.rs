@@ -81,8 +81,9 @@ async fn connections_stay_below_the_open_files_limit() {
     let mut open: Vec<_> = (0..20).map(|_| connect(server.address)).collect();
     assert!(is_healthy(server.address));
 
-    // Além da reserva de loopback, 503, sem um aviso para cada recusa.
-    open.extend((0..4).map(|_| connect(server.address)));
+    // Além da reserva de loopback, 503, sem um aviso para cada recusa. As
+    // primeiras 16 esperam o cliente fechar e também cabem no limite.
+    open.extend((0..4 + 16).map(|_| connect(server.address)));
     for _ in 0..100 {
         assert_eq!(status(&mut connect(server.address)), "HTTP/1.1 503");
     }
