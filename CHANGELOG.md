@@ -22,7 +22,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Um número inteiro grande escrito com fração, como `9007199254740991.0`, chega à tool com o valor exato, e zero negativo chega como `0`.
 - Uma skill aceita até 512 arquivos e, à parte, até 512 subpastas.
 - Links absolutos funcionam quando `WLM_ROOT` é, ele mesmo, um link.
-- Um prompt nunca lido que quebra sai da lista, e um erro que volta depois de corrigido aparece de novo no log.
+- Um prompt ou resource nunca lido que quebra, ou sem permissão de leitura, sai da lista, com o motivo no log, e um erro que volta depois de corrigido aparece de novo no log.
 - Uma pasta sem permissão de observação passa a ser conferida por intervalo, com aviso, em vez de cinco vezes por segundo.
 
 ### Adicionado
