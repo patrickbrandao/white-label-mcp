@@ -3,30 +3,22 @@
 Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versões [SemVer](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
+
+## [0.1.0] - 2026-12-27
+Primeira versão pública, para uso inicial.
+
 ### Adicionado
-- Estrutura documental inicial.
-- Especificações 000 a 010, aprovadas, plano em cinco fases e ADRs 0001 a 0016.
-- Execução automática até a 1.0.0 e publicação ensaiada no GHCR e no Docker Hub.
-- Esqueleto do servidor: `/healthz`, log JSON, encerramento limpo e subcomando `healthcheck`.
-- Verificação em dois níveis: `scripts/verify.sh quick` e `full`, com etapas em paralelo.
-- Configuração por variáveis de ambiente, com validação e limites.
-- Base dos testes de integração e execução da suíte oficial de conformidade 0.2.0.
-- Imagem Docker mínima, para amd64 e arm64, com raiz somente leitura e sem privilégios.
-- CI no GitHub Actions com a verificação completa a cada push no `main`.
-- Proteção das conexões: limites de cabeçalho, prazos de leitura e escrita e `WLM_CONNECTION_MAX`.
-- Protocolo MCP nas cinco versões, Streamable HTTP, HTTP+SSE, sessões e avisos de mudança.
-- Leitura da pasta nos modos único e vários, com cache, atualização e liberação por ociosidade.
-- IP real do cliente, `Origin` e token.
-- Log de cada requisição, sem parâmetros, conteúdo nem segredos.
-- Execução de tools em qualquer linguagem, sem shell, com tempo limite, limite de saída e ambiente controlado.
-- Limite de tools simultâneas por cliente e no container, com fila.
-- Métricas Prometheus opcionais, em endereço separado.
-- Imagem completa, com Python e Node.
-- Proteção dos tokens contra leitura pelas tools.
-- Tetos no compose para `/tmp`, `/run`, `/dev/shm` e IPC System V, para uma tool não esgotar a memória.
+- Servidor MCP que publica o conteúdo de uma pasta: tools, prompts, resources, skills e instruções. Um servidor por container ou vários, um por subpasta.
+- Protocolo MCP nas versões 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 e 2024-11-05, por Streamable HTTP e HTTP+SSE.
+- Tools em qualquer linguagem, declaradas em YAML ou JSON e executadas sem shell, com limites de tempo, de saída e de execuções simultâneas, e fila por cliente.
+- Cache em memória, com teto, atualização sem reiniciar e liberação por ociosidade.
+- Token por container ou por servidor, protegido contra leitura pelas tools, conferência de `Origin` e IP real do cliente atrás de proxy.
+- Log em JSON, sem tokens, parâmetros nem saídas, e métricas Prometheus opcionais.
+- Imagens mínima e completa (Python e Node), para amd64 e arm64, com raiz somente leitura e sem privilégios.
+- `docker-compose.yml` com limites de CPU, memória, processos e pastas temporárias, sem swap extra.
 - README com roteiro até a primeira tool e guias de uso em `docs/`.
-- Publicação automática no GHCR por tag de versão, com cópia conferida para o Docker Hub.
-- Teste de carga da imagem mínima, com 200 clientes, 1 núcleo e 32 MB, também no CI.
-- Limite de memória do compose sem swap extra.
-- Busca de vulnerabilidades nas imagens, com as correções do Alpine aplicadas na construção.
-- Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
+
+### Limitações conhecidas
+- A extensão de skills do MCP ainda é experimental e pode mudar.
+- Clientes atrás do mesmo NAT dividem os limites por cliente.
+- Uma tool lê as pastas de todos os servidores do mesmo container. Para isolar clientes, use um container para cada um.
