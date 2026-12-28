@@ -25,6 +25,7 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 - RF-09: em `watch`, avisos do sistema operacional (inotify, no Linux) invalidam o item. Se o aviso não estiver disponível no volume, o servidor registra aviso e passa a usar `poll`, no processo inteiro. O mesmo vale para uma pasta que não pode ser observada por falta de permissão. É o caso de volumes de rede, como NFS e SMB. Um `server.*` que não cabe no cache e define o acesso de um canal aberto também é conferido por intervalo.
 - RF-10: em `off`, o conteúdo em cache não é checado; ele só é relido depois de liberado ou ao reiniciar.
 - RF-11: quando uma lista muda, clientes com canal de avisos aberto recebem a notificação correspondente.
+- RF-19: um arquivo que some entre a listagem e a leitura não é uma falha. A varredura é refeita até duas vezes, com 20 ms de espera: o apagado fica fora da lista ou responde como inexistente, e o que voltou é lido. O que demorar mais volta na checagem seguinte. Se a pasta do servidor for removida durante a requisição, as listas vêm vazias. Não vale para `server.json/yaml`, que segue RF-17.
 
 ### Ociosidade
 - RF-12: um servidor MCP sem requisições por `WLM_IDLE_TIMEOUT` tem o cache liberado e para de ser monitorado. A próxima requisição recarrega e retoma o monitoramento.

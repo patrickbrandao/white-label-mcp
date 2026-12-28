@@ -29,6 +29,7 @@ Primeira versão estável. Variáveis, rotas, formato da pasta, eventos do log e
 ### Corrigido
 - Com 32 MB e 200 clientes, o servidor podia ser encerrado por falta de memória quando coincidia com a verificação de saúde do Docker. A RAM dos blocos grandes agora volta ao sistema assim que é liberada, cerca de 5 MB a menos em uso. O preço é cerca de 7% da vazão máxima.
 - A RAM do servidor não salta mais 2 MB de uma vez quando o Linux usa páginas gigantes por conta própria.
+- Apagar ou trocar um arquivo durante a leitura, com o cache vazio, não causa mais erro interno (`-32603`) nem derruba a lista. Uma skill não é mais publicada sem o `SKILL.md`.
 - Depois de um aviso de mudança, a leitura nunca traz a versão antiga. Antes, isso ocorria em cerca de 3% das vezes sob carga.
 - Uma mudança feita logo após abrir um canal de eventos não se perde mais.
 - Uma sessão com chamada em andamento é a última do cliente a ser encerrada quando falta espaço.
