@@ -73,11 +73,11 @@ Pasta inexistente responde 404.
 Roots, sampling, elicitation e logging do protocolo não são implementados. Os três primeiros não têm uso em um servidor de conteúdo; roots, sampling e logging estão obsoletos desde 2026-07-28.
 
 ## Critérios de aceite
-- [ ] A suíte oficial de conformidade passa em 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28, nos cenários aplicáveis listados em [010](010-qualidade-e-observabilidade.md).
-- [ ] Testes próprios cobrem a versão 2025-03-26: lotes, requisição sem cabeçalho de versão, tools, prompts e resources.
-- [ ] Testes próprios cobrem o ciclo HTTP+SSE: conexão, `endpoint`, `initialize`, chamada e encerramento.
-- [ ] Um cliente do SDK oficial lista e chama uma tool.
-- [ ] As rotas do modo vários passam nos mesmos testes do modo único.
+- [x] A suíte oficial de conformidade passa em 2025-03-26, 2025-06-18, 2025-11-25 e 2026-07-28, nos cenários aplicáveis listados em [010](010-qualidade-e-observabilidade.md). Evidência: `tests/conformance/run.sh`, nos dois modos: 1, 10, 12 e 17 cenários, sem reprovação.
+- [x] Testes próprios cobrem a versão 2025-03-26: lotes, requisição sem cabeçalho de versão, tools, prompts e resources. Evidência: `tests/mcp_batches.rs`, `batch_calls_tools_in_order` e `tests/mcp_content.rs`.
+- [x] Testes próprios cobrem o ciclo HTTP+SSE: conexão, `endpoint`, `initialize`, chamada e encerramento. Evidência: `tests/mcp_http_sse.rs` e `closing_http_sse_cancels_its_calls`.
+- [x] Um cliente do SDK oficial lista e chama uma tool. Evidência: `sdk_lists_and_calls_tools`.
+- [x] As rotas do modo vários passam nos mesmos testes do modo único. Evidência: macro `mcp_tests!` e suíte de conformidade, nos dois modos.
 
 ## Fora de escopo
 Transporte stdio, WebSocket e retomada de streams com `Last-Event-ID`.

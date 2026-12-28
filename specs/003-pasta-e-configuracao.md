@@ -25,9 +25,9 @@ Todos os itens são opcionais.
 
 ### Formatos
 - RF-01: se existirem as versões JSON e YAML do mesmo arquivo, o servidor emite um aviso e considera apenas o JSON, mesmo que o JSON seja inválido. A regra vale para todo o projeto.
-- RF-02: a extensão YAML aceita é `.yaml`. Um arquivo `.yml` é ignorado, com aviso.
+- RF-02: a extensão YAML aceita é `.yaml`. Um arquivo `.yml`, ou com a extensão em maiúsculas (`.YAML`, `.JSON`), é ignorado, com aviso.
 - RF-03: arquivos e pastas iniciados por ponto são ignorados.
-- RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. A RF-03 vale para o nome publicado, não para o destino do link: volumes do Kubernetes publicam arquivos por links para uma pasta iniciada por ponto.
+- RF-04: links simbólicos só são seguidos quando o destino final está dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. A RF-03 vale para o nome publicado, não para o destino do link: volumes do Kubernetes publicam arquivos por links para uma pasta iniciada por ponto. Um link cujo destino não existe é um arquivo inválido, com erro no log, e não um arquivo ausente: um `server.yaml` nessa situação não abre o acesso, e um `.json` não deixa valer o `.yaml` ao lado.
 - RF-18: em arquivos de definição, campo desconhecido e chave repetida são erro. O limite é de 64 níveis e 100 mil elementos. O cabeçalho de uma skill aceita campos adicionais.
 
 ### Modo de operação
@@ -95,10 +95,10 @@ Mais de uma forma em `token` torna o arquivo inválido, e `file` exige caminho a
 - RF-17: cada origem é escrita como `esquema://host[:porta]`, por exemplo `https://exemplo.com`. `*`, `null` e origem com caminho são inválidos.
 
 ## Critérios de aceite
-- [ ] Teste para cada ramo da autodetecção, incluindo raiz com `tools/` e subpastas com servidores.
-- [ ] JSON inválido ao lado de YAML válido deixa o item fora do ar e registra aviso.
-- [ ] Link simbólico para fora da pasta não é lido.
-- [ ] Cada variável tem teste de valor padrão, válido e inválido.
+- [x] Teste para cada ramo da autodetecção, incluindo raiz com `tools/` e subpastas com servidores. Evidência: `tests/mcp_modes.rs`.
+- [x] JSON inválido ao lado de YAML válido deixa o item fora do ar e registra aviso. Evidência: `json_wins_even_when_broken`.
+- [x] Link simbólico para fora da pasta não é lido. Evidência: `symbolic_links_stay_inside_the_folder` e `links_stay_inside_the_skill`.
+- [x] Cada variável tem teste de valor padrão, válido e inválido. Evidência: `src/config/mod.rs`, 22 de 22 variáveis.
 
 ## Fora de escopo
 Recarregar variáveis de ambiente sem reiniciar.

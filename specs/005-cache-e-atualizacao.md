@@ -33,15 +33,15 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 
 ### Conteúdo inválido
 - RF-15: um item inválido sai do ar sozinho; o erro vai para o log com arquivo e motivo, uma vez por versão do arquivo.
-- RF-16: se havia versão válida em cache, ela continua valendo até a correção do arquivo ou a liberação da RAM.
+- RF-16: se havia versão válida em cache, ela continua valendo até a correção do arquivo ou a liberação da RAM. O mesmo vale para uma pasta de itens que existe mas não pode ser lida: a lista anterior permanece, com um erro no log.
 - RF-17: `server.json/yaml` inválido, sem versão válida em cache, deixa aquele servidor MCP indisponível, com 503. Ele define o acesso, e ignorá-lo poderia abrir um servidor protegido. A ausência anterior do arquivo não conta como versão válida. Se o arquivo de um servidor com token sumir, a ausência precisa durar 5 s antes de o acesso abrir, porque editores e o Git apagam e recriam arquivos; até lá vale a versão anterior ou, se ela já saiu do cache, a resposta é 503. O servidor guarda na RAM, fora do teto, que aquele servidor MCP tinha token, nunca o token. Isso vale também para um servidor que ainda não recebeu acesso. Os 5 s contam da primeira requisição que nota a falta. Limite conhecido: uma pasta criada com o processo no ar e cujo arquivo suma antes da primeira leitura abre sem token, porque nada indicou que ela o exigia; `WLM_TOKEN` protege também esse caso.
 
 ## Critérios de aceite
-- [ ] Com o servidor ocioso, nenhuma leitura de disco ocorre após a liberação.
-- [ ] Após a liberação de um servidor, a memória do cache dele volta a zero nas métricas.
-- [ ] O cache nunca passa do teto sob carga com arquivos variados.
-- [ ] Alterar um arquivo em uso aparece ao cliente em até um intervalo de atualização.
-- [ ] Arquivo quebrado mantém a versão anterior e gera um único erro no log.
+- [x] Com o servidor ocioso, nenhuma leitura de disco ocorre após a liberação. Evidência: `idle_server_is_released_and_the_disk_is_left_alone`; por fora, 4 chamadas ao sistema em 10 s.
+- [x] Após a liberação de um servidor, a memória do cache dele volta a zero nas métricas. Evidência: `idle_release_is_counted`.
+- [x] O cache nunca passa do teto sob carga com arquivos variados. Evidência: `cache_never_exceeds_the_limit_under_load`.
+- [x] Alterar um arquivo em uso aparece ao cliente em até um intervalo de atualização. Evidência: `change_appears_within_one_interval`.
+- [x] Arquivo quebrado mantém a versão anterior e gera um único erro no log. Evidência: `broken_files_keep_the_previous_version_with_one_error_each`.
 
 ## Fora de escopo
 Cache em disco ou compartilhado entre containers.

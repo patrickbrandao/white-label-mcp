@@ -68,8 +68,8 @@ O contrato externo é o próprio MCP, descrito em [004](004-protocolo-e-transpor
 
 ## Critérios de aceite
 - [ ] As dependências entre módulos seguem a tabela acima.
-- [ ] O processo encerra de forma limpa com `SIGTERM`.
-- [ ] Cada falha da tabela tem um teste.
+- [x] O processo encerra de forma limpa com `SIGTERM`. Evidência: `sigterm_waits_for_the_request_in_progress_and_exits_with_zero` e `unfinished_request_does_not_delay_the_exit`.
+- [x] Cada falha da tabela tem um teste. Evidência: `tests/startup.rs`, `tests/server.rs`, `tests/mcp_content.rs`, `tests/tools_lifetime.rs` e `src/main.rs`.
 
 ## Fora de escopo
 Banco de dados, mensageria, cache externo, migrations, backup e várias réplicas com sessões compartilhadas.
