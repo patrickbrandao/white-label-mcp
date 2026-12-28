@@ -1,0 +1,110 @@
+# Conteúdo da pasta
+
+O container publica a pasta montada em `/data`. No compose, ela é `./data`; outra se informa em `WLM_DATA_DIR`.
+
+## Arquivos
+
+```
+data/
+  INSTRUCTIONS.md          instruções do servidor, entregues ao cliente
+  server.yaml              nome, token e limites
+  tools.yaml               várias tools em um arquivo
+  tools/<nome>.yaml        uma tool por arquivo
+  prompts/<nome>.md        prompts
+  resources/               arquivos publicados como resources
+  resources.yaml           título e descrição dos resources
+  skills/<nome>/SKILL.md   skills
+```
+
+Tudo é opcional. Outras pastas, como `bin/` para os scripts, não são publicadas, mas as tools as enxergam.
+
+Regras comuns:
+
+- Os arquivos `.yaml` também podem ser `.json`. Se existirem os dois, vale o JSON, mesmo inválido, e um aviso vai para o log.
+- `.yml` é ignorado, com aviso no log.
+- Nomes iniciados por ponto são ignorados.
+- Um campo desconhecido ou repetido invalida o item. É assim que um erro de digitação aparece, em vez de ser ignorado.
+- Um item inválido sai do ar sozinho; o resto continua. O motivo vai para o log.
+- Links simbólicos só são seguidos se o destino estiver dentro da pasta montada.
+- No Linux, o usuário do container (UID 10001) precisa poder ler os arquivos. `chmod -R a+rX data` resolve.
+
+## Instruções
+
+`INSTRUCTIONS.md` é um texto livre que diz ao agente para que serve o servidor e quando usar cada tool. Seja breve: o cliente costuma colocá-lo no contexto de toda conversa.
+
+## server.yaml
+
+```yaml
+name: suporte-acme          # padrão: nome da pasta; com um só servidor, white-label-mcp
+title: Suporte da Acme      # padrão: igual a name
+version: 1.2.0              # padrão: 0.0.0
+token:                      # só uma das três formas
+  env: TOKEN_SUPORTE        # variável de ambiente do container
+  # file: /run/secrets/suporte
+  # value: texto            # gera aviso no log
+limits:
+  toolTimeout: 10s          # padrão: WLM_TOOL_TIMEOUT
+  toolMaxOutput: 64KiB      # padrão: WLM_TOOL_MAX_OUTPUT
+skillTools: true            # padrão: WLM_SKILL_TOOLS
+```
+
+Todos os campos são opcionais. O token está em [Acesso](acesso.md#token). Se este arquivo for inválido ou o token citado não existir, o servidor responde 503, para nunca abrir por engano.
+
+## Um ou vários servidores
+
+O mesmo container atende um servidor MCP ou vários:
+
+| Modo | Pasta | Endereço |
+|---|---|---|
+| Único (`single`) | A raiz é o servidor | `/mcp` |
+| Vários (`multi`) | Cada subpasta é um servidor | `/<pasta>/mcp` |
+
+```
+data/
+  suporte/
+    INSTRUCTIONS.md
+    tools/abrir_chamado.yaml
+  vendas/
+    tools/consultar_preco.yaml
+```
+
+Aqui os endereços são `/suporte/mcp` e `/vendas/mcp`.
+
+Por padrão, `WLM_MODE=auto` escolhe ao iniciar:
+
+1. a raiz tem `INSTRUCTIONS.md`, `tools.yaml`, `tools.json` ou uma das pastas `tools`, `skills`, `prompts` e `resources`: modo único;
+2. senão, alguma subpasta tem um desses itens: modo vários;
+3. senão, modo único.
+
+O evento `mode` do log mostra a escolha e o motivo. Trocar de modo exige reiniciar. Em produção, prefira fixar `WLM_MODE`: com `auto`, uma pasta `tools` criada na raiz por engano tiraria do ar todos os servidores no reinício seguinte.
+
+No modo vários:
+
+- criar ou remover a pasta de um servidor vale sem reiniciar;
+- **toda** subpasta com nome válido vira servidor, mesmo vazia. Não deixe na raiz pastas que não sejam servidores;
+- o nome da pasta tem até 63 letras, números, `.`, `_` e `-`, e começa por letra ou número. `mcp`, `sse`, `messages`, `healthz` e `metrics` são reservados;
+- sem `WLM_TOKEN`, um servidor sem `server.yaml` fica aberto. Veja [Acesso](acesso.md#token).
+
+## Quando uma mudança vale
+
+O servidor lê cada arquivo no primeiro uso e o guarda na memória. `WLM_REFRESH_MODE` define como ele percebe mudanças:
+
+| Valor | Comportamento |
+|---|---|
+| `poll` (padrão) | Confere data e tamanho dos arquivos em uso a cada `WLM_REFRESH_INTERVAL`, 30 s |
+| `watch` | O Linux avisa da mudança, que vale em cerca de 1 s |
+| `off` | Só relê depois de liberar a memória por falta de uso ou de reiniciar |
+
+Os scripts chamados pelas tools não ficam em cache: a mudança neles vale na chamada seguinte.
+
+`watch` depende do sistema de arquivos. Em volumes de rede, como NFS e SMB, o servidor registra `watch_unavailable` e passa a usar `poll`. No Docker Desktop, para macOS e Windows, os avisos atravessam a máquina virtual e podem faltar; fique com `poll`. Ali também pode haver um instante em que a pasta entrega o conteúdo antigo logo após uma troca de arquivo.
+
+Se um arquivo em uso ficar inválido, a versão anterior continua valendo até a correção ou até a memória ser liberada. Depois de `WLM_IDLE_TIMEOUT` sem requisições, 2 minutos, o servidor libera a memória daquele conteúdo e o relê no próximo uso.
+
+Ao editar em produção, grave em outro nome e renomeie (`mv`), para o servidor nunca ler um arquivo pela metade.
+
+## Limites
+
+- Arquivos de definição, `INSTRUCTIONS.md`, prompts e `SKILL.md`: até `WLM_CACHE_MAX_FILE`, 512 KiB.
+- Resources não têm esse limite: os maiores são lidos do disco a cada pedido.
+- Cada pasta comporta 32.768 itens com o cache padrão de 16 MiB: o teto do cache dividido por 512, com mínimo de 1.024.
