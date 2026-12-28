@@ -54,6 +54,7 @@ Estes trazem `file` e `reason`, e aparecem uma vez por versão do arquivo:
 | `content_changing` | O arquivo muda sem parar e não pôde ser conferido |
 | `yaml_ignored` | Existe o JSON do mesmo arquivo, que vale |
 | `yml_ignored` | A extensão aceita é `.yaml` |
+| `extension_ignored` | A extensão está em maiúsculas, como `.YAML` ou `.JSON` |
 | `server_ignored` | Pasta com nome inválido ou reservado |
 | `tool_overridden` | A tool de `tools.yaml` também está em `tools/`, que vale |
 | `automatic_tool_replaced` | Uma tool sua tem o nome de uma tool automática de skills |
@@ -132,12 +133,12 @@ O motivo está no evento `invalid_config` ou `startup_failed`. Causas comuns: va
 | 404 | Caminho errado, pasta inexistente ou sessão expirada; o cliente deve abrir outra. Com vários servidores, o endereço é `/<pasta>/mcp` |
 | 406, 415 | `Accept` ou `Content-Type` errado |
 | 413 | Corpo acima de 1 MiB |
-| 503 | `server.yaml` inválido, token citado que não existe ou servidor cheio; o log diz qual |
+| 503 | `server.yaml` inválido ou link sem destino, token citado que não existe ou servidor cheio; o log diz qual |
 
 ### A tool não aparece
 
 1. Procure `content_invalid` no log. `unknown field` é erro de digitação, assim como `command must be a list`, se foi o nome `command` que saiu errado; `every element of command must be text` é falta de aspas.
-2. Confira a extensão: `.yaml`, não `.yml`.
+2. Confira a extensão: `.yaml`, não `.yml`. Se a lista inteira falha com o código `-32603`, o servidor não consegue ler a pasta: veja as permissões.
 3. Espere o intervalo de atualização, 30 s, e peça ao cliente para listar de novo. Alguns só leem a lista ao conectar.
 4. Confira o evento `mode`: uma pasta `tools` na raiz desliga os servidores das subpastas.
 

@@ -21,11 +21,11 @@ Tudo é opcional. Outras pastas, como `bin/` para os scripts, não são publicad
 Regras comuns:
 
 - Os arquivos `.yaml` também podem ser `.json`. Se existirem os dois, vale o JSON, mesmo inválido, e um aviso vai para o log.
-- `.yml` é ignorado, com aviso no log.
+- `.yml` e extensões em maiúsculas, como `.YAML`, são ignorados, com aviso no log.
 - Nomes iniciados por ponto são ignorados.
 - Um campo desconhecido ou repetido invalida o item. É assim que um erro de digitação aparece, em vez de ser ignorado.
 - Um item inválido sai do ar sozinho; o resto continua. O motivo vai para o log.
-- Links simbólicos só são seguidos se o destino estiver dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta.
+- Links simbólicos só são seguidos se o destino estiver dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta. Um link sem destino é um arquivo inválido, não ausente: em `server.yaml`, deixa o servidor em 503.
 - No Linux, o usuário do container (UID 10001) precisa poder ler os arquivos. `chmod -R a+rX data` resolve.
 
 ## Instruções
