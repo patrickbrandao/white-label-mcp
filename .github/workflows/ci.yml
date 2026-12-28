@@ -1,8 +1,13 @@
 # Verificação completa a cada push no main e em cada tag de versão
-# (specs/010-qualidade-e-observabilidade.md).
+# (specs/010-qualidade-e-observabilidade.md) e, só na tag, publicação no GHCR
+# (specs/009-imagens-e-distribuicao.md, RF-03).
 #
-# As etapas de `scripts/verify.sh full` são divididas entre jobs simultâneos. O
-# job `verify` reúne o resultado: quem publica depende só dele (`needs: verify`).
+# As etapas de `scripts/verify.sh full` são divididas entre jobs simultâneos, e o
+# job `verify` reúne o resultado. As imagens que ele aprova são guardadas, e são
+# esses mesmos arquivos que o job `publish` envia: nada é construído de novo.
+#
+# Se a publicação parar no meio, "Re-run failed jobs" a completa; ver o início de
+# scripts/release.sh.
 #
 # As ações são fixadas por commit, com a versão ao lado; as duas mudam juntas:
 #   gh api repos/<dono>/<ação>/commits/<versão> --jq .sha
@@ -27,6 +32,20 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # Uma tag errada falha em segundos, e a publicação nem começa.
+  version:
+    name: Versão da tag
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Conferir com o Cargo.toml
+        run: ./scripts/release.sh check "$GITHUB_REF_NAME"
+
   tests:
     name: Lint, testes e cobertura
     runs-on: ubuntu-24.04
@@ -157,6 +176,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # Guarda as imagens como vão para o registro, com as camadas comprimidas. É
+      # o que permite publicar exatamente o que foi testado.
+      - name: Usar o armazenamento de imagens do containerd
+        run: |
+          [ -f /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json
+          jq '.features["containerd-snapshotter"] = true' /etc/docker/daemon.json > "$RUNNER_TEMP/daemon.json"
+          sudo cp "$RUNNER_TEMP/daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info --format '{{json .DriverStatus}}' | grep io.containerd.snapshotter
+
       # O Buildx e o Compose já vêm no runner.
       - name: Versões das ferramentas
         run: |
@@ -165,7 +194,61 @@ jobs:
           docker compose version
 
       - name: Verificação
+        env:
+          WLM_SAVE_IMAGES: ${{ runner.temp }}/images
         run: ./scripts/verify.sh full --only ${{ matrix.only }}
+
+      # Na tag, ficam o bastante para retomar uma publicação. As camadas já estão
+      # comprimidas.
+      - name: Guardar as imagens aprovadas
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: imagens-${{ matrix.only }}
+          path: ${{ runner.temp }}/images
+          if-no-files-found: error
+          retention-days: ${{ github.ref_type == 'tag' && 30 || 1 }}
+          compression-level: 0
+          overwrite: true
+
+  # Também no main, para que uma falha apareça antes da tag. O código Rust não
+  # entra aqui: quem o confere é o cargo-deny.
+  vulnerabilities:
+    name: Vulnerabilidades das imagens
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imagens-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Instalar o Grype
+        env:
+          VERSION: 0.124.0
+          SHA256: eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe
+        run: |
+          archive=$RUNNER_TEMP/grype.tar.gz
+          curl --silent --show-error --fail --location --retry 5 --retry-all-errors \
+            --output "$archive" "https://github.com/anchore/grype/releases/download/v$VERSION/grype_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" grype
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Mostra tudo o que tem correção e reprova só o que é crítico. Todas as
+      # imagens são lidas, mesmo após uma falha.
+      - name: Procurar falhas críticas com correção
+        run: |
+          status=0
+          for variant in minimal full; do
+            for arch in amd64 arm64; do
+              echo "==> $variant, linux/$arch"
+              grype "docker-archive:$RUNNER_TEMP/images/$variant-$arch.tar" --only-fixed --fail-on critical || status=1
+            done
+          done
+          exit "$status"
 
   # A carga mede o servidor: nada mais roda na máquina dela.
   load:
@@ -206,3 +289,37 @@ jobs:
         run: |
           sed -nE 's/.*[- ]only:? ([a-z0-9,-]+)$/\1/p' .github/workflows/ci.yml | tr ',' '\n' | sort > "$RUNNER_TEMP/jobs"
           ./scripts/verify.sh full --list | sort | diff - "$RUNNER_TEMP/jobs"
+
+  # Sem função de estado no `if`, o GitHub também exige que todos os jobs de
+  # `needs` tenham passado; falha, cancelamento ou job pulado impedem a publicação.
+  publish:
+    name: Publicação no GHCR
+    needs: [version, verify, vulnerabilities]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    # Duas versões ao mesmo tempo disputariam latest.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imagens-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Entrar no GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$TOKEN"
+
+      - name: Publicar
+        run: ./scripts/release.sh publish "$GITHUB_REF_NAME" "$RUNNER_TEMP/images"

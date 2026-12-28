@@ -3,6 +3,14 @@
 # (specs/009-imagens-e-distribuicao.md). Chamado por scripts/verify.sh full.
 #
 # Uso: scripts/test-image.sh [amd64|arm64]...   sem argumentos, as duas
+#      scripts/test-image.sh --published <imagem> <minimal|full> <amd64|arm64> <versão>
+#
+# --published não constrói nada: roda um roteiro curto em uma imagem que já está
+# no Docker. É o que scripts/check-release.sh usa.
+#
+# WLM_SAVE_IMAGES=<pasta> guarda cada imagem aprovada em <variante>-<arch>.tar.
+# São esses arquivos que o CI publica (scripts/release.sh), e não uma nova
+# construção.
 #
 # A plataforma diferente da máquina precisa de emulação para rodar. O Docker
 # Desktop já a tem; no Linux, instale o QEMU (no GitHub Actions,
@@ -20,9 +28,13 @@ VARIANTS="minimal full"
 GLOBAL_TOKEN=wlm-secret-global
 SERVER_TOKEN=wlm-secret-server
 SERVICE=white-label-mcp
-ID="wlm-test-$$-$RANDOM"
+ID="${WLM_TEST_PREFIX:-wlm-test}-$$-$RANDOM"
+SAVE=${WLM_SAVE_IMAGES:-}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/$ID.XXXXXX")
 IMAGES=()
+# Dos containers avulsos; os do compose têm os limites dele. A máquina é
+# compartilhada, e um teste não pode esgotá-la.
+LIMITS=(--cpus 1 --pids-limit 512)
 
 # Um .env ou variável de quem roda não pode mudar o que é testado.
 for name in "${!WLM_@}" "${!COMPOSE_@}" TRUSTED_PROXIES; do unset "$name"; done
@@ -46,7 +58,7 @@ cleanup() {
     fi
     compose down --volumes --timeout 5 >/dev/null 2>&1
   fi
-  docker rm --force "$ID-alone" "$ID-extended" >/dev/null 2>&1
+  docker rm --force "$ID-alone" "$ID-extended" "$ID-probe" >/dev/null 2>&1
   if [ "${#IMAGES[@]}" -gt 0 ]; then docker image rm "${IMAGES[@]}" >/dev/null 2>&1; fi
   rm -rf "$WORK"
   exit "$status"
@@ -357,17 +369,34 @@ check_health() {
 
 # --- Tools ------------------------------------------------------------------------
 
-# call_tool <endereço> <nome> <argumentos em JSON>
-call_tool() {
-  local meta='"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test-image","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}'
-  curl --silent --show-error --max-time 60 "http://$1/mcp" \
+# post <endereço> <mensagem> [opções do curl]
+post() {
+  local address=$1 message=$2
+  shift 2
+  curl --silent --show-error --max-time 60 "http://$address/mcp" \
     --header "Authorization: Bearer $SERVER_TOKEN" \
     --header "Content-Type: application/json" \
     --header "Accept: application/json, text/event-stream" \
-    --header "MCP-Protocol-Version: 2026-07-28" \
-    --header "Mcp-Method: tools/call" \
-    --header "Mcp-Name: $2" \
-    --data-binary "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3,\"_meta\":{$meta}}}"
+    "$@" --data-binary "$message"
+}
+
+# request <endereço> <método> <parâmetros em JSON, sem as chaves> [opções do curl]
+request() {
+  local address=$1 method=$2 params=$3
+  local meta='"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"test-image","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}'
+  shift 3
+  post "$address" "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$params${params:+,}\"_meta\":{$meta}}}" \
+    --header "MCP-Protocol-Version: 2026-07-28" --header "Mcp-Method: $method" "$@"
+}
+
+# call_tool <endereço> <nome> <argumentos em JSON>
+call_tool() {
+  request "$1" tools/call "\"name\":\"$2\",\"arguments\":$3" --header "Mcp-Name: $2"
+}
+
+# A versão 2026-07-28 não tem initialize; este é o das anteriores.
+initialize() {
+  post "$1" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-image","version":"1.0.0"}}}'
 }
 
 # expect_text <tool> <resposta> <texto, como aparece no JSON>
@@ -465,6 +494,7 @@ start_extension() {
 run_extension() {
   finish_build "extension-$2" "$3"
   docker run --detach --pull never --platform "linux/$2" --read-only --name "$ID-extended" \
+    --memory 256m --memory-swap 256m "${LIMITS[@]}" \
     --publish 127.0.0.1::8080 --volume "$WORK/data:/data:ro" --env "SERVER_TOKEN=$SERVER_TOKEN" \
     "$1-extended" > /dev/null
 }
@@ -502,36 +532,11 @@ wait_healthy() {
   done
 }
 
-test_container() {
-  local variant=$1 arch=$2 image="$ID:$1-$2" container address code extension
-  echo "imagem $variant, linux/$arch: construindo"
-  IMAGES+=("$image")
-  start_build "$variant-$arch" . "$arch" "$variant" --load -t "$image"
-  finish_build "$variant-$arch" "$!"
-  equal "arquitetura da imagem" "$(docker image inspect -f '{{.Architecture}}' "$image")" "$arch"
-  equal "usuário da imagem" "$(docker image inspect -f '{{.Config.User}}' "$image")" 10001:10001
-  start_extension "$image" "$arch"
-  extension=$!
-
-  # Sem servidor no container, a checagem de saúde precisa falhar.
-  if docker run --rm --pull never --platform "linux/$arch" --name "$ID-probe" "$image" healthcheck 2> /dev/null; then
-    fail "healthcheck aprovado sem servidor"
-  fi
-
-  # Sem compose nem pasta montada, sobe com a /data vazia da própria imagem. A
-  # memória é a da meta de carga; sem swap, passar dela mata o servidor.
-  docker run --detach --pull never --platform "linux/$arch" --read-only --name "$ID-alone" \
-    --memory 32m --memory-swap 32m "$image" > /dev/null
-  wait_healthy "$ID-alone"
-  if [ "$arch" = "$NATIVE" ]; then
-    docker exec "$ID-alone" bash -c "$FLOOD" || fail "o servidor não resistiu a cabeçalhos sem fim em 32 MB"
-    equal "container após cabeçalhos sem fim" "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$ID-alone")" "true false"
-  fi
-  docker rm --force "$ID-alone" > /dev/null
-
+# start_compose <imagem> <arquitetura>
+start_compose() {
   # A porta 0 deixa o Docker escolher uma livre.
   cat > "$WORK/test.env" <<END
-WLM_IMAGE=$image
+WLM_IMAGE=$1
 WLM_PORT=0
 WLM_DATA_DIR=$WORK/data
 WLM_TOKEN=$GLOBAL_TOKEN
@@ -545,11 +550,52 @@ services:
     environment:
       SERVER_TOKEN: $SERVER_TOKEN
 END
-  export DOCKER_DEFAULT_PLATFORM="linux/$arch"
+  export DOCKER_DEFAULT_PLATFORM="linux/$2"
   compose up --detach --pull never --wait --wait-timeout 60 > "$WORK/up.log" 2>&1 || {
     cat "$WORK/up.log" >&2
     fail "o container não ficou saudável"
   }
+}
+
+# stop_compose <container>
+stop_compose() {
+  compose stop > /dev/null 2>&1
+  equal "código de saída após SIGTERM" "$(docker inspect -f '{{.State.ExitCode}}' "$1")" 0
+  compose down --volumes > /dev/null 2>&1
+  rm "$WORK/test.env"
+  unset DOCKER_DEFAULT_PLATFORM
+}
+
+test_container() {
+  local variant=$1 arch=$2 image="$ID:$1-$2" container address extension
+  echo "imagem $variant, linux/$arch: construindo"
+  IMAGES+=("$image")
+  start_build "$variant-$arch" . "$arch" "$variant" --load -t "$image" \
+    --label "org.opencontainers.image.version=$VERSION" --label "org.opencontainers.image.revision=$REVISION"
+  finish_build "$variant-$arch" "$!"
+  equal "arquitetura da imagem" "$(docker image inspect -f '{{.Architecture}}' "$image")" "$arch"
+  equal "usuário da imagem" "$(docker image inspect -f '{{.Config.User}}' "$image")" 10001:10001
+  start_extension "$image" "$arch"
+  extension=$!
+
+  # Sem servidor no container, a checagem de saúde precisa falhar.
+  if docker run --rm --pull never --platform "linux/$arch" --name "$ID-probe" \
+    --memory 64m --memory-swap 64m "${LIMITS[@]}" "$image" healthcheck 2> /dev/null; then
+    fail "healthcheck aprovado sem servidor"
+  fi
+
+  # Sem compose nem pasta montada, sobe com a /data vazia da própria imagem. A
+  # memória é a da meta de carga; sem swap, passar dela mata o servidor.
+  docker run --detach --pull never --platform "linux/$arch" --read-only --name "$ID-alone" \
+    --memory 32m --memory-swap 32m "${LIMITS[@]}" "$image" > /dev/null
+  wait_healthy "$ID-alone"
+  if [ "$arch" = "$NATIVE" ]; then
+    docker exec "$ID-alone" bash -c "$FLOOD" || fail "o servidor não resistiu a cabeçalhos sem fim em 32 MB"
+    equal "container após cabeçalhos sem fim" "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$ID-alone")" "true false"
+  fi
+  docker rm --force "$ID-alone" > /dev/null
+
+  start_compose "$image" "$arch"
   run_extension "$image" "$arch" "$extension"
   container=$(compose ps --quiet "$SERVICE")
   equal "HEALTHCHECK" "$(docker inspect -f '{{.State.Health.Status}}' "$container")" healthy
@@ -569,12 +615,33 @@ END
   finish_extension
   report "$variant" "$arch" "$container"
 
-  compose stop > /dev/null 2>&1
-  code=$(docker inspect -f '{{.State.ExitCode}}' "$container")
-  equal "código de saída após SIGTERM" "$code" 0
-  compose down --volumes > /dev/null 2>&1
-  rm "$WORK/test.env"
-  unset DOCKER_DEFAULT_PLATFORM
+  stop_compose "$container"
+  if [ -n "$SAVE" ]; then docker save --output "$SAVE/$variant-$arch.tar" "$image"; fi
+}
+
+# Roteiro curto em uma imagem publicada.
+test_published() {
+  local image=$1 variant=$2 arch=$3 version=$4 container address answer
+  equal "arquitetura da imagem" "$(docker image inspect -f '{{.Architecture}}' "$image")" "$arch"
+  equal "usuário da imagem" "$(docker image inspect -f '{{.Config.User}}' "$image")" 10001:10001
+  start_compose "$image" "$arch"
+  container=$(compose ps --quiet "$SERVICE")
+  equal "HEALTHCHECK" "$(docker inspect -f '{{.State.Health.Status}}' "$container")" healthy
+  compose exec -T "$SERVICE" sh -c "$CHECKS" sh "$variant"
+  equal "versão" "$(compose exec -T "$SERVICE" white-label-mcp --version)" "white-label-mcp $version"
+  address=$(compose port "$SERVICE" 8080)
+
+  answer=$(initialize "$address")
+  case "$answer" in
+    *'"protocolVersion":"2025-11-25"'*) ;;
+    *) fail "initialize: $answer" ;;
+  esac
+  answer=$(request "$address" tools/list "")
+  case "$answer" in *'"name":"bash"'*) ;; *) fail "tools/list: $answer" ;; esac
+  echo "initialize e tools/list: ok"
+
+  test_tools "$variant" "$address"
+  stop_compose "$container"
 }
 
 report() {
@@ -590,10 +657,18 @@ report() {
 # --- Execução --------------------------------------------------------------------
 
 NATIVE=$(native_arch)
+USAGE="uso: scripts/test-image.sh [amd64|arm64]... ou --published <imagem> <minimal|full> <amd64|arm64> <versão>"
+PUBLISHED=()
+if [ "${1:-}" = --published ]; then
+  [ "$#" -eq 5 ] || fail "$USAGE"
+  case "$3" in minimal | full) ;; *) fail "$USAGE" ;; esac
+  PUBLISHED=("$2" "$3" "$4" "$5")
+  set -- "$4"
+fi
 ARCHS=("$@")
 [ "$#" -gt 0 ] || ARCHS=(amd64 arm64)
 for arch in "${ARCHS[@]}"; do
-  case "$arch" in amd64 | arm64) ;; *) fail "uso: scripts/test-image.sh [amd64|arm64]..." ;; esac
+  case "$arch" in amd64 | arm64) ;; *) fail "$USAGE" ;; esac
 done
 
 write_content
@@ -601,6 +676,14 @@ test_compose_file
 # O limite de memória do compose de referência, em bytes.
 MEMORY=$(sed -n 's/^ *mem_limit: "\([0-9]*\)"$/\1/p' "$WORK/default.yml")
 [ -n "$MEMORY" ] || fail "o compose não limita a memória"
+if [ "${#PUBLISHED[@]}" -gt 0 ]; then
+  test_published "${PUBLISHED[@]}"
+  exit
+fi
+
+VERSION=$(./scripts/release.sh version)
+REVISION=$(git rev-parse HEAD)
+[ -z "$SAVE" ] || mkdir -p "$SAVE"
 compile
 start_cache_test
 CACHE_TEST=$!
