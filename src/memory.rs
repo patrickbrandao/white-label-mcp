@@ -10,27 +10,40 @@
 //!
 //! Aqui, um bloco de duas páginas ou mais tem as próprias páginas. Além de saírem
 //! na hora, só contam na RAM as que chegam a ser usadas, e quase todo buffer de
-//! conexão usa uma. O preço é uma chamada ao sistema por bloco; os pequenos, que
-//! são a grande maioria, seguem na musl.
+//! conexão usa uma ou nenhuma. O preço são chamadas ao sistema a cada bloco; os
+//! pequenos, que são a grande maioria, seguem na musl.
+//!
+//! Cada requisição troca o buffer de leitura da conexão, de 8 KB. Para que isso
+//! não custe criar e desfazer um mapeamento, alguns blocos desse tamanho ficam
+//! guardados, sem ocupar RAM, para a próxima.
 #![cfg(target_os = "linux")]
 #![expect(
     unsafe_code,
-    reason = "um alocador só se escreve com `unsafe`; o estado todo é do sistema"
+    reason = "um alocador só se escreve com `unsafe`; o estado são só os blocos guardados"
 )]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ffi::c_ulong,
     ptr::{copy_nonoverlapping, null_mut},
+    sync::atomic::{
+        AtomicPtr,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
-use rustix::mm::{MapFlags, MremapFlags, ProtFlags, mmap_anonymous, mremap, munmap};
+use rustix::mm::{
+    Advice, MapFlags, MremapFlags, ProtFlags, madvise, mmap_anonymous, mremap, munmap,
+};
 
 #[global_allocator]
 static ALLOCATOR: Pages = Pages;
 
 /// Duas páginas de 4 KB. Em sistemas com páginas maiores, o mínimo sobe com elas.
 const MIN: usize = 8 * 1024;
+
+/// Blocos de [`MIN`] bytes já liberados, à espera de novo uso.
+static SPARES: Spares<32> = Spares::new();
 
 struct Pages;
 
@@ -62,14 +75,59 @@ fn map(size: usize) -> *mut u8 {
     pages.map_or(null_mut(), |it| it.cast())
 }
 
-// SAFETY: cada bloco é sempre do mesmo dono, `System` ou o próprio sistema, porque
+/// Blocos de [`MIN`] bytes sem uso. Todos têm zeros e não ocupam RAM.
+struct Spares<const COUNT: usize>([AtomicPtr<u8>; COUNT]);
+
+impl<const COUNT: usize> Spares<COUNT> {
+    const fn new() -> Self {
+        Self([const { AtomicPtr::new(null_mut()) }; COUNT])
+    }
+
+    /// Um bloco guardado, que passa a ser só de quem o recebe.
+    fn take(&self) -> Option<*mut u8> {
+        let mut blocks = self.0.iter().map(|place| {
+            // A leitura evita a troca, mais cara, nos lugares vazios.
+            if place.load(Relaxed).is_null() {
+                return null_mut();
+            }
+            place.swap(null_mut(), Acquire)
+        });
+        blocks.find(|block| !block.is_null())
+    }
+
+    /// Guarda o bloco, se houver lugar. Se não, ele continua de quem chama.
+    ///
+    /// # Safety
+    /// `block` tem [`MIN`] bytes em páginas próprias, e quem chama não o usa mais.
+    unsafe fn keep(&self, block: *mut u8) -> bool {
+        // Devolve a RAM; o próximo uso encontra zeros.
+        // SAFETY: as páginas são só deste bloco, e o conteúdo não importa mais.
+        if unsafe { madvise(block.cast(), MIN, Advice::LinuxDontNeed) }.is_err() {
+            return false;
+        }
+        self.0.iter().any(|place| {
+            place.load(Relaxed).is_null()
+                && place
+                    .compare_exchange(null_mut(), block, Release, Relaxed)
+                    .is_ok()
+        })
+    }
+}
+
+/// Um bloco com páginas próprias, com zeros.
+fn obtain(size: usize) -> *mut u8 {
+    let spare = if size == MIN { SPARES.take() } else { None };
+    spare.unwrap_or_else(|| map(size))
+}
+
+// SAFETY: cada bloco é sempre do mesmo dono, `System` ou este módulo, porque
 // `is_mapped` decide só pelo `layout`. Páginas novas não se sobrepõem a nenhum
-// outro bloco e atendem ao alinhamento, que não passa de uma página. Nada aqui
-// entra em pânico.
+// outro bloco e atendem ao alinhamento, que não passa de uma página; um bloco
+// guardado sai da lista antes de ser entregue. Nada aqui entra em pânico.
 unsafe impl GlobalAlloc for Pages {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_mapped(layout) {
-            return map(layout.size());
+            return obtain(layout.size());
         }
         // SAFETY: as mesmas exigências, garantidas por quem chama.
         unsafe { System.alloc(layout) }
@@ -77,7 +135,7 @@ unsafe impl GlobalAlloc for Pages {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_mapped(layout) {
-            return map(layout.size());
+            return obtain(layout.size());
         }
         // SAFETY: as mesmas exigências, garantidas por quem chama.
         unsafe { System.alloc_zeroed(layout) }
@@ -87,9 +145,12 @@ unsafe impl GlobalAlloc for Pages {
         if is_mapped(layout) {
             // Só falharia por falta de memória do sistema, ao dividir uma região;
             // o bloco ficaria ocupado, sem outro efeito.
-            // SAFETY: o bloco veio de `map` ou de `mremap` com este tamanho, e
-            // quem chama não o usa mais.
-            let _ = unsafe { munmap(block.cast(), layout.size()) };
+            // SAFETY: o bloco tem páginas próprias e este tamanho, e quem chama não
+            // o usa mais. Se `keep` devolve `false`, ele não foi guardado.
+            let _ = unsafe {
+                (layout.size() == MIN && SPARES.keep(block))
+                    || munmap(block.cast(), layout.size()).is_ok()
+            };
             return;
         }
         // SAFETY: as mesmas exigências, garantidas por quem chama.
@@ -103,8 +164,8 @@ unsafe impl GlobalAlloc for Pages {
             // SAFETY: as mesmas exigências, garantidas por quem chama.
             (false, false) => unsafe { System.realloc(block, old, size) },
             (true, true) => {
-                // SAFETY: o bloco veio de `map` ou de `mremap` com o tamanho
-                // antigo. Em uma falha, continua como estava.
+                // SAFETY: o bloco tem páginas próprias e o tamanho antigo. Em uma
+                // falha, continua como estava.
                 let moved = unsafe { mremap(block.cast(), old.size(), size, MremapFlags::MAYMOVE) };
                 moved.map_or(null_mut(), |it| it.cast())
             }
@@ -157,6 +218,55 @@ mod tests {
         // Restam 16 MB. A folga é para os testes que rodam ao mesmo tempo.
         let left = in_use().saturating_sub(before);
         assert!(left < TOTAL / 2, "{left} bytes");
+    }
+
+    #[test]
+    fn spares_are_few_and_come_back_with_zeros() {
+        let spares = Spares::<2>::new();
+        assert_eq!(spares.take(), None);
+        let blocks = [(); 3].map(|()| map(MIN));
+        // SAFETY: os blocos são só deste teste, têm `MIN` bytes e, depois de
+        // guardados, só voltam a ser usados quando `take` os devolve.
+        unsafe {
+            for block in blocks {
+                assert!(!block.is_null());
+                block.write_bytes(7, MIN);
+            }
+            assert!(spares.keep(blocks[0]) && spares.keep(blocks[1]));
+            assert!(!spares.keep(blocks[2]), "só há dois lugares");
+            for expected in &blocks[..2] {
+                let block = spares.take().unwrap();
+                assert_eq!(block, *expected);
+                let bytes = std::slice::from_raw_parts(block, MIN);
+                assert!(bytes.iter().all(|it| *it == 0));
+            }
+            assert_eq!(spares.take(), None);
+            for block in blocks {
+                munmap(block.cast(), MIN).unwrap();
+            }
+        }
+    }
+
+    /// Um bloco guardado nunca é entregue a dois donos.
+    #[test]
+    fn threads_never_share_a_block() {
+        std::thread::scope(|scope| {
+            for thread in 0..4_u8 {
+                scope.spawn(move || {
+                    for round in 0..5_000_usize {
+                        let mark = 1 + thread * 60 + (round % 60) as u8;
+                        let mut blocks = [(); 3].map(|()| vec![0_u8; MIN]);
+                        for block in &mut blocks {
+                            assert!(block.iter().all(|it| *it == 0));
+                            block.fill(mark);
+                        }
+                        black_box(&mut blocks);
+                        let mut bytes = blocks.iter().flatten();
+                        assert!(bytes.all(|it| *it == mark));
+                    }
+                });
+            }
+        });
     }
 
     #[test]

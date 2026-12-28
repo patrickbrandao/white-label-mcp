@@ -87,6 +87,15 @@ fn hide_process() -> io::Result<()> {
     Ok(())
 }
 
+/// Só páginas pequenas neste processo. Onde o sistema usa as de 2 MB por conta
+/// própria, ele troca por uma delas um trecho com partes sem uso, e a RAM cresce
+/// até 2 MB de uma vez. As tools herdam a escolha: `posix_spawn` não permite
+/// desfazê-la só nelas. Uma falha não impede o serviço.
+fn refuse_huge_pages() {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::thread::disable_transparent_huge_pages(true);
+}
+
 /// Escreve os últimos eventos ao sair de escopo, inclusive em um panic.
 struct FlushLog;
 
@@ -98,6 +107,7 @@ impl Drop for FlushLog {
 
 /// `extend` recebe as rotas prontas. Só os testes acrescentam uma.
 fn start(extend: impl FnOnce(Router) -> Router) -> ExitCode {
+    refuse_huge_pages();
     let _flush = FlushLog;
     log::install_panic_hook();
     let config = match Config::from_env() {
@@ -778,6 +788,17 @@ mod tests {
         let error = event["error"].as_str().unwrap();
         assert!(error.contains("WLM_METRICS_LISTEN"), "{error}");
         assert_eq!(server.exit_code(), Some(1));
+    }
+
+    /// Vale para o servidor inteiro, e não só para quem chama.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_server_never_gets_huge_pages() {
+        let mut server = Server::start("127.0.0.1:0");
+        server.wait_address();
+        let status = fs::read_to_string(format!("/proc/{}/status", server.process.id())).unwrap();
+        let line = status.lines().find(|it| it.starts_with("THP_enabled:"));
+        assert_eq!(line, Some("THP_enabled:\t0"));
     }
 
     /// 006 RF-14. O efeito em `/proc` é conferido na imagem.
