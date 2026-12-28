@@ -22,7 +22,7 @@ Ler o disco a cada pedido desperdiça I/O; manter tudo na RAM contraria a meta d
 
 ### Atualização
 - RF-08: em `poll`, o servidor MCP em uso é checado a cada `WLM_REFRESH_INTERVAL`. A checagem compara data e tamanho e relê só o que mudou, quando for pedido.
-- RF-09: em `watch`, avisos do sistema operacional (inotify, no Linux) invalidam o item. Se o aviso não estiver disponível no volume, o servidor registra aviso e passa a usar `poll`, no processo inteiro. O mesmo vale para uma pasta que não pode ser observada por falta de permissão. É o caso de volumes de rede, como NFS e SMB.
+- RF-09: em `watch`, avisos do sistema operacional (inotify, no Linux) invalidam o item. Se o aviso não estiver disponível no volume, o servidor registra aviso e passa a usar `poll`, no processo inteiro. O mesmo vale para uma pasta que não pode ser observada por falta de permissão. É o caso de volumes de rede, como NFS e SMB. Um `server.*` que não cabe no cache e define o acesso de um canal aberto também é conferido por intervalo.
 - RF-10: em `off`, o conteúdo em cache não é checado; ele só é relido depois de liberado ou ao reiniciar.
 - RF-11: quando uma lista muda, clientes com canal de avisos aberto recebem a notificação correspondente.
 
