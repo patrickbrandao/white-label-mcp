@@ -12,6 +12,7 @@ Primeira versão estável. Variáveis, rotas, formato da pasta, eventos do log e
 ### Segurança
 - O nome na URL precisa ser idêntico ao da pasta. Em volumes que não diferenciam maiúsculas, como os do Docker Desktop no macOS, outra grafia do nome abria um servidor protegido por alguns segundos quando o `server.yaml` sumia. Afeta a 0.1.1.
 - Um `server.yaml` lido no meio da gravação podia abrir o servidor sem token por até um intervalo de atualização, quando o relógio do arquivo estava adiantado, como no Docker Desktop. Afeta a 0.1.1.
+- Um `server.yaml` ou `server.json` regravado no instante da leitura podia abrir o servidor sem token até a checagem seguinte. Afeta a 0.1.1.
 - Um token digitado no lugar errado em `server.json` ou `server.yaml` não aparece mais no log.
 - Trocar ou retirar um token encerra os canais de eventos abertos com o token antigo.
 - Ao atingir `WLM_SESSION_MAX`, sai uma sessão do cliente que tem mais sessões, e não a de outro cliente.
@@ -29,7 +30,7 @@ Primeira versão estável. Variáveis, rotas, formato da pasta, eventos do log e
 ### Corrigido
 - Com 32 MB e 200 clientes, o servidor podia ser encerrado por falta de memória quando coincidia com a verificação de saúde do Docker. A RAM dos blocos grandes agora volta ao sistema assim que é liberada, cerca de 5 MB a menos em uso. O preço é cerca de 7% da vazão máxima.
 - A RAM do servidor não salta mais 2 MB de uma vez quando o Linux usa páginas gigantes por conta própria.
-- Apagar ou trocar um arquivo durante a leitura, com o cache vazio, não causa mais erro interno (`-32603`) nem derruba a lista. Uma skill não é mais publicada sem o `SKILL.md`.
+- Apagar ou trocar um arquivo durante a leitura, com o cache vazio, não causa mais erro interno (`-32603`) nem derruba a lista. Uma skill não é mais publicada sem o `SKILL.md`, e um arquivo JSON em troca não revela o YAML de mesmo nome.
 - Depois de um aviso de mudança, a leitura nunca traz a versão antiga. Antes, isso ocorria em cerca de 3% das vezes sob carga.
 - Uma mudança feita logo após abrir um canal de eventos não se perde mais.
 - Uma sessão com chamada em andamento é a última do cliente a ser encerrada quando falta espaço.

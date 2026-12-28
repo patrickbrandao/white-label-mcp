@@ -73,7 +73,7 @@ O mesmo vale para retirar o token. Para cortar o acesso na hora, rode `docker co
 
 ### Token em arquivo
 
-O token global também pode vir de um segredo do Docker. `WLM_TOKEN` e `WLM_TOKEN_FILE` não podem ser usadas juntas:
+O token global também pode vir de um segredo do Docker. `WLM_TOKEN` e `WLM_TOKEN_FILE` não podem ser usadas juntas. O arquivo é lido uma vez, na partida; grave-o antes de iniciar o container e reinicie para trocar o token:
 
 ```yaml
 # docker-compose.override.yml

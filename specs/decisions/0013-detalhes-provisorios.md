@@ -1,6 +1,6 @@
 # 0013 — Detalhes provisórios
 
-Status: provisória (revisar cada item conforme o gatilho da tabela)
+Status: aceita (valores revistos em 2026-12-28, antes da versão 1.0.0)
 Data: 2026-12-27
 
 ## Contexto
@@ -39,6 +39,16 @@ A entrevista não cobriu todos os detalhes de que as specs precisam. Os valores 
 ### 2026-12-27, antes da versão 0.1.0
 - **Prefixo `WLM_`:** mantido. Todas as variáveis próprias o usam, inclusive as que só o compose lê, e nenhuma colisão apareceu na implementação nem nos guias. `TRUSTED_PROXIES` segue sem prefixo.
 - **Porta 8080, pasta `/data` e UID 10001:** mantidos. Funcionaram nas duas variantes e plataformas, com raiz somente leitura e sem privilégios, e no roteiro do README. A porta publicada muda por `WLM_PORT`.
+
+### 2026-12-28, antes da versão 1.0.0
+Todos os valores foram mantidos. Os gatilhos da tabela continuam valendo como motivo para uma ADR nova, dentro do que o SemVer permite.
+
+- **Teto de 100 tools, fila de 100 e memória de 256 MB:** o teste de carga e o de resistência não mostraram fila nem falta de memória por causa deles. Com 32 MB e tools pesadas, é preciso baixar `WLM_TOOL_MAX_TOTAL`; o guia de implantação explica a conta.
+- **Sessões, 30 minutos e 1.000:** a memória ficou estável com cerca de 180 sessões vivas e centenas abandonadas. Ao faltar espaço, sai uma sessão do cliente que tem mais delas.
+- **Conexão parada não impede liberar a RAM:** mantido. Os avisos de mudança chegam na retomada, sem perda nos testes.
+- **Corpo de 1 MiB, `Origin` e texto iniciado por `-`:** nenhum caso real pediu outra regra. `Origin` tem ajuste por variável e o `-`, por parâmetro; o corpo é fixo.
+- **Rotas, troca de modo só ao reiniciar, `list_skills` e `read_skill`, `resources/subscribe` não oferecido:** a conformidade e os clientes testados não exigiram mudança.
+- **Limite do que se sabe:** não houve uso real em produção. Estes valores se apoiam em testes, não em relatos de usuários.
 
 ## Alternativas consideradas
 Voltar à entrevista para cada item. Todos têm um padrão razoável e reversível antes da primeira versão pública.

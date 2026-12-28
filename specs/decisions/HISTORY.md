@@ -14,7 +14,7 @@
 | [0010](0010-ip-real-do-cliente.md) | IP real atrás de proxy e limite por IP | aceita |
 | [0011](0011-publicacao-de-skills.md) | Skills pela extensão oficial e por tools | aceita |
 | [0012](0012-trabalho-direto-no-main.md) | Git direto no main, papéis e verificação | aceita; regra de parada substituída por 0014 |
-| [0013](0013-detalhes-provisorios.md) | Valores provisórios e gatilhos de revisão | provisória |
+| [0013](0013-detalhes-provisorios.md) | Valores padrão e gatilhos de revisão | aceita; revista antes da 1.0.0 |
 | [0014](0014-execucao-automatica.md) | Execução automática até a 1.0.0 e fluxo de publicação | aceita |
 | [0015](0015-alinhamento-com-as-fontes-mcp.md) | Ajustes de protocolo e skills após comparar as specs com as fontes MCP | aceita |
 | [0016](0016-protecao-das-conexoes.md) | Limites por conexão, teto de conexões e loopback IPv6 confiável | aceita |

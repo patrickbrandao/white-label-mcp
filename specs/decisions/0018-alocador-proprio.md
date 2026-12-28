@@ -9,7 +9,7 @@ O teste de resistência de 1 hora reprovou aos 25 minutos: o container de 32 MB 
 Cerca de 5 MB do servidor já tinham sido liberados. A musl só devolve uma região quando todos os blocos vizinhos saem, e os buffers de 8 KB das conexões abertas os prendiam.
 
 ## Decisão
-No Linux, o alocador do processo (`src/memory.rs`) dá páginas próprias a cada bloco de duas páginas ou mais e as devolve na hora. Os blocos menores seguem na musl. Até 32 blocos de 8 KB liberados ficam guardados, sem ocupar RAM, para a próxima requisição.
+No Linux, o alocador do processo (`src/memory.rs`) dá páginas próprias a cada bloco de duas páginas ou mais e as devolve na hora. Os blocos menores seguem na musl. Até 32 blocos de 8 KB liberados ficam guardados, sem ocupar RAM, para a próxima requisição. Pedidos de blocos com zeros sempre recebem páginas novas.
 
 O servidor também recusa as páginas de 2 MB (`PR_SET_THP_DISABLE`). Com elas, a RAM do processo saltava até 2 MB de uma vez, e um teste de 5 minutos reprovou por isso. A meta de 32 MB e os limites do teste não mudam.
 
