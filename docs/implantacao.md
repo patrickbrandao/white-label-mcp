@@ -6,15 +6,15 @@ Antes de abrir o servidor a outras máquinas, leia [Acesso](acesso.md).
 
 ## Compose
 
-```sh
-docker compose up -d --wait    # cria ou atualiza
-docker compose logs -f         # acompanha os logs
-docker compose down            # para e remove
-```
+| Comando | Efeito |
+|---|---|
+| `docker compose up -d --wait` | Cria ou atualiza o container |
+| `docker compose logs -f` | Acompanha os logs, até `Ctrl+C` |
+| `docker compose down` | Para e remove o container |
 
 Depois de mudar o `.env`, repita o `up`. Mudanças na pasta publicada não exigem isso.
 
-Para acrescentar algo sem mexer no arquivo baixado, como variáveis das tools, crie um `docker-compose.override.yml`. O Docker Compose junta os dois.
+Para acrescentar algo sem mexer no arquivo baixado, como variáveis das tools, crie um `docker-compose.override.yml`. O Docker Compose junta os dois. Os guias trazem vários exemplos desse arquivo: se você já tiver um, junte as chaves nele, sem repetir `services` nem `white-label-mcp`.
 
 A porta é publicada só em `127.0.0.1`. Para atender outras máquinas, use um [proxy reverso](acesso.md#proxy-reverso).
 
@@ -36,7 +36,7 @@ docker run -d --name meu-mcp \
   --sysctl kernel.msgmni=16 \
   --sysctl "kernel.sem=250 32000 32 128" \
   --cap-drop ALL --security-opt no-new-privileges:true \
-  --cpus 1 --memory 256m --pids-limit 512 --ulimit nofile=4096 \
+  --cpus 1 --memory 256m --memory-swap 256m --pids-limit 512 --ulimit nofile=4096 \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   ghcr.io/patrickbrandao/white-label-mcp:latest
 ```
@@ -49,7 +49,7 @@ O **Podman sem root** pode recusar os três `--sysctl`. Nesse caso, retire-os, s
 
 | Limite | Padrão | Variável do compose | Por que existe |
 |---|---|---|---|
-| Memória | 256 MB | `WLM_MEMORY` | Soma o servidor, as tools e as pastas temporárias |
+| Memória | 256 MB | `WLM_MEMORY` | Soma o servidor, as tools e as pastas temporárias. Não há swap além dela |
 | CPU | 1 núcleo | `WLM_CPUS` | |
 | Processos | 512 | `WLM_PIDS` | Contém uma tool que cria processos sem parar |
 | Arquivos abertos | 4096 | `WLM_NOFILE` | Conexões e tools |
@@ -106,7 +106,19 @@ Valem só com o compose:
 | `WLM_METRICS_LISTEN` | vazio | Endereço das [métricas](operacao.md#métricas); vazio desliga |
 
 - O compose não repassa `WLM_ROOT`, `WLM_LISTEN` nem `WLM_TOKEN_FILE`. Quem precisar delas usa o `docker-compose.override.yml`.
-- Durações levam unidade: `ms`, `s`, `m` ou `h`, de `100ms` a `168h`. Tamanhos levam `KiB` ou `MiB`. Os números são inteiros.
+- Durações levam unidade: `ms`, `s`, `m` ou `h`. Tamanhos levam `KiB` ou `MiB`. Os números são inteiros.
+- Faixas aceitas:
+
+  | Valor | De | Até |
+  |---|---|---|
+  | Durações | `100ms` | `168h` |
+  | `WLM_CACHE_MAX_BYTES` e `WLM_CACHE_MAX_FILE`, que não pode ser maior que o primeiro | `1KiB` | `16384MiB` |
+  | `WLM_TOOL_MAX_OUTPUT` | `1KiB` | `64MiB` |
+  | `WLM_TOOL_MAX_PER_IP` e `WLM_TOOL_MAX_TOTAL` | 1 | 10.000 |
+  | `WLM_SESSION_MAX` | 1 | 1.000.000 |
+  | `WLM_CONNECTION_MAX` | 1 | 100.000 |
+
+- `WLM_METRICS_LISTEN` não pode repetir `WLM_LISTEN`.
 - Variável vazia equivale a ausente.
 - Um valor inválido impede a partida, e o log cita a variável.
 - As variáveis são lidas só na partida.
@@ -116,9 +128,22 @@ Valem só com o compose:
 
 As tags seguem a versão: `0.1.0` é fixa, `0.1` recebe correções e `latest` é a mais recente. A imagem com Python e Node acrescenta `-full`, como em `0.1.0-full`; `full` é a mais recente dela. Em produção, fixe a versão em `WLM_IMAGE` e leia o [histórico de mudanças](../CHANGELOG.md) antes de trocar.
 
+Cada versão traz o próprio `docker-compose.yml`, com os limites dela. Atualize os dois juntos; seus ajustes ficam no `.env` e no `docker-compose.override.yml`. Com a versão fixa, troque antes a tag em `WLM_IMAGE`:
+
 ```sh
+curl -fsSLO https://github.com/patrickbrandao/white-label-mcp/releases/latest/download/docker-compose.yml
 docker compose pull
 docker compose up -d --wait
+```
+
+Para voltar, ponha a tag anterior em `WLM_IMAGE`, baixe o arquivo daquela versão, trocando `latest/download` por `download/v0.1.0`, por exemplo, e repita os dois últimos comandos.
+
+Sem compose, baixe a imagem, remova o container e repita o [`docker run`](#docker-sem-compose) com a tag desejada, para a frente ou para trás:
+
+```sh
+docker pull ghcr.io/patrickbrandao/white-label-mcp:latest
+docker stop meu-mcp
+docker rm meu-mcp
 ```
 
 O servidor não guarda estado. Ao parar, ele espera até 10 s pelas chamadas em andamento; clientes com sessão se reconectam sozinhos ou pedem uma nova.

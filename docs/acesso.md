@@ -16,15 +16,24 @@ O cliente envia `Authorization: Bearer <token>`. Há dois tokens possíveis:
 | não | sim | quem traz o do servidor |
 | sim | sim | quem traz um dos dois |
 
-**Defina sempre `WLM_TOKEN`.** Sem ele, um servidor cujo `server.yaml` não exista abre sem token: basta criar a pasta e esquecer o arquivo, ou apagá-lo.
+**Defina sempre `WLM_TOKEN`.** Sem ele, um servidor cujo `server.yaml` não exista abre sem token: basta criar a pasta e esquecer o arquivo, ou apagá-lo. Veja como [criar uma pasta com segurança](conteudo.md#um-ou-vários-servidores).
 
-Gere um token longo e ponha-o no `.env`, que não deve ir para o Git:
-
-```sh
-echo "WLM_TOKEN=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')" >> .env
-```
+O [roteiro do README](../README.md#3-crie-um-token-e-suba-o-servidor) gera um e o põe no `.env`, que não deve ir para o Git.
 
 O token tem até 4096 caracteres ASCII, sem espaços. Token errado ou ausente responde 401. Token na URL não é aceito. Não há limite de tentativas; por isso ele precisa ser longo e aleatório.
+
+### Trocar o token
+
+```sh
+unset WLM_TOKEN
+install -m 600 /dev/null .env.novo
+grep -v '^WLM_TOKEN=' .env >> .env.novo
+echo "WLM_TOKEN=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')" >> .env.novo
+mv .env.novo .env
+docker compose up -d --wait
+```
+
+O `unset` importa: uma variável exportada no terminal, como pede o Codex, vale mais do que o `.env`, e o container continuaria com o token antigo. O antigo vale até o `up`; depois, os clientes recebem 401 até receberem o novo. No Claude Code, rode `claude mcp remove meu-mcp` e repita o `mcp add` do README, depois de `. ./.env`.
 
 ### Token por servidor
 
@@ -91,7 +100,7 @@ Cada uma tem esquema, host e, se preciso, porta, sem caminho. `*` não é aceito
 
 ## IP do cliente
 
-O IP serve ao limite de tools por cliente e aos logs. Atrás de um proxy, ele vem de `X-Forwarded-For`, lido da direita para a esquerda, ou de `X-Real-IP`. O servidor só acredita nesses cabeçalhos se a conexão vier de um proxy confiável.
+O IP serve ao limite de tools por cliente e aos logs. Atrás de um proxy, ele vem de `X-Forwarded-For`, lido da direita para a esquerda, até 30 entradas e 2048 caracteres, ou de `X-Real-IP`. O servidor só acredita nesses cabeçalhos se a conexão vier de um proxy confiável.
 
 Com `TRUSTED_PROXIES` vazia, são confiáveis as faixas privadas, como `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` e a própria máquina. Isso funciona sem configuração com um proxy na rede do Docker, mas um cliente que chegue direto de uma dessas faixas pode forjar o cabeçalho e escapar do limite.
 
@@ -121,7 +130,7 @@ O servidor fala só HTTP/1.1, sem TLS. Fora da máquina local, ponha-o atrás de
 - esperar mais do que a tool mais demorada, somada à espera na fila;
 - repassar o caminho sem mudá-lo.
 
-Os dois exemplos usam um `docker-compose.override.yml`, que o Docker Compose soma ao `docker-compose.yml`. Ele retira a porta publicada, põe os dois containers em uma rede e fixa o IP do proxy, para informá-lo em `TRUSTED_PROXIES`. O número é alto porque o Docker distribui os primeiros da rede aos outros containers. Se a sub-rede já estiver em uso, troque-a nos três lugares. O certificado fica em `certs/`.
+Os dois exemplos usam um `docker-compose.override.yml`, que o Docker Compose soma ao `docker-compose.yml`. Ele retira a porta publicada, põe os dois containers em uma rede e fixa o IP do proxy, para informá-lo em `TRUSTED_PROXIES`. O número é alto porque o Docker distribui os primeiros da rede aos outros containers. Se a sub-rede já estiver em uso, troque-a nos três lugares. Os exemplos foram testados com o Docker Compose 5.8.1; se o seu não reconhecer `!reset`, atualize-o. O certificado fica em `certs/`.
 
 ### Nginx
 

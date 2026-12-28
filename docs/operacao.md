@@ -136,7 +136,7 @@ O motivo está no evento `invalid_config` ou `startup_failed`. Causas comuns: va
 
 ### A tool não aparece
 
-1. Procure `content_invalid` no log. `unknown field` é erro de digitação; `every element of command must be text` é falta de aspas.
+1. Procure `content_invalid` no log. `unknown field` é erro de digitação, assim como `command must be a list`, se foi o nome `command` que saiu errado; `every element of command must be text` é falta de aspas.
 2. Confira a extensão: `.yaml`, não `.yml`.
 3. Espere o intervalo de atualização, 30 s, e peça ao cliente para listar de novo. Alguns só leem a lista ao conectar.
 4. Confira o evento `mode`: uma pasta `tools` na raiz desliga os servidores das subpastas.
@@ -157,6 +157,16 @@ O servidor só lê o conteúdo quando alguém o pede. Antes da primeira requisi�
 | `must not start with a dash` | Veja `allowLeadingDash` em [Tools](tools.md#campos-do-parâmetro) |
 
 Uma variável de ambiente vazia na tool costuma ser falta de `env` na [declaração](tools.md#ambiente).
+
+O log diz que a tool falhou, mas não traz a saída, nem a de erro: ela só vai para o agente, e apenas quando o código é diferente de 0. Para vê-la, repita o comando no container, com a mesma pasta e o mesmo ambiente de uma tool sem `env`:
+
+```sh
+docker compose exec -w /data -e WLM_TOKEN= white-label-mcp \
+  env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  bash bin/dias_entre.sh 2026-01-01 2026-12-31
+```
+
+Com vários servidores, a pasta é `/data/<servidor>`. Esvazie também as variáveis com os [tokens deles](acesso.md#proteja-o-ambiente-do-container).
 
 ### Tudo parece vir do mesmo IP
 

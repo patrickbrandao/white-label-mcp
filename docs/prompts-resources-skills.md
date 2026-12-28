@@ -41,7 +41,7 @@ Teste:
 chamar prompts/get revisar '"name":"revisar","arguments":{"texto":"Segue os anexo.","tom":"formal"}'
 ```
 
-No Claude Code, ele aparece como `/meu-mcp:revisar`.
+O Claude Code o lista como `/meu-mcp:revisar (MCP)`. Também se pode digitar `/mcp__meu-mcp__revisar`, a forma que funciona em `claude -p`.
 
 ## Resources
 

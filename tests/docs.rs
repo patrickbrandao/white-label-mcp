@@ -1,6 +1,7 @@
 //! A documentação de uso não pode se afastar do projeto: os links relativos
-//! existem, e as variáveis são as mesmas no código, no compose, no
-//! `.env.example` e nos guias, com os mesmos valores padrão.
+//! existem, as variáveis são as mesmas no código, no compose, no `.env.example`
+//! e nos guias, com os mesmos valores padrão, e os comandos podem ser colados em
+//! bash e em zsh.
 //!
 //! verify: config
 
@@ -79,14 +80,44 @@ fn server_variables() -> BTreeSet<String> {
     matches(r#""(WLM_[A-Z_]+|TRUSTED_PROXIES)""#, source)
 }
 
-/// Variáveis e padrões do `.env.example`.
+/// Variáveis e padrões do `.env.example`. As desligadas têm `#` sem espaço, como
+/// `#WLM_TOKEN=`.
 fn example() -> BTreeMap<String, String> {
-    let text = read(".env.example");
-    let lines = text.lines().filter(|line| !line.starts_with('#'));
-    lines
-        .filter_map(|line| line.split_once('='))
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    let line = Regex::new(r"(?m)^#?([A-Z_]+)=(.*)$").unwrap();
+    line.captures_iter(&read(".env.example"))
+        .map(|it| (it[1].to_owned(), it[2].to_owned()))
         .collect()
+}
+
+/// Linhas dos blocos `sh`, que o leitor cola no terminal. Os blocos `bash` são
+/// arquivos de script.
+fn commands(text: &str) -> Vec<&str> {
+    let mut language = None;
+    let lines = text.lines().filter(|line| {
+        let Some(info) = line.trim_start().strip_prefix("```") else {
+            return language == Some("sh");
+        };
+        language = match language {
+            None => Some(info.trim()),
+            Some(_) => None,
+        };
+        false
+    });
+    lines.collect()
+}
+
+/// Por que a linha não funciona colada no zsh interativo, o padrão do macOS.
+fn zsh_problem(line: &str) -> Option<&'static str> {
+    let is_match = |pattern| Regex::new(pattern).unwrap().is_match(line);
+    if is_match(r"(^|\s)#") {
+        // Sem a opção INTERACTIVE_COMMENTS, o `#` vira argumento do comando.
+        Some("comentário: explique fora do bloco")
+    } else if is_match(r"\$\{\w+:?[+-][^}]*\s") {
+        // O zsh não divide o resultado em vários argumentos.
+        Some("expansão com espaço: escreva os argumentos por extenso")
+    } else {
+        None
+    }
 }
 
 /// Variáveis e padrões da tabela que segue um título do guia.
@@ -168,5 +199,46 @@ fn pages_cite_only_existing_variables() {
             .cloned()
             .collect();
         assert!(unknown.is_empty(), "{}: {unknown:?}", page.display());
+    }
+}
+
+/// Copiar o exemplo por cima de um `.env` não pode desligar o token em silêncio.
+#[test]
+fn example_does_not_set_an_empty_token() {
+    let text = read(".env.example");
+    assert!(text.contains("\n#WLM_TOKEN=\n") && !text.contains("\nWLM_TOKEN="));
+}
+
+#[test]
+fn commands_work_in_zsh() {
+    let mut checked = 0;
+    let mut problems = Vec::new();
+    for page in pages() {
+        for line in commands(&read(&page)) {
+            checked += 1;
+            if let Some(problem) = zsh_problem(line) {
+                problems.push(format!("{}: {problem}: {line}", page.display()));
+            }
+        }
+    }
+    assert!(checked > 0);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn zsh_problems_are_found() {
+    for line in [
+        "docker compose up -d --wait    # cria ou atualiza",
+        "# chamar <método> [nome]",
+        r#"    -H "Mcp-Method: $1" ${2:+-H "Mcp-Name: $2"} \"#,
+    ] {
+        assert!(zsh_problem(line).is_some(), "{line}");
+    }
+    for line in [
+        r#"  -H "Mcp-Name: ${2:-}" \"#,
+        r#"  -d "{${3:+$3,}}" "$#""#,
+        "curl https://exemplo.com/guia#titulo",
+    ] {
+        assert!(zsh_problem(line).is_none(), "{line}");
     }
 }

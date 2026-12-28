@@ -56,6 +56,8 @@ services:
       - no-new-privileges:true
     cpus: ${WLM_CPUS:-1}
     mem_limit: ${WLM_MEMORY:-256m}
+    # Igual a mem_limit: sem isto, o Docker concede o mesmo tanto em swap.
+    memswap_limit: ${WLM_MEMORY:-256m}
     pids_limit: ${WLM_PIDS:-512}
     ulimits:
       nofile: ${WLM_NOFILE:-4096}

@@ -13,7 +13,7 @@ Você precisa só do Docker, com o Docker Compose. Os comandos são para Linux, 
 ```sh
 mkdir -p meu-mcp/data/tools meu-mcp/data/bin
 cd meu-mcp
-curl -fsSLO https://raw.githubusercontent.com/patrickbrandao/white-label-mcp/main/docker-compose.yml
+curl -fsSLO https://github.com/patrickbrandao/white-label-mcp/releases/latest/download/docker-compose.yml
 ```
 
 `data/` é a pasta publicada. O compose já traz os limites de memória, CPU e processos.
@@ -53,8 +53,11 @@ Quem alcança o servidor pode executar as tools. O token impede isso.
 
 ```sh
 echo "WLM_TOKEN=$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')" > .env
+chmod 600 .env
 docker compose up -d --wait
 ```
+
+O `.env` guarda o token: não o ponha no Git.
 
 O servidor responde em `http://localhost:8080/mcp`, só nesta máquina. Se a porta 8080 estiver ocupada, acrescente `WLM_PORT=8081` ao `.env`, repita o `up` e troque a porta nos comandos seguintes.
 
@@ -104,7 +107,7 @@ codex mcp add meu-mcp --url http://localhost:8080/mcp --bearer-token-env-var WLM
 codex mcp list
 ```
 
-O Codex guarda o nome da variável, não o token. Ela precisa existir no terminal em que você o abre.
+O Codex guarda o nome da variável, não o token. Ela precisa existir no terminal em que você o abre. Ao [trocar o token](docs/acesso.md#trocar-o-token), lembre que ela também vale para o `docker compose`, acima do `.env`.
 
 **Outros clientes**
 

@@ -56,7 +56,7 @@ Nomes de tools e de parâmetros têm de 1 a 64 letras sem acento, números, `_` 
 | `description` | todos | Texto para o agente |
 | `required` | todos | `true` se o parâmetro for obrigatório; padrão `false` |
 | `default` | todos | Valor usado quando o agente não informa |
-| `pattern` | `string` | Expressão regular. Use `^` e `$`: sem eles, basta que um trecho combine |
+| `pattern` | `string` | Expressão regular. Use `^` e `$`: sem eles, basta que um trecho combine. `(?=` e `(?!` não são aceitos |
 | `allowLeadingDash` | `string` | Aceita texto iniciado por `-`; padrão `false` |
 | `minimum`, `maximum` | `integer`, `number` | Limites do valor |
 
@@ -187,20 +187,19 @@ Outros programas entram com uma [imagem própria](implantacao.md#imagem-própria
 
 ## Testar
 
-Esta função chama qualquer método do servidor. Cole-a no terminal, na pasta do `.env`:
+Esta função chama qualquer método do servidor: `chamar <método> [nome] [parâmetros]`, com os parâmetros em JSON, sem as chaves de fora. Cole-a no terminal, na pasta do `.env`:
 
 ```sh
 . ./.env
 URL=http://localhost:8080/mcp
 
-# chamar <método> [nome] [parâmetros em JSON, sem as chaves de fora]
 chamar() {
   curl -sS "$URL" \
     -H "Authorization: Bearer $WLM_TOKEN" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -H 'MCP-Protocol-Version: 2026-07-28' \
-    -H "Mcp-Method: $1" ${2:+-H "Mcp-Name: $2"} \
+    -H "Mcp-Method: $1" -H "Mcp-Name: ${2:-}" \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":{${3:+$3,}\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
   echo
 }
@@ -247,14 +246,14 @@ Escreva mensagens de erro que ajudem o agente a corrigir a chamada, e termine o 
 
 ## Ambiente
 
-- Por padrão, a tool recebe só `PATH`. Com `env: [NOME, OUTRA]`, recebe também as variáveis citadas; com `env: all`, todas as do container.
+- Por padrão, a tool recebe só `PATH`. Nem `HOME` existe: se o programa precisar dela, ponha `export HOME=/tmp` no script. Com `env: [NOME, OUTRA]`, recebe também as variáveis citadas; com `env: all`, todas as do container.
 - `WLM_TOKEN`, `WLM_TOKEN_FILE` e as variáveis usadas em `token.env` nunca são repassadas, nem com `all`.
 - `PATH` é fixo: `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`.
 - A entrada padrão é vazia. Um programa que espera digitação termina ou falha.
 - A pasta do servidor é somente leitura. Grave em `/tmp`, que é apagada quando o container é recriado e conta na memória dele. Apague o que criar.
-- A tool roda com o mesmo usuário do servidor e lê tudo o que ele lê, inclusive `server.yaml`. Publique só tools em que você confia.
+- A tool roda com o mesmo usuário do servidor e lê tudo o que ele lê, inclusive `server.yaml` e as pastas dos [outros servidores do container](conteudo.md#um-ou-vários-servidores). Publique só tools em que você confia.
 
-Para dar uma variável às tools, ponha-a no container e cite-a em `env`:
+Para dar uma variável às tools, ponha-a no container, pelo [arquivo de ajustes do compose](implantacao.md#compose), e cite-a em `env`:
 
 ```yaml
 # docker-compose.override.yml
@@ -278,6 +277,6 @@ services:
 - Acima dos limites de simultaneidade, a chamada espera na fila por até o tempo máximo da tool. Metade da fila é reservada a clientes que não têm outra chamada em espera.
 - Ao vencer o tempo, o processo e os filhos recebem `SIGTERM` e, 2 s depois, `SIGKILL`.
 - **Processos em segundo plano morrem com a tool**, mesmo com `nohup` ou `setsid`. Para um trabalho longo, aumente `timeout` ou envie-o a um serviço fora do container.
-- Clientes atrás do mesmo endereço público dividem o limite por IP. Veja [IP do cliente](acesso.md#ip-do-cliente).
+- Clientes atrás do mesmo endereço público (NAT) dividem o limite por IP. Se chamadas legítimas esperam na fila, aumente `WLM_TOOL_MAX_PER_IP`, até o valor de `WLM_TOOL_MAX_TOTAL`. Se o endereço for o do proxy ou o do gateway, corrija antes o [IP do cliente](acesso.md#ip-do-cliente).
 
 A memória e os processos das tools contam nos [limites do container](implantacao.md#limites-do-container).

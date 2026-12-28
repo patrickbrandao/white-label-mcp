@@ -25,7 +25,7 @@ Regras comuns:
 - Nomes iniciados por ponto são ignorados.
 - Um campo desconhecido ou repetido invalida o item. É assim que um erro de digitação aparece, em vez de ser ignorado.
 - Um item inválido sai do ar sozinho; o resto continua. O motivo vai para o log.
-- Links simbólicos só são seguidos se o destino estiver dentro da pasta montada.
+- Links simbólicos só são seguidos se o destino estiver dentro da pasta montada. Em `resources/` e em cada skill, o destino não pode sair da própria pasta.
 - No Linux, o usuário do container (UID 10001) precisa poder ler os arquivos. `chmod -R a+rX data` resolve.
 
 ## Instruções
@@ -48,7 +48,7 @@ limits:
 skillTools: true            # padrão: WLM_SKILL_TOOLS
 ```
 
-Todos os campos são opcionais. O token está em [Acesso](acesso.md#token). Se este arquivo for inválido ou o token citado não existir, o servidor responde 503, para nunca abrir por engano.
+Todos os campos são opcionais. O token está em [Acesso](acesso.md#token). Se este arquivo for inválido ou o token citado não existir, o servidor responde 503, para nunca abrir por engano. Se o arquivo de um servidor com token for apagado, o token ainda é exigido até 5 s depois de o servidor notar a falta; então, sem `WLM_TOKEN`, o acesso abre.
 
 ## Um ou vários servidores
 
@@ -83,7 +83,18 @@ No modo vários:
 - criar ou remover a pasta de um servidor vale sem reiniciar;
 - **toda** subpasta com nome válido vira servidor, mesmo vazia. Não deixe na raiz pastas que não sejam servidores;
 - o nome da pasta tem até 63 letras, números, `.`, `_` e `-`, e começa por letra ou número. `mcp`, `sse`, `messages`, `healthz` e `metrics` são reservados;
-- sem `WLM_TOKEN`, um servidor sem `server.yaml` fica aberto. Veja [Acesso](acesso.md#token).
+- sem `WLM_TOKEN`, um servidor sem `server.yaml` fica aberto. Veja [Acesso](acesso.md#token);
+- os servidores **não são isolados entre si**: uma tool lê as pastas de todos eles. Para separar clientes ou equipes, use um container para cada um.
+
+Para criar um servidor com token próprio sem deixá-lo aberto enquanto você copia os arquivos, monte a pasta com um nome iniciado por ponto, que é ignorado, e renomeie-a por último:
+
+```sh
+mkdir -p data/.vendas/tools
+printf 'token:\n  env: TOKEN_VENDAS\n' > data/.vendas/server.yaml
+mv data/.vendas data/vendas
+```
+
+A variável citada precisa já existir no container, como em [Token por servidor](acesso.md#token-por-servidor).
 
 ## Quando uma mudança vale
 
