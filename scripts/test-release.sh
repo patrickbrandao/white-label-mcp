@@ -70,7 +70,9 @@ esac
 STUB
 cat > "$FAKE/bin/grype" <<'STUB'
 #!/usr/bin/env bash
-cat "$FAKE/scan.json"
+echo "grype $*" >> "$FAKE/calls"
+case "$*" in *amd64*) arch=amd64 ;; *) arch=arm64 ;; esac
+sed "s/ARCH/$arch/" "$FAKE/scan.json"
 STUB
 printf '#!/bin/sh\n' > "$FAKE/bin/cargo"
 chmod +x "$FAKE/bin/"*
@@ -293,15 +295,37 @@ refuses "CHANGELOG.md sem texto na seção" "não tem texto" "${CHECK[@]}"
 
 # --- Verificação --------------------------------------------------------------
 
-SCAN=(./scripts/scan-images.sh "$FAKE/images")
-matches() { printf '{"source":{"type":"image"},"matches":[%s]}' "$1" > "$FAKE/scan.json"; }
+TARGET='"target":{"architecture":"ARCH"}'
+matches() { printf '{"source":{"type":"image",%s},"matches":[%s]}' "$TARGET" "$1" > "$FAKE/scan.json"; }
+# vulnerability <gravidade>
+vulnerability() {
+  matches '{"artifact":{"name":"a","version":"1"},"vulnerability":{"id":"CVE-1","severity":"'"$1"'","fix":{"versions":["2"]}}}'
+}
+for source in "$FAKE/images" --published; do
+  SCAN=(./scripts/scan-images.sh "$source")
+  matches ""
+  accepts "imagens sem vulnerabilidades ($source)" "${SCAN[@]}"
+  vulnerability High
+  accepts "vulnerabilidade alta ($source)" "${SCAN[@]}"
+  case "$OUTPUT" in *"| full, linux/arm64 | 0 | 1 | a 1: CVE-1 (corrigida em 2) |"*) ;; *) broken "a alta não está no resumo" ;; esac
+  vulnerability Critical
+  refuses "vulnerabilidade crítica ($source)" "críticas com correção disponível: 4" "${SCAN[@]}"
+  for result in "" "{" "{}" "null" "{\"source\":{\"type\":\"image\",$TARGET},\"matches\":null}" \
+    "{\"source\":{\"type\":\"directory\",$TARGET},\"matches\":[]}" \
+    '{"source":{"type":"image","target":{"architecture":"outra"}},"matches":[]}'; do
+    printf '%s' "$result" > "$FAKE/scan.json"
+    refuses "resultado do Grype: ${result:-vazio} ($source)" "resultado ilegível" "${SCAN[@]}"
+  done
+  rm "$FAKE/scan.json"
+  refuses "Grype em falha ($source)" "não conseguiu ler" "${SCAN[@]}"
+done
 matches ""
-accepts "imagens sem vulnerabilidades" "${SCAN[@]}"
-matches '{"artifact":{"name":"a","version":"1"},"vulnerability":{"id":"CVE-1","severity":"Critical","fix":{"versions":["2"]}}}'
-refuses "vulnerabilidade crítica" "críticas com correção disponível: 4" "${SCAN[@]}"
-for result in "" "{" "{}" "null" '{"source":{"type":"image"},"matches":null}' '{"source":{"type":"directory"},"matches":[]}'; do
-  printf '%s' "$result" > "$FAKE/scan.json"
-  refuses "resultado do Grype: ${result:-vazio}" "resultado ilegível" "${SCAN[@]}"
+accepts "imagens publicadas" "${SCAN[@]}"
+for tag in latest full; do
+  for arch in amd64 arm64; do
+    grep -q "^grype registry:ghcr.io/patrickbrandao/white-label-mcp:$tag --platform linux/$arch " "$FAKE/calls" ||
+      broken "não examinou $tag, linux/$arch"
+  done
 done
 
 # O projeto temporário não tem tests/.

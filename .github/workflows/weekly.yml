@@ -1,0 +1,74 @@
+# Busca semanal de falhas novas (specs/010-qualidade-e-observabilidade.md, CI): uma
+# vulnerabilidade pode ser divulgada depois do último commit e da última versão.
+# Só lê: não constrói nem publica nada.
+#
+# As ferramentas e as ações têm as mesmas versões de ci.yml; tests/docs.rs confere.
+name: Busca semanal
+
+on:
+  schedule:
+    # Segunda-feira, 09:23 UTC. Fora da hora cheia, quando o GitHub mais atrasa.
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    name: Imagens publicadas
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+
+      - name: Instalar o Grype
+        env:
+          VERSION: 0.124.0
+          SHA256: eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe
+        run: |
+          archive=$RUNNER_TEMP/grype.tar.gz
+          curl --silent --show-error --fail --location --retry 5 --retry-all-errors \
+            --output "$archive" "https://github.com/anchore/grype/releases/download/v$VERSION/grype_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" grype
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # O resumo do job mostra as altas; só as críticas reprovam.
+      - name: Procurar falhas com correção disponível
+        run: ./scripts/scan-images.sh --published
+
+  dependencies:
+    name: Dependências do main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+
+      # O rustup do runner lê versão e componentes de rust-toolchain.toml.
+      - name: Instalar o Rust
+        run: rustup toolchain install
+
+      - name: Instalar cargo-deny
+        env:
+          VERSION: 0.22.3
+          SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          archive=$RUNNER_TEMP/cargo-deny.tar.gz
+          curl --silent --show-error --fail --location --retry 5 --retry-all-errors \
+            --output "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/cargo-deny-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" --strip-components=1 "cargo-deny-$VERSION-x86_64-unknown-linux-musl/cargo-deny"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Qualquer vulnerabilidade conhecida reprova.
+      - name: Verificação
+        run: ./scripts/verify.sh full --only dependencies

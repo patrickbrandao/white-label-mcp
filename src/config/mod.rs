@@ -83,7 +83,8 @@ pub struct Config {
     pub idle_timeout: Duration,
     /// `WLM_CACHE_MAX_BYTES`: teto global do cache.
     pub cache_max_bytes: u64,
-    /// `WLM_CACHE_MAX_FILE`: maior arquivo em cache, nunca acima do teto.
+    /// `WLM_CACHE_MAX_FILE`: maior arquivo em cache, nunca acima do teto. O
+    /// padrão acompanha um teto menor que ele.
     pub cache_max_file: u64,
     /// `WLM_TOOL_TIMEOUT`: tempo máximo de uma tool.
     pub tool_timeout: Duration,
@@ -125,6 +126,8 @@ impl Config {
         let seconds = Duration::from_secs;
         let cache_size = |text: &str| value::size(text, value::CACHE_MAX);
         let tools = |text: &str| value::count(text, TOOLS_MAX);
+        let cache_max_bytes = env.get("WLM_CACHE_MAX_BYTES", 16 * MIB, cache_size)?;
+        let default_max_file = cache_max_bytes.min(512 * KIB);
 
         let config = Self {
             root: env
@@ -140,8 +143,8 @@ impl Config {
             })?,
             refresh_interval: env.get("WLM_REFRESH_INTERVAL", seconds(30), value::duration)?,
             idle_timeout: env.get("WLM_IDLE_TIMEOUT", seconds(120), value::duration)?,
-            cache_max_bytes: env.get("WLM_CACHE_MAX_BYTES", 16 * MIB, cache_size)?,
-            cache_max_file: env.get("WLM_CACHE_MAX_FILE", 512 * KIB, cache_size)?,
+            cache_max_bytes,
+            cache_max_file: env.get("WLM_CACHE_MAX_FILE", default_max_file, cache_size)?,
             tool_timeout: env.get("WLM_TOOL_TIMEOUT", seconds(30), value::duration)?,
             tool_max_output: env.get("WLM_TOOL_MAX_OUTPUT", 128 * KIB, |text| {
                 value::size(text, value::TOOL_OUTPUT_MAX)
@@ -308,7 +311,7 @@ mod tests {
         ("WLM_IDLE_TIMEOUT", &["500ms", "168h"], &["-1s", "169h"]),
         (
             "WLM_CACHE_MAX_BYTES",
-            &["512KiB", "16384MiB"],
+            &["1KiB", "16384MiB"],
             &["0MiB", "16385MiB"],
         ),
         ("WLM_CACHE_MAX_FILE", &["1KiB", "16MiB"], &["1024", "17MiB"]),
@@ -489,10 +492,30 @@ mod tests {
     }
 
     #[test]
-    fn cache_smaller_than_its_largest_file_is_invalid() {
-        let error = load(&[("WLM_CACHE_MAX_BYTES", "256KiB")]).unwrap_err();
-        assert_eq!(error.variable, "WLM_CACHE_MAX_FILE");
-        assert!(error.reason.contains("WLM_CACHE_MAX_BYTES"));
+    fn default_largest_file_follows_a_smaller_cache() {
+        for (total, expected) in [("1KiB", 1), ("256KiB", 256), ("512KiB", 512), ("1MiB", 512)] {
+            for informed in [&[][..], &[("WLM_CACHE_MAX_FILE", "")]] {
+                let variables = [&[("WLM_CACHE_MAX_BYTES", total)], informed].concat();
+                assert_eq!(load(&variables).unwrap().cache_max_file, expected * KIB);
+            }
+        }
+    }
+
+    #[test]
+    fn informed_largest_file_above_the_cache_is_invalid() {
+        let load = |file| {
+            load(&[
+                ("WLM_CACHE_MAX_BYTES", "256KiB"),
+                ("WLM_CACHE_MAX_FILE", file),
+            ])
+        };
+        assert_eq!(load("256KiB").unwrap().cache_max_file, 256 * KIB);
+        // Vale também para o próprio valor padrão, se informado.
+        for file in ["257KiB", "512KiB"] {
+            let error = load(file).unwrap_err();
+            assert_eq!(error.variable, "WLM_CACHE_MAX_FILE");
+            assert!(error.reason.contains("WLM_CACHE_MAX_BYTES"));
+        }
     }
 
     #[test]

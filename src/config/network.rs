@@ -43,13 +43,23 @@ fn prefix(text: &str) -> Result<IpNet, String> {
         .parse::<IpNet>()
         .or_else(|_| text.parse::<IpAddr>().map(IpNet::from))
         .map_err(|_| format!("{text:?} is not an IP address or a prefix such as 10.0.0.0/8"))?;
-    // Os endereços são comparados já convertidos de IPv4 mapeado em IPv6.
+    // Os endereços são comparados já convertidos de IPv4 mapeado em IPv6. Com
+    // prefixo menor que 96, `::ffff:10.0.0.0/8` viraria `::/8`: não confiaria no
+    // proxy, e sim em endereços que ninguém informou.
     if let IpNet::V6(mapped) = network
         && let Some(address) = mapped.addr().to_ipv4_mapped()
-        && let Some(length) = mapped.prefix_len().checked_sub(96)
-        && let Ok(converted) = Ipv4Net::new(address, length)
     {
-        return Ok(IpNet::V4(converted.trunc()));
+        return mapped
+            .prefix_len()
+            .checked_sub(96)
+            .and_then(|length| Ipv4Net::new(address, length).ok())
+            .map(|converted| IpNet::V4(converted.trunc()))
+            .ok_or_else(|| {
+                format!(
+                    "{text:?} is an IPv4 range written as IPv6, which needs a prefix from 96 to \
+                     128: 10.0.0.0/8 is ::ffff:10.0.0.0/104"
+                )
+            });
     }
     Ok(network.trunc())
 }
@@ -144,6 +154,25 @@ mod tests {
             proxies("10.1.2.3/8,::ffff:172.18.0.5,::ffff:10.0.0.0/104,::/0"),
             ["10.0.0.0/8", "172.18.0.5/32", "10.0.0.0/8", "::/0"]
         );
+    }
+
+    #[test]
+    fn ipv4_range_written_as_ipv6_is_the_ipv4_range() {
+        for (text, expected) in [
+            ("::ffff:10.1.2.3/96", "0.0.0.0/0"),
+            ("::ffff:10.1.2.3/104", "10.0.0.0/8"),
+            ("::ffff:a01:203/127", "10.1.2.2/31"),
+            ("::ffff:10.1.2.3/128", "10.1.2.3/32"),
+            ("::ffff:10.1.2.3", "10.1.2.3/32"),
+        ] {
+            assert_eq!(proxies(text), [expected], "{text}");
+        }
+        for length in 0..96 {
+            let entry = format!("::ffff:10.0.0.0/{length}");
+            let error = trusted_proxies(&format!("10.0.0.1,{entry}")).unwrap_err();
+            assert!(error.starts_with(&format!("{entry:?}")), "{error}");
+            assert!(error.contains("from 96 to 128"), "{error}");
+        }
     }
 
     #[test]

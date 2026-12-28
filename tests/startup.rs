@@ -141,15 +141,35 @@ async fn token_and_request_data_stay_out_of_the_log() {
     assert_secret_absent(&server.stop().await);
 }
 
-/// 008 RF-14.
+/// 008 RF-13 e RF-14. Sem a recusa, `::ffff:10.0.0.0/8` viraria `::/8`.
 #[tokio::test]
 async fn invalid_proxy_prevents_the_startup_and_is_cited() {
-    let builder = Server::builder(Content::new()).env("TRUSTED_PROXIES", "10.0.0.0/33");
-    let exit = builder.run_to_exit().await;
+    for entry in ["10.0.0.0/33", "::ffff:10.0.0.0/8"] {
+        let builder = Server::builder(Content::new()).env("TRUSTED_PROXIES", entry);
+        let exit = builder.run_to_exit().await;
+        assert_eq!(exit.status.code(), Some(1), "{exit:#?}");
+        let event = exit.event("invalid_config");
+        assert_eq!(event["variable"], "TRUSTED_PROXIES");
+        assert!(event["error"].as_str().unwrap().contains(entry));
+    }
+}
+
+/// 003 RF-15: um cache menor que o padrão do maior arquivo basta para iniciar;
+/// os dois informados e incompatíveis, não.
+#[tokio::test]
+async fn small_cache_needs_no_other_variable() {
+    let small = || Server::builder(Content::new()).env("WLM_CACHE_MAX_BYTES", "256KiB");
+    let server = small().start().await;
+    let response = client().get(server.url("/healthz")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+
+    let exit = small()
+        .env("WLM_CACHE_MAX_FILE", "512KiB")
+        .run_to_exit()
+        .await;
     assert_eq!(exit.status.code(), Some(1), "{exit:#?}");
     let event = exit.event("invalid_config");
-    assert_eq!(event["variable"], "TRUSTED_PROXIES");
-    assert!(event["error"].as_str().unwrap().contains("10.0.0.0/33"));
+    assert_eq!(event["variable"], "WLM_CACHE_MAX_FILE");
 }
 
 /// 009 RF-07: o resultado do subcomando segue o estado do servidor.

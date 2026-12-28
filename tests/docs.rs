@@ -1,7 +1,8 @@
 //! A documentação de uso não pode se afastar do projeto: os links relativos
 //! existem, as variáveis são as mesmas no código, no compose, no `.env.example`
 //! e nos guias, com os mesmos valores padrão, e os comandos podem ser colados em
-//! bash e em zsh.
+//! bash e em zsh. O compose de referência mantém os limites da spec 009, e a busca
+//! semanal usa as ferramentas do CI.
 //!
 //! verify: config
 
@@ -9,9 +10,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use regex_lite::Regex;
+use serde_json::{Map, Value, json};
 
 const GUIDE: &str = "docs/implantacao.md";
 
@@ -134,6 +137,102 @@ fn table(title: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// O serviço do compose de referência, como o Docker o entende. Nada é criado.
+fn compose_service(variables: &[(&str, &str)]) -> Map<String, Value> {
+    let mut command = Command::new("docker");
+    // Variáveis e o .env de quem roda não mudam o que é conferido.
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("COMPOSE_") || text.starts_with("WLM_") {
+            command.env_remove(&name);
+        }
+    }
+    let output = command
+        .current_dir(root())
+        .args(["compose", "--env-file", "/dev/null"])
+        .args(["-f", "docker-compose.yml", "config", "--format", "json"])
+        .envs(variables.iter().copied())
+        .output()
+        .expect("este teste precisa do Docker com o Compose");
+    assert!(output.status.success(), "{output:?}");
+    let config: Value = serde_json::from_slice(&output.stdout).unwrap();
+    config["services"]["white-label-mcp"]
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+/// Limites e proteções de 009, com os valores padrão. `null` é o que não pode
+/// existir. De `ports` e `volumes`, só o que importa aqui; ver `limit`.
+fn compose_limits() -> Map<String, Value> {
+    let limits = json!({
+        "mem_limit": "268435456",
+        "memswap_limit": "268435456",
+        "cpus": "1",
+        "pids_limit": "512",
+        "ulimits": {"nofile": "4096"},
+        "ports": ["127.0.0.1"],
+        "volumes": ["true"],
+        "logging": {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}},
+        "read_only": "true",
+        "cap_drop": ["ALL"],
+        "security_opt": ["no-new-privileges:true"],
+        "tmpfs": [
+            "/tmp:size=64m,nr_inodes=16384,mode=1777",
+            "/run:size=16m,nr_inodes=4096,mode=1777",
+            "/dev/shm:size=16m,nr_inodes=4096,mode=1777",
+        ],
+        "sysctls": {
+            "kernel.shmall": "4096",
+            "kernel.msgmni": "16",
+            "kernel.sem": "250 32000 32 128",
+        },
+        "stop_grace_period": "15s",
+        "init": null,
+        "privileged": null,
+        "cap_add": null,
+        "devices": null,
+        "ipc": null,
+        "network_mode": null,
+        "pid": null,
+        "user": null,
+    });
+    limits.as_object().unwrap().clone()
+}
+
+/// Um campo do serviço, na forma de `compose_limits`. Números e booleanos viram
+/// texto: o Compose não os escreve sempre do mesmo jeito.
+fn limit(service: &Map<String, Value>, name: &str) -> Value {
+    fn text(value: &Value) -> Value {
+        match value {
+            Value::Bool(_) | Value::Number(_) => value.to_string().into(),
+            Value::Array(items) => items.iter().map(text).collect(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| (name.clone(), text(value)))
+                .collect(),
+            Value::Null | Value::String(_) => value.clone(),
+        }
+    }
+    let value = text(service.get(name).unwrap_or(&Value::Null));
+    let detail = match name {
+        "ports" => "host_ip",
+        "volumes" => "read_only",
+        _ => return value,
+    };
+    let items = value.as_array().into_iter().flatten();
+    items.map(|item| item[detail].clone()).collect()
+}
+
+/// Limites que sumiram ou mudaram.
+fn changed_limits(service: &Map<String, Value>) -> Vec<String> {
+    let limits = compose_limits().into_iter();
+    limits
+        .filter(|(name, expected)| limit(service, name) != *expected)
+        .map(|(name, _)| name)
+        .collect()
+}
+
 #[test]
 fn relative_links_exist() {
     let link = Regex::new(r"\]\(([^)\s]+)\)").unwrap();
@@ -241,4 +340,41 @@ fn zsh_problems_are_found() {
     ] {
         assert!(zsh_problem(line).is_none(), "{line}");
     }
+}
+
+/// 009 RF-06 e Compose: uma tool não pode esgotar a máquina nem ganhar privilégio.
+#[test]
+fn compose_keeps_every_limit() {
+    let service = compose_service(&[]);
+    assert_eq!(changed_limits(&service), [""; 0], "{service:#?}");
+
+    // O teto com swap acompanha o de memória quando o usuário o muda.
+    let larger = compose_service(&[("WLM_MEMORY", "512m")]);
+    for name in ["mem_limit", "memswap_limit"] {
+        assert_eq!(limit(&larger, name), "536870912", "{name}");
+    }
+
+    // A conferência percebe a falta de cada um.
+    for (name, expected) in compose_limits() {
+        let mut service = service.clone();
+        if expected.is_null() {
+            service.insert(name.clone(), true.into());
+        } else {
+            service.remove(&name);
+        }
+        assert_eq!(changed_limits(&service), [name]);
+    }
+}
+
+/// Uma versão trocada só no CI deixaria a busca semanal com a antiga.
+#[test]
+fn weekly_search_uses_the_versions_of_the_ci() {
+    let pins = |workflow: &str| {
+        let text = read(Path::new(".github/workflows").join(workflow));
+        matches(r"(?m)^\s*(?:- )?((?:uses|VERSION|SHA256): .+)$", &text)
+    };
+    let weekly = pins("weekly.yml");
+    assert!(weekly.len() >= 5, "{weekly:?}");
+    let different: Vec<_> = weekly.difference(&pins("ci.yml")).cloned().collect();
+    assert!(different.is_empty(), "diferentes de ci.yml: {different:?}");
 }
