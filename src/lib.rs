@@ -8,6 +8,7 @@ pub mod access;
 pub mod cache;
 pub mod config;
 pub mod content;
+mod memory;
 pub mod observability;
 pub mod protocol;
 pub mod tools;

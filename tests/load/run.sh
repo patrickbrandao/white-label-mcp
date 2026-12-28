@@ -4,7 +4,7 @@
 #
 # Uso: tests/load/run.sh [--image <imagem>] [stateless|session|http-sse]...
 #      tests/load/run.sh --self-test
-#      tests/load/run.sh --endurance [duração, como 60s, 10m ou 1h] [--image <imagem>]
+#      tests/load/run.sh --endurance [duração, como 60s, 10m ou 1h] [--pressure] [--image <imagem>]
 #      tests/load/run.sh --endurance --self-test
 #
 # `--endurance` é o teste de resistência, de 1 hora sem outra duração; ver
@@ -68,7 +68,7 @@ die() {
 usage() {
   echo "uso: tests/load/run.sh [--image <imagem>] [stateless|session|http-sse]..." >&2
   echo "     tests/load/run.sh --self-test" >&2
-  echo "     tests/load/run.sh --endurance [60s|10m|1h] [--image <imagem>]" >&2
+  echo "     tests/load/run.sh --endurance [60s|10m|1h] [--pressure] [--image <imagem>]" >&2
   echo "     tests/load/run.sh --endurance --self-test" >&2
   exit 2
 }
@@ -76,6 +76,7 @@ usage() {
 IMAGE=""
 SELF_TEST=""
 ENDURANCE=""  # segundos do teste de resistência
+PRESSURE=""   # repete o pior momento da memória; ver endurance.sh
 CLIENTS=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -94,6 +95,7 @@ while [ "$#" -gt 0 ]; do
       fi
       [ "$ENDURANCE" -ge 60 ] || usage
       ;;
+    --pressure) PRESSURE=yes ;;
     stateless | session | http-sse) CLIENTS="$CLIENTS $1" ;;
     *) usage ;;
   esac
@@ -105,6 +107,8 @@ if [ -n "$ENDURANCE" ]; then
   OUTPUT=target/endurance
 fi
 [ -n "$CLIENTS" ] || CLIENTS=$ALL_CLIENTS
+# O autoteste já escolhe o que acrescentar à carga.
+[ -z "$PRESSURE" ] || { [ -n "$ENDURANCE" ] && [ -z "$SELF_TEST" ]; } || usage
 
 for tool in docker jq; do
   command -v "$tool" >/dev/null 2>&1 || die "ferramenta ausente: $tool"
@@ -192,6 +196,10 @@ services:
     restart: "no"
     ports: !reset []
     memswap_limit: \${WLM_MEMORY}
+END
+[ -z "$PRESSURE" ] || cat >>"$WORK/override.yml" <<END
+    healthcheck:
+      interval: 1s
 END
 [ -z "$ENDURANCE" ] || cat >>"$WORK/override.yml" <<END
     volumes:

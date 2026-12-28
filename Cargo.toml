@@ -18,9 +18,10 @@ hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
 # padrão, em src/tools: `process` recolheria os filhos por conta própria.
 tokio = { version = "1.55.0", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 # Sistema operacional: limite de arquivos abertos, opções de socket, sinais ao
-# grupo de processos, `dumpable` e, em `fs`, o inotify do modo `watch`. Por isso
-# não há biblioteca de avisos de arquivos: fora do Linux, `watch` vira `poll`.
-rustix = { version = "1.1.7", features = ["fs", "net", "process"] }
+# grupo de processos, `dumpable`, as páginas do alocador (`mm`) e, em `fs`, o
+# inotify do modo `watch`. Por isso não há biblioteca de avisos de arquivos: fora
+# do Linux, `watch` vira `poll`.
+rustix = { version = "1.1.7", features = ["fs", "mm", "net", "process"] }
 # Leitura de configuração e conteúdo.
 ipnet = "2.12.3"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -486,6 +486,8 @@ fn pages(client: &mut Client, kind: Type) -> Result<Vec<Target>> {
 
 /// Chamadas que criam um processo. A latência delas não entra na meta.
 const TOOL_LABEL: &str = "tools/call, com processo";
+/// As de [`press_tools`].
+const BURST_LABEL: &str = "tools/call, da rajada";
 
 struct Shared<'a> {
     address: SocketAddr,
@@ -1055,8 +1057,9 @@ fn rest(metrics: SocketAddr, when: &str) -> Result<()> {
 
 // --- Roteiro geral ----------------------------------------------------------------------
 
-/// `injection` provoca uma falha, para o autoteste: `error` tira do ar um arquivo
-/// que não deveria mudar, `descriptors` abre canais e nunca os fecha.
+/// `injection` acrescenta algo à carga: `tools` chama tools sem parar. Para o
+/// autoteste, provoca uma falha: `error` tira do ar um arquivo que não deveria
+/// mudar, `descriptors` abre canais e nunca os fecha.
 pub fn run(
     address: &str,
     metrics: &str,
@@ -1139,6 +1142,7 @@ pub fn run(
         spawn(scope, shared, move || count_notices(shared, channel));
         match injection {
             "error" => spawn(scope, shared, || hide_a_resource(shared)),
+            "tools" => spawn(scope, shared, || press_tools(shared)),
             "descriptors" => {
                 let leaked = &mut leaked;
                 spawn(scope, shared, move || leak_channels(shared, leaked));
@@ -1183,6 +1187,40 @@ fn leak_channels(shared: &Shared<'_>, leaked: &mut Vec<Client>) {
     while !shared.is_over() && leaked.len() < 500 {
         leaked.extend(open(shared, Kind::HttpSse, CLIENTS + 10));
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Mais de trinta chamadas de tool por segundo, além das dos clientes: cada uma
+/// é um processo a mais no container.
+fn press_tools(shared: &Shared<'_>) {
+    let mix = &shared.mixes[0];
+    let kind = KINDS[0].0;
+    let tools = mix.iter().find(|slot| slot.label == TOOL_LABEL);
+    let Some(tools) = tools else {
+        return shared.fail("não há tools para a rajada".to_owned());
+    };
+    let mut client = None;
+    for target in tools.targets.iter().cycle() {
+        if shared.is_over() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+        if shared.load_left(Instant::now()).is_zero() {
+            continue;
+        }
+        if client.is_none() {
+            client = open(shared, kind, CLIENTS + 11);
+        }
+        let Some(open_client) = &mut client else {
+            continue;
+        };
+        match shared.call(open_client, target) {
+            Ok(()) => *shared.tally().requests.entry(BURST_LABEL).or_default() += 1,
+            Err(error) => {
+                shared.fail(error);
+                client = None;
+            }
+        }
     }
 }
 

@@ -12,6 +12,14 @@
 # - antes e depois da carga, sem clientes, os descritores e os processos precisam
 #   ser os mesmos.
 #
+# `--pressure` repete a cada segundo o pior momento da memória, para que poucos
+# minutos bastem para acusá-lo. O Docker roda a verificação de saúde dentro do
+# container, e o processo que a inicia (`runc init`) ocupa ali de 4 a 9 MB por
+# alguns milissegundos. Pela imagem, isso ocorre a cada 30 s: em um minuto de
+# carga são duas ou três vezes, e uma falta de memória quase nunca aparece. Aqui
+# são sessenta, com uma rajada de tools ao mesmo tempo. Limites e metas são os
+# mesmos.
+#
 # O padrão, de 1 h, leva cerca de 70 min com o aquecimento e o preparo; `60s`,
 # menos de 3 min. `--self-test` leva cerca de 9 min: confere que uma medição sem
 # falha é aprovada, e que vazamento de memória, de descritores e um erro no meio
@@ -76,7 +84,8 @@ MEMORY_LEAK='while :; do printf -v part "%*s" 200000 ""; all+=("$part"); sleep 1
 # json_lines <arquivo>: só as linhas inteiras. A última pode ter sido cortada.
 json_lines() { jq -cR 'fromjson? // empty' "$1"; }
 
-# endure <segundos> <none|memory|descriptors|error>: mede em um container novo.
+# endure <segundos> <none|tools|memory|descriptors|error>: mede em um container
+# novo.
 endure() {
   local seconds=$1 injection=$2 logs sampler
   local VOLUME=() NETWORK=none
@@ -223,10 +232,12 @@ test_endurance() {
 
 # run_endurance <segundos>
 run_endurance() {
+  local injection=none
+  [ -z "$PRESSURE" ] || injection=tools
   # O Mac não pode dormir no meio da medição.
   if command -v caffeinate >/dev/null 2>&1; then caffeinate -i -w $$ & fi
   echo "resistência por $1 s, mais o aquecimento; acompanhe em $OUTPUT/events.jsonl"
-  endure "$1" none
+  endure "$1" "$injection"
   judge_endurance
   jq --arg machine "$(machine)" --arg commit "$(commit)" '{commit: $commit, machine: $machine} + .' \
     "$WORK/judged.json" >"$OUTPUT/report.json"
