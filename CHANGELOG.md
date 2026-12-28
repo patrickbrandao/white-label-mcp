@@ -6,6 +6,8 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 ### Segurança
 - O nome na URL precisa ser idêntico ao da pasta. Em volumes que não diferenciam maiúsculas, como os do Docker Desktop no macOS, outra grafia do nome abria um servidor protegido por alguns segundos quando o `server.yaml` sumia. Afeta a 0.1.1.
 - Um token digitado no lugar errado em `server.json` ou `server.yaml` não aparece mais no log.
+- Trocar ou retirar um token encerra os canais de eventos abertos com o token antigo.
+- Ao atingir `WLM_SESSION_MAX`, sai uma sessão do cliente que tem mais sessões, e não a de outro cliente.
 
 ## [0.1.1] - 2026-12-27
 Primeira versão com imagens publicadas, para uso inicial.
