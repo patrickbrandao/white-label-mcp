@@ -81,9 +81,21 @@ async fn connections_stay_below_the_open_files_limit() {
     let mut open: Vec<_> = (0..20).map(|_| connect(server.address)).collect();
     assert!(is_healthy(server.address));
 
-    // Além da reserva de loopback, 503, sem um aviso para cada recusa. As
-    // primeiras 16 esperam o cliente fechar e também cabem no limite.
-    open.extend((0..4 + 16).map(|_| connect(server.address)));
+    // As 4 que faltam para encher a reserva de loopback. A da verificação de saúde
+    // pode ainda ocupar uma vaga por um instante, e por isso cada uma se confirma.
+    let started = Instant::now();
+    while open.len() < 24 {
+        assert!(started.elapsed() < LIMIT, "a vaga não foi liberada");
+        let mut stream = connect(server.address);
+        stream.write_all(REQUEST).unwrap();
+        if status(&mut stream) == "HTTP/1.1 200" {
+            open.push(stream);
+        }
+    }
+
+    // Além dela, 503, sem um aviso para cada recusa. As primeiras 16 esperam o
+    // cliente fechar e também cabem no limite.
+    open.extend((0..16).map(|_| connect(server.address)));
     for _ in 0..100 {
         assert_eq!(status(&mut connect(server.address)), "HTTP/1.1 503");
     }
