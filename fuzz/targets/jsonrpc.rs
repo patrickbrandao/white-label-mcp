@@ -88,10 +88,10 @@ fn handle(
     let (accepted, version) = match incoming.route(declared)? {
         Route::Stateless => (incoming.stateless(mirror), Version::V2026_07_28),
         Route::Initialize => (incoming.with_version(Version::ASSUMED), Version::ASSUMED),
-        Route::Session(declared) => {
+        Route::Session(_) => {
             let negotiated = str::from_utf8(session).ok().and_then(Version::parse);
             let negotiated = negotiated.filter(|it| !it.is_stateless());
-            let version = declared.or(negotiated).unwrap_or(Version::ASSUMED);
+            let version = negotiated.unwrap_or(Version::ASSUMED);
             (incoming.with_version(version), version)
         }
     };
@@ -185,10 +185,11 @@ fn check_request(request: Request, text: &str, id: Id) {
         Answer::Reply(reply) => reply,
         Answer::Listen(listen) => {
             assert_eq!(method, "subscriptions/listen");
-            let mut feed = listen.open(|interest| {
+            let mut feed = ready(listen.open(async |interest| {
                 assert!(interest.uris.len() <= Interest::MAX_URIS);
-                SERVER.subscribe_with(interest, white_label_mcp::content::grant::Grant::always())
-            });
+                let grant = white_label_mcp::content::grant::Grant::always();
+                SERVER.subscribe_with(interest, grant).await
+            }));
             let mut first = Vec::new();
             while let Some((part, _)) = feed.confirmation() {
                 first.extend(part);

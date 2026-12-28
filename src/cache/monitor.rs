@@ -11,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::{Instant, sleep_until};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep_until},
+};
 
 use super::{
     shelf::{Garbage, ListCheck, Shelf, State},
@@ -22,7 +25,7 @@ use super::{
 use crate::{
     config::RefreshMode,
     content::{
-        changes::{Change, Interest, Subscription},
+        changes::{Interest, Subscription},
         disk::{DiskError, Stamp, Trace},
         grant::{Grant, Requirement},
         resources,
@@ -44,8 +47,10 @@ pub struct Use {
 
 impl Use {
     pub fn new(store: &Arc<Store>, name: &Name) -> Self {
-        let mut shelf = store.shelf();
-        let state = shelf.state(name);
+        Self::begin(store, store.shelf().state(name), name)
+    }
+
+    fn begin(store: &Arc<Store>, state: &mut State, name: &Name) -> Self {
         state.uses += 1;
         state.last_use = Instant::now();
         store.ensure_monitor(state, name);
@@ -94,6 +99,8 @@ impl Drop for ForgetOnClose {
 
 /// O que uma checagem confere.
 struct Plan {
+    /// Os itens guardados depois disto não estão em `cached`.
+    tick: u64,
     /// Itens em cache que ainda valem, com o identificador de cada um.
     cached: Vec<(Key, u64, Version)>,
     lists: Vec<ListKind>,
@@ -108,6 +115,8 @@ fn secret_dir(file: &Path) -> Option<PathBuf> {
 /// O que ela encontrou.
 #[derive(Default)]
 struct Findings {
+    /// O de [`Plan`].
+    tick: u64,
     /// Pastas a acompanhar além das percorridas.
     dirs: BTreeSet<PathBuf>,
     stale: Vec<(Key, u64)>,
@@ -121,7 +130,7 @@ struct Findings {
 
 impl Store {
     /// Modo em vigor: `watch` vira `poll` se os avisos falharem.
-    fn refresh(&self) -> RefreshMode {
+    pub fn refresh(&self) -> RefreshMode {
         match &self.watcher {
             Some(watcher) if watcher.has_failed() => RefreshMode::Poll,
             _ => self.refresh_mode,
@@ -162,12 +171,39 @@ impl Store {
         }
     }
 
-    pub fn subscribe(
+    /// Abre um canal. Só termina quando há com o que comparar o que ele acompanha:
+    /// nenhuma mudança posterior se perde (004 RF-11).
+    pub async fn subscribe(
         self: &Arc<Self>,
         name: &Name,
         interest: Interest,
         grant: Grant,
     ) -> Subscription {
+        let (subscription, usage, checked) = self.open_channel(name, interest, grant);
+        loop {
+            // Criada antes de conferir, não perde uma checagem que termine agora.
+            let next = checked.notified();
+            let is_ready = {
+                let mut shelf = self.shelf();
+                let state = shelf.same_state(name, usage.id);
+                // Sem ele, a pasta sumiu e o canal já se encerrou.
+                state.is_none_or(|it| it.has_baseline(subscription.interest()))
+            };
+            if is_ready {
+                return subscription;
+            }
+            next.await;
+        }
+    }
+
+    /// O canal, um uso, que impede a liberação antes da primeira checagem, e quem
+    /// avisa do fim dela.
+    fn open_channel(
+        self: &Arc<Self>,
+        name: &Name,
+        interest: Interest,
+        grant: Grant,
+    ) -> (Subscription, Use, Arc<Notify>) {
         let mut shelf = self.shelf();
         let state = shelf.state(name);
         interest.uris.iter().for_each(|uri| state.follow(uri));
@@ -184,10 +220,11 @@ impl Store {
             name: Arc::clone(name),
             id: state.id,
         };
-        self.ensure_monitor(state, name);
+        let usage = Use::begin(self, state, name);
         // Registra o ponto de partida do que o canal acompanha.
         state.check_by(Instant::now());
-        subscription.on_close(guard)
+        let checked = Arc::clone(&state.checked);
+        (subscription.on_close(guard), usage, checked)
     }
 
     async fn monitor(self: Arc<Self>, name: Name, id: u64) {
@@ -297,6 +334,8 @@ impl Store {
                 let mut shelf = self.shelf();
                 if let Some(state) = shelf.same_state(name, id) {
                     state.check_by(Instant::now() + self.refresh_interval);
+                    state.miss();
+                    state.checked.notify_waiters();
                 }
             }
         }
@@ -304,6 +343,7 @@ impl Store {
 
     fn plan(&self, name: &Name, id: u64) -> Option<Plan> {
         let mut shelf = self.shelf();
+        let tick = shelf.tick();
         let state = shelf.same_state(name, id)?;
         let wanted = state.hub.wanted();
         let is_wanted = |kind: &ListKind| match kind {
@@ -312,6 +352,7 @@ impl Store {
             ListKind::Resources => wanted.resources,
         };
         Some(Plan {
+            tick,
             // Em `off`, o que está em cache não é checado (005 RF-10).
             cached: match self.refresh() {
                 RefreshMode::Off => Vec::new(),
@@ -352,6 +393,13 @@ impl Store {
             for (key, id) in &findings.stale {
                 state.mark_same_stale(key, *id);
             }
+            let mut lists = findings.lists.iter();
+            let mut followed = findings.followed.iter();
+            if !lists.all(|(kind, signature)| state.is_same_list(*kind, *signature))
+                || !followed.all(|(uri, stamp)| state.is_same_resource(uri, *stamp))
+            {
+                state.distrust_since(findings.tick);
+            }
         }
         // Antes dos avisos: quem perdeu o acesso não os recebe.
         self.review_channels(name, id).await;
@@ -361,26 +409,24 @@ impl Store {
                 return;
             };
             for (uri, stamp) in findings.followed {
-                let Some(followed) = state.followed.get_mut(&uri) else {
-                    continue;
-                };
-                if followed.seen.replace(stamp).is_some_and(|old| old != stamp) {
-                    state.hub.publish(&Change::Resource(uri));
-                }
+                state.check_resource(uri, stamp);
             }
             if findings.again {
                 state.check_by(Instant::now() + WATCH_DELAY);
             }
-            if findings.failed {
-                state.check_by(Instant::now() + self.refresh_interval);
-            }
             let lists = findings.lists.into_iter();
-            lists
+            let rebuild = lists
                 .filter(|(kind, signature)| {
                     state.check_list(*kind, *signature) == ListCheck::Rebuild
                 })
                 .map(|(kind, _)| kind)
-                .collect()
+                .collect();
+            if findings.failed {
+                state.check_by(Instant::now() + self.refresh_interval);
+                state.miss();
+            }
+            state.checked.notify_waiters();
+            rebuild
         };
         for kind in rebuild {
             if self.rebuild(name, kind).await.is_err()
@@ -417,17 +463,19 @@ impl Store {
 impl Plan {
     /// O que não puder ser conferido fica como está, sem impedir o resto. O
     /// motivo já foi para o log.
+    ///
+    /// O que gera avisos vem antes: um item em cache só é dado como atual depois
+    /// disso, e o aviso de uma mudança nunca sai com a versão antiga no ar. As
+    /// listas ficam no meio porque `checker` guarda o que elas viram das pastas.
     fn run(self, folder: &Folder) -> Findings {
         let mut checker = Checker::new(folder);
-        let mut findings = Findings::default();
-        for (key, id, version) in self.cached {
-            if let Version::Whole(Value::Opened(opened)) = &version {
-                let secret = opened.loaded.token_file.as_deref();
-                findings.dirs.extend(secret.and_then(secret_dir));
-            }
-            match checker.is_current(&key, &version) {
-                Ok(true) => {}
-                Ok(false) => findings.stale.push((key, id)),
+        let mut findings = Findings {
+            tick: self.tick,
+            ..Findings::default()
+        };
+        for uri in self.followed {
+            match resources::stamp(folder, &uri) {
+                Ok(stamp) => findings.followed.push((uri, stamp)),
                 Err(_) => findings.failed = true,
             }
         }
@@ -437,9 +485,14 @@ impl Plan {
                 Err(_) => findings.failed = true,
             }
         }
-        for uri in self.followed {
-            match resources::stamp(folder, &uri) {
-                Ok(stamp) => findings.followed.push((uri, stamp)),
+        for (key, id, version) in self.cached {
+            if let Version::Whole(Value::Opened(opened)) = &version {
+                let secret = opened.loaded.token_file.as_deref();
+                findings.dirs.extend(secret.and_then(secret_dir));
+            }
+            match checker.is_current(&key, &version) {
+                Ok(true) => {}
+                Ok(false) => findings.stale.push((key, id)),
                 Err(_) => findings.failed = true,
             }
         }

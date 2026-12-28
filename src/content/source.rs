@@ -86,12 +86,19 @@ pub trait ServerHandle: Send + Sync + 'static {
     /// atualização depois da mudança (008 RF-21). Com o servidor ocioso, isso
     /// também espera a próxima requisição.
     ///
+    /// Espera até haver com o que comparar: nenhuma mudança posterior se perde
+    /// (004 RF-11). Só então confirme o canal ao cliente.
+    ///
     /// Respeite [`Interest::MAX_URIS`].
-    fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription;
+    fn subscribe_with(
+        &self,
+        interest: Interest,
+        grant: Grant,
+    ) -> impl Future<Output = Subscription> + Send;
 
     /// [`Self::subscribe_with`] de um canal que nunca perde o acesso.
     #[cfg(test)]
-    fn subscribe(&self, interest: Interest) -> Subscription {
+    fn subscribe(&self, interest: Interest) -> impl Future<Output = Subscription> + Send {
         self.subscribe_with(interest, Grant::always())
     }
 }

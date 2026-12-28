@@ -12,6 +12,7 @@ use common::{
     mcp::{
         HEADER_MISMATCH, INVALID_PARAMS, META_CAPABILITIES, META_SERVER, META_SUBSCRIPTION,
         META_VERSION, METHOD_NOT_FOUND, MODERN, PARSE_ERROR, Request, UNSUPPORTED_VERSION,
+        notification,
     },
 };
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ mcp_tests! {
         results_are_complete_and_identified,
         validity_follows_the_refresh_interval,
         headers_must_match_the_body,
+        notifications_are_accepted_without_the_checks,
         header_names_ignore_case,
         encoded_name_is_decoded,
         required_metadata_is_checked,
@@ -30,6 +32,7 @@ mcp_tests! {
         requests_have_no_session,
         malformed_body_is_refused,
         subscription_delivers_only_what_was_asked,
+        change_right_after_the_acknowledgement_is_not_lost,
         subscription_follows_resources,
         subscription_limits_the_uris,
         subscription_ends_with_the_server,
@@ -187,6 +190,25 @@ async fn headers_must_match_the_body(mode: Mode) {
     list().header("mcp-name", "anything").send().await.result();
 }
 
+/// RF-07: não há a quem devolver um erro.
+async fn notifications_are_accepted_without_the_checks(mode: Mode) {
+    let server = mode.builder(content()).start().await;
+    let endpoint = server.mcp();
+    let bare = notification("notifications/cancelled");
+    let mut described = bare.clone();
+    described["params"] = json!({"_meta": {META_VERSION: MODERN}});
+    for body in [bare, described] {
+        for method in [None, Some("notifications/cancelled"), Some("tools/list")] {
+            let mut request = endpoint.post(body.clone());
+            request = request.header("mcp-protocol-version", MODERN);
+            if let Some(method) = method {
+                request = request.header("mcp-method", method);
+            }
+            request.send().await.assert_accepted();
+        }
+    }
+}
+
 /// O cliente HTTP dos testes sempre envia os nomes em minúsculas.
 async fn header_names_ignore_case(mode: Mode) {
     let server = mode.builder(content()).start().await;
@@ -333,6 +355,28 @@ async fn subscription_delivers_only_what_was_asked(mode: Mode) {
     others.notice(&changed("resources")).await;
     prompts.assert_silent(Duration::from_millis(300)).await;
     none.assert_silent(Duration::ZERO).await;
+}
+
+/// RF-11, com nada do que é assinado em cache.
+async fn change_right_after_the_acknowledgement_is_not_lost(mode: Mode) {
+    let server = mode.fast(content()).start().await;
+    let filter = json!({"promptsListChanged": true, "resourceSubscriptions": [NOTE]});
+    let (mut events, _) = server.mcp().listen(json!(1), filter).await;
+    server.content().write("prompts/new.md", "New.");
+    server.content().write("resources/note.txt", "Changed.");
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let notice = events.message().await;
+        found.push(notice["method"].as_str().unwrap().to_owned());
+    }
+    found.sort();
+    let expected = [
+        "notifications/prompts/list_changed",
+        "notifications/resources/updated",
+    ];
+    assert_eq!(found, expected);
+    let names = server.mcp().list("prompts").await;
+    assert_eq!(names.len(), 2);
 }
 
 async fn subscription_follows_resources(mode: Mode) {

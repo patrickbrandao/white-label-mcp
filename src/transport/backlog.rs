@@ -13,16 +13,13 @@ use tokio::{
     time::timeout,
 };
 
-/// Teto de uma conexão, para as requisições e para as respostas. Nas requisições,
-/// cabe o maior corpo aceito.
-const CONNECTION_MAX: usize = super::body::BODY_MAX;
+/// Teto das requisições de uma conexão: cabe o maior corpo aceito.
+const REQUESTS_MAX: usize = super::body::BODY_MAX;
+/// Teto das respostas de uma conexão: cabem oito com a saída padrão das tools.
+const ANSWERS_MAX: usize = 1536 * 1024;
 /// O mesmo para o processo. Somados, os dois tetos dão 8 MiB.
 const PROCESS_MAX: usize = 4 * 1024 * 1024;
-/// Espaço que uma tool ocupa antes de começar, quando a saída dela pode ser
-/// maior. É o limite de saída padrão: aumentar esse limite não reduz quantas
-/// tools rodam ao mesmo tempo, mas o que passar daqui só é contado depois.
-const ANSWER_MAX: usize = 128 * 1024;
-/// O que uma requisição na fila ocupa além do corpo.
+/// O que uma requisição ou uma resposta na fila ocupa além dos próprios bytes.
 const OVERHEAD: usize = 2 * 1024;
 /// Unidade em que os tetos são contados.
 const UNIT: usize = 1024;
@@ -68,8 +65,8 @@ impl Default for ProcessBacklog {
 impl Default for Backlog {
     fn default() -> Self {
         Self {
-            requests: semaphore(CONNECTION_MAX),
-            answers: semaphore(CONNECTION_MAX),
+            requests: semaphore(REQUESTS_MAX),
+            answers: semaphore(ANSWERS_MAX),
             turn: Mutex::default(),
             delivery: Mutex::default(),
         }
@@ -90,7 +87,7 @@ impl Backlog {
     /// Ocupa o espaço de uma requisição, pelo tamanho do corpo, sem esperar.
     pub fn request(&self, process: &ProcessBacklog, body: usize) -> Option<Space> {
         // O maior corpo aceito sempre cabe em uma conexão sem outro pendente.
-        let units = units((body + OVERHEAD).min(CONNECTION_MAX));
+        let units = units((body + OVERHEAD).min(REQUESTS_MAX));
         Some(Space {
             connection: try_acquire(&self.requests, units)?,
             process: try_acquire(&process.requests, units)?,
@@ -103,17 +100,17 @@ impl Backlog {
         self.delivery.lock().await
     }
 
-    /// Ocupa o espaço de uma resposta com até `limit` bytes. Espera sem prazo pelo
+    /// Ocupa o espaço de uma resposta com até `max` bytes. Espera sem prazo pelo
     /// cliente desta conexão e, pelos outros, até [`PATIENCE`]; `None` depois
-    /// disso.
-    pub async fn answer(&self, process: &ProcessBacklog, limit: usize) -> Option<Space> {
-        let units = units(limit.min(ANSWER_MAX));
+    /// disso. Uma que não caiba na conexão a ocupa inteira.
+    pub async fn answer(&self, process: &ProcessBacklog, max: usize) -> Option<Space> {
+        let units = answer_units(max);
         let _turn = self.turn.lock().await;
         let connection = acquire(&self.answers, units).await?;
         let alone = async {
             drop(self.delivery.lock().await);
             // Só há tanto espaço quando não há outra resposta nesta conexão.
-            let rest = CONNECTION_MAX / UNIT - connection.num_permits();
+            let rest = ANSWERS_MAX / UNIT - connection.num_permits();
             drop(acquire(&self.answers, u32::try_from(rest).ok()?).await?);
             acquire(&process.first_answers, units).await
         };
@@ -133,10 +130,16 @@ impl Backlog {
 }
 
 impl Space {
-    /// Passa a ocupar `bytes`. Se for mais do que há livre, ocupa tudo o que há.
+    /// Há espaço para uma resposta de `bytes`, ou para tudo o que cabe em uma conexão?
+    pub fn covers(&self, bytes: usize) -> bool {
+        let units = answer_units(bytes) as usize;
+        [&self.connection, &self.process].map(|it| it.num_permits() >= units) == [true; 2]
+    }
+
+    /// Passa a ocupar o espaço de uma resposta de `bytes`. Se for mais do que há livre, ocupa tudo o que há.
     pub fn resize(&mut self, bytes: usize) {
         for permit in [&mut self.connection, &mut self.process] {
-            let units = units(bytes) as usize;
+            let units = units(bytes.saturating_add(OVERHEAD)) as usize;
             let held = permit.num_permits();
             if units <= held {
                 drop(permit.split(held - units));
@@ -168,6 +171,11 @@ fn try_acquire(semaphore: &Arc<Semaphore>, units: u32) -> Option<OwnedSemaphoreP
     Arc::clone(semaphore).try_acquire_many_owned(units).ok()
 }
 
+/// O que uma resposta reserva. Uma que não caiba na conexão a ocupa inteira.
+fn answer_units(bytes: usize) -> u32 {
+    units(bytes.saturating_add(OVERHEAD).min(ANSWERS_MAX))
+}
+
 fn units(bytes: usize) -> u32 {
     u32::try_from(bytes.div_ceil(UNIT)).unwrap_or(u32::MAX)
 }
@@ -177,6 +185,18 @@ mod tests {
     use tokio::time::Instant;
 
     use super::*;
+    use crate::{config::Config, protocol::max_tool_reply, tools::max_text};
+
+    /// Maior resposta com este limite de saída.
+    fn largest(limit: u64) -> usize {
+        max_tool_reply(max_text(limit))
+    }
+
+    /// O mesmo, com o limite padrão.
+    fn standard() -> usize {
+        let config = Config::from_lookup(|name| (name == "WLM_MODE").then(|| "single".into()));
+        largest(config.unwrap().tool_max_output)
+    }
 
     impl Backlog {
         fn free(&self) -> [usize; 2] {
@@ -190,9 +210,71 @@ mod tests {
     }
 
     /// `None` se não houver espaço agora.
-    async fn answer_now(connection: &Backlog, process: &ProcessBacklog) -> Option<Space> {
-        let answer = connection.answer(process, usize::MAX);
+    async fn try_answer(
+        connection: &Backlog,
+        process: &ProcessBacklog,
+        max: usize,
+    ) -> Option<Space> {
+        let answer = connection.answer(process, max);
         timeout(Duration::from_millis(1), answer).await.ok()?
+    }
+
+    async fn answer_now(connection: &Backlog, process: &ProcessBacklog) -> Option<Space> {
+        try_answer(connection, process, standard()).await
+    }
+
+    /// Tudo o que uma conexão consegue ocupar agora.
+    async fn fill(connection: &Backlog, process: &ProcessBacklog, max: usize) -> Vec<Space> {
+        let mut held = Vec::new();
+        while let Some(space) = try_answer(connection, process, max).await {
+            held.push(space);
+        }
+        held
+    }
+
+    /// RF-29: oito respostas com a saída padrão, pelas contas que o transporte usa.
+    #[test]
+    fn eight_standard_answers_fit_in_a_connection() {
+        let each = answer_units(standard()) as usize * UNIT;
+        assert!(each >= standard() + OVERHEAD);
+        assert!(8 * each <= ANSWERS_MAX, "{each}");
+        assert!(9 * each > ANSWERS_MAX, "{each}");
+    }
+
+    /// RF-29: quantas tools rodam ao mesmo tempo, por conexão e no processo, em cada
+    /// limite de saída. `docs/` repete estes números. Nunca se reserva mais que o
+    /// teto do processo, e uma conexão sozinha, mesmo com respostas além do que
+    /// reservou, não faz as outras esperarem.
+    #[tokio::test(start_paused = true)]
+    async fn output_limits_decide_how_many_tools_run() {
+        const KIB: u64 = 1024;
+        for (limit, by_connection, in_process) in [
+            (128 * KIB, 8, 22),
+            (256 * KIB, 4, 12),
+            (512 * KIB, 2, 6),
+            (1024 * KIB, 1, 2),
+            (64 * 1024 * KIB, 1, 2),
+        ] {
+            let max = largest(limit);
+            let (process, connections) = connections(40);
+            let mut greedy = fill(&connections[0], &process, max).await;
+            assert_eq!(greedy.len(), by_connection, "{limit}");
+            for space in &mut greedy {
+                space.resize(max);
+            }
+            let other = try_answer(&connections[1], &process, max).await;
+            assert!(other.is_some(), "{limit}");
+            drop((greedy, other));
+            assert_eq!(process.free()[1], PROCESS_MAX);
+
+            let mut held = Vec::new();
+            for connection in &connections {
+                held.extend(fill(connection, &process, max).await);
+            }
+            assert_eq!(held.len(), in_process, "{limit}");
+            let reserved = held.iter().map(|it| it.process.num_permits() * UNIT);
+            assert!(reserved.sum::<usize>() <= PROCESS_MAX, "{limit}");
+        }
     }
 
     #[test]
@@ -200,12 +282,12 @@ mod tests {
         let (process, connections) = connections(5);
         let mut held = Vec::new();
         for connection in &connections[..4] {
-            held.push(connection.request(&process, CONNECTION_MAX).unwrap());
+            held.push(connection.request(&process, REQUESTS_MAX).unwrap());
             assert!(connection.request(&process, 1).is_none());
         }
         assert!(connections[4].request(&process, 1).is_none());
         held.pop();
-        assert!(connections[4].request(&process, CONNECTION_MAX).is_some());
+        assert!(connections[4].request(&process, REQUESTS_MAX).is_some());
         drop(held);
         // As respostas não disputam o mesmo espaço.
         assert_eq!(process.free(), [PROCESS_MAX; 2]);
@@ -215,21 +297,19 @@ mod tests {
     /// cada vez.
     #[tokio::test(start_paused = true)]
     async fn a_connection_without_answers_has_its_own_room() {
-        let (process, connections) = connections(18);
+        let (process, connections) = connections(14);
         let mut held = Vec::new();
         for stalled in &connections[..3] {
-            while let Some(space) = answer_now(stalled, &process).await {
-                held.push(space);
-            }
+            held.extend(fill(stalled, &process, standard()).await);
         }
-        // Duas com 1 MiB cada, e a terceira com uma só resposta.
-        assert_eq!(held.len(), 17);
-        for connection in &connections[3..] {
+        // Uma cheia, outra com o que restava, e a terceira com uma só resposta.
+        assert_eq!(held.len(), 8 + 3 + 1);
+        for connection in &connections[3..13] {
             let space = answer_now(connection, &process).await.unwrap();
             assert!(answer_now(connection, &process).await.is_none());
             held.push(space);
         }
-        assert_eq!(process.free()[1], 0);
+        assert!(answer_now(&connections[13], &process).await.is_none());
         drop(held);
         assert_eq!(process.free()[1], PROCESS_MAX);
     }
@@ -247,18 +327,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn answers_wait_for_other_connections_only_for_a_while() {
-        let (process, connections) = connections(33);
+        let (process, connections) = connections(23);
         let mut held = Vec::new();
-        for connection in &connections[..32] {
-            held.push(connection.answer(&process, usize::MAX).await.unwrap());
+        for connection in &connections[..22] {
+            held.push(connection.answer(&process, standard()).await.unwrap());
         }
-        let last = &connections[32];
+        let last = &connections[22];
         let started = Instant::now();
-        assert!(last.answer(&process, 1).await.is_none());
+        assert!(last.answer(&process, standard()).await.is_none());
         assert_eq!(started.elapsed(), PATIENCE);
         // A própria conexão continua com o espaço dela.
-        assert_eq!(last.free(), [CONNECTION_MAX; 2]);
-        let (space, ()) = tokio::join!(last.answer(&process, 1), async {
+        assert_eq!(last.free(), [REQUESTS_MAX, ANSWERS_MAX]);
+        let (space, ()) = tokio::join!(last.answer(&process, standard()), async {
             tokio::time::sleep(PATIENCE / 2).await;
             held.pop();
         });
@@ -268,18 +348,18 @@ mod tests {
     #[tokio::test]
     async fn space_follows_the_size_of_the_answer() {
         let (process, connections) = connections(1);
-        let mut space = connections[0].answer(&process, usize::MAX).await.unwrap();
+        let mut space = connections[0].answer(&process, standard()).await.unwrap();
         for (bytes, held) in [
-            (1, UNIT),
-            (300 * 1024, 300 * 1024),
-            (10 * CONNECTION_MAX, CONNECTION_MAX),
+            (1, OVERHEAD + UNIT),
+            (300 * 1024, 300 * 1024 + OVERHEAD),
+            (10 * ANSWERS_MAX, ANSWERS_MAX),
         ] {
             space.resize(bytes);
-            assert_eq!(connections[0].free()[1], CONNECTION_MAX - held);
+            assert_eq!(connections[0].free()[1], ANSWERS_MAX - held);
         }
         assert_eq!(process.free()[1], PROCESS_MAX / 2);
         drop(space);
         assert_eq!(process.free(), [PROCESS_MAX; 2]);
-        assert_eq!(connections[0].free(), [CONNECTION_MAX; 2]);
+        assert_eq!(connections[0].free(), [REQUESTS_MAX, ANSWERS_MAX]);
     }
 }

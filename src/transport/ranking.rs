@@ -1,8 +1,9 @@
 //! Qual sessão cede lugar no teto (004 RF-18): uma do cliente que tem mais
 //! sessões, para que ele não derrube as dos outros.
 //!
-//! Tudo fica sempre em ordem. A escolha não percorre as sessões nem os clientes,
-//! mesmo com o teto cheio, que é quando cada sessão nova precisa dela.
+//! Tudo fica sempre em ordem. A escolha só percorre sessões com chamada em
+//! andamento, que são poucas, mesmo com o teto cheio, que é quando cada sessão
+//! nova precisa dela.
 
 use std::{
     cmp::Reverse,
@@ -45,9 +46,28 @@ type Rank = (Reverse<usize>, Place, IpAddr);
 
 impl Ranking {
     /// A próxima sessão a ceder lugar.
-    pub fn first(&self) -> Option<SessionId> {
-        let (_, place, client) = self.clients.first()?;
-        self.sessions.get(&(*client, *place)).copied()
+    ///
+    /// O cliente vem antes da chamada: com a ordem contrária, quem mantivesse uma
+    /// chamada aberta em cada sessão derrubaria as dos outros. Uma sessão ocupada
+    /// só sai se todas as dos clientes empatados com mais sessões estiverem.
+    pub fn next(&self, is_busy: impl Fn(SessionId) -> bool) -> Option<SessionId> {
+        let (most, first, client) = self.clients.first()?;
+        let mut free: Option<(Place, SessionId)> = None;
+        for (count, place, client) in &self.clients {
+            // As dos clientes seguintes foram usadas ainda depois.
+            if count != most || free.is_some_and(|(found, _)| found < *place) {
+                break;
+            }
+            let sessions = self.sessions.range((*client, Place::FIRST)..);
+            let mut sessions = sessions.take_while(|((owner, _), _)| owner == client);
+            if let Some(((_, place), id)) = sessions.find(|(_, id)| !is_busy(**id))
+                && free.is_none_or(|(found, _)| *place < found)
+            {
+                free = Some((*place, *id));
+            }
+        }
+        let first = || self.sessions.get(&(*client, *first)).copied();
+        free.map(|(_, id)| id).or_else(first)
     }
 
     pub fn insert(&mut self, client: IpAddr, place: Place, id: SessionId) {

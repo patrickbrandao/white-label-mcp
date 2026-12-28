@@ -28,6 +28,7 @@ mcp_tests! {
         least_recently_used_session_gives_place,
         client_with_many_sessions_does_not_end_the_others,
         change_notices_reach_the_channel,
+        change_right_after_the_channel_opens_is_not_lost,
         unsupported_version_header_is_refused,
         unknown_methods_and_bad_messages_are_refused,
     ]
@@ -248,6 +249,19 @@ async fn change_notices_reach_the_channel(mode: Mode) {
 }
 
 /// A especificação exige 400 para um cabeçalho de versão não atendida.
+/// RF-11 e RF-16, sem nenhuma lista em cache.
+async fn change_right_after_the_channel_opens_is_not_lost(mode: Mode) {
+    let server = mode.fast(content()).start().await;
+    let session = Session::open(&server.mcp(), "2025-11-25").await;
+    let mut channel = session.get().events().await;
+    server.content().write("prompts/new.md", "New.");
+    let method = "notifications/prompts/list_changed";
+    channel.notice(method).await;
+    let reply = session.call("prompts/list", json!({})).send().await;
+    let prompts = &reply.result()["prompts"];
+    assert_eq!(prompts.as_array().unwrap().len(), 2);
+}
+
 async fn unsupported_version_header_is_refused(mode: Mode) {
     let server = mode.builder(content()).start().await;
     let session = Session::open(&server.mcp(), "2025-11-25").await;

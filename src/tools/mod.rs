@@ -53,6 +53,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+pub use output::max_text;
 pub use slots::{Busy, Slots};
 
 use self::{

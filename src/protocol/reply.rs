@@ -25,6 +25,19 @@ pub enum Outcome {
     Error(i32),
 }
 
+/// O que há em volta do texto na resposta de uma tool: quase tudo é o `id`, que tem
+/// até 1 KiB e pode crescer seis vezes com os escapes.
+const ENVELOPE: usize = 8 * 1024;
+
+/// O maior [`Reply::size`] da resposta de uma tool cujo texto tem até `text`
+/// bytes, depois de [`Reply::trim`].
+pub fn max_tool_reply(text: usize) -> usize {
+    // Um texto pequeno já espera com os escapes, e cada byte pode virar seis.
+    // Um grande só os recebe em partes, durante o envio.
+    let small = 6 * text.min(PART_MAX);
+    small.max(text).saturating_add(ENVELOPE)
+}
+
 /// Resposta JSON-RPC. `P` lê os arquivos maiores que o cache.
 ///
 /// Os bytes são JSON sem quebras de linha, prontos para um corpo
@@ -97,6 +110,12 @@ impl Memory {
             Self::Blob { bytes, .. } => bytes.len(),
             Self::Prompt(_) => 0,
         }
+    }
+
+    /// O conteúdo só recebe os escapes durante o envio? Antes, a primeira parte
+    /// ocuparia RAM duas vezes.
+    fn is_large(&self) -> bool {
+        self.size() > PART_MAX
     }
 
     /// Escreve até [`PART_MAX`] bytes do conteúdo. `false` quando acabou.
@@ -182,14 +201,14 @@ impl<P> Reply<P> {
     /// estiver na RAM, sai tudo junto.
     pub(super) fn with_content(mut head: Vec<u8>, source: Source<P>, tail: &str) -> Self {
         let source = match source {
-            Source::Memory(mut memory) => {
+            Source::Memory(mut memory) if !memory.is_large() => {
                 if !memory.fill(&mut head) {
                     head.extend_from_slice(tail.as_bytes());
                     return Self::success(head);
                 }
                 Source::Memory(memory)
             }
-            parts @ Source::Parts { .. } => parts,
+            large => large,
         };
         Self {
             rest: Some(Box::new(Rest {
@@ -224,11 +243,27 @@ impl<P> Reply<P> {
     /// Bytes que a resposta ocupa enquanto espera o envio. O conteúdo
     /// compartilhado com o cache também conta: ele pode já ter saído de lá.
     pub fn size(&self) -> usize {
-        let rest = self.rest.as_ref().map_or(0, |rest| match &rest.source {
-            Source::Memory(memory) => memory.size(),
-            Source::Parts { .. } => 0,
+        let rest = self.rest.as_ref().map_or(0, |rest| {
+            let content = match &rest.source {
+                Source::Memory(memory) => memory.size(),
+                Source::Parts { .. } => 0,
+            };
+            content + rest.tail.capacity()
         });
         self.head.capacity() + rest
+    }
+
+    /// Devolve a folga dos textos, para uma resposta que pode esperar o cliente.
+    pub fn trim(&mut self) {
+        self.head.shrink_to_fit();
+        if let Some(rest) = &mut self.rest
+            && let Source::Memory(Memory::Text {
+                text: Text::Owned(text),
+                ..
+            }) = &mut rest.source
+        {
+            text.shrink_to_fit();
+        }
     }
 
     /// A resposta inteira, se ela não vier em partes. Permite informar o
@@ -248,13 +283,15 @@ impl<P: PartReader> Reply<P> {
     /// O erro é uma falha de leitura no meio do conteúdo. Interrompa a conexão,
     /// sem completar a resposta, e não chame de novo.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, LoadFailed> {
-        if !self.head.is_empty() {
-            return Ok(Some(std::mem::take(&mut self.head)));
-        }
+        let mut out = std::mem::take(&mut self.head);
         let Some(rest) = &mut self.rest else {
-            return Ok(None);
+            return Ok((!out.is_empty()).then_some(out));
         };
-        let mut out = Vec::new();
+        // Na RAM, a primeira parte vai junto; do disco, ela ainda pode falhar.
+        let is_ready = matches!(&rest.source, Source::Memory(memory) if memory.is_large());
+        if !out.is_empty() && !is_ready {
+            return Ok(Some(out));
+        }
         if !rest.source.fill(&mut out).await? {
             out.append(&mut rest.tail);
             self.rest = None;

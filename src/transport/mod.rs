@@ -279,7 +279,7 @@ where
                 };
                 match endpoint {
                     Endpoint::Mcp => self.streamable(visit, body).await,
-                    Endpoint::Sse => self.connect(visit),
+                    Endpoint::Sse => self.connect(visit).await,
                     Endpoint::Messages => self.receive(visit, body).await,
                 }
             }
@@ -300,32 +300,35 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a [u8]> {
     })
 }
 
-/// O cliente aceita `kind/subtype`? Sem `Accept`, qualquer formato serve.
+/// O cliente aceita `kind/subtype`? Sem `Accept`, qualquer formato serve. Como
+/// na RFC 9110, seção 12.5.1, vale a faixa mais específica: `q=0` em um tipo o
+/// exclui mesmo que um curinga o aceite (004 RF-28).
 fn accepts(headers: &HeaderMap, kind: &str, subtype: &str) -> bool {
     let mut values = headers.get_all(header::ACCEPT).iter().peekable();
     if values.peek().is_none() {
         return true;
     }
-    let mut ranges = values
+    let ranges = values
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','));
-    ranges.any(|range| {
+    // Para cada faixa que inclui o tipo: a precisão dela e se ela o recusa. Entre
+    // as de mesma precisão, a recusa vence.
+    let matches = ranges.filter_map(|range| {
         let mut fields = range.split(';').map(str::trim);
-        let Some((a, b)) = fields.next().and_then(|media| media.split_once('/')) else {
-            return false;
+        let (a, b) = fields.next()?.split_once('/')?;
+        let precision = match (a, b) {
+            ("*", _) => 0,
+            (a, "*") if a.eq_ignore_ascii_case(kind) => 1,
+            (a, b) if a.eq_ignore_ascii_case(kind) && b.eq_ignore_ascii_case(subtype) => 2,
+            _ => return None,
         };
-        let matches = a == "*" || (a.eq_ignore_ascii_case(kind) && is_subtype(b, subtype));
-        // `q=0` significa "não aceito".
-        let refused = fields.any(|field| {
+        let is_refused = fields.any(|field| {
             let weight = field.strip_prefix("q=").or(field.strip_prefix("Q="));
             weight.is_some_and(|text| text.parse() == Ok(0.0))
         });
-        matches && !refused
-    })
-}
-
-fn is_subtype(range: &str, subtype: &str) -> bool {
-    range == "*" || range.eq_ignore_ascii_case(subtype)
+        Some((precision, is_refused))
+    });
+    matches.max().is_some_and(|(_, is_refused)| !is_refused)
 }
 
 /// O corpo foi declarado como JSON? Os parâmetros, como `charset`, são

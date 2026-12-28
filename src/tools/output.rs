@@ -16,6 +16,19 @@ const DISCARD_PAUSE: Duration = Duration::from_millis(1);
 /// resultado, e uma tool ocupa no máximo 1,25 limite.
 const STDERR_PART: usize = 4;
 
+/// O que [`Capture::into_failure`] acrescenta às saídas: o motivo, os títulos e
+/// os avisos de corte. Sem saída, cabe também a recusa dos argumentos.
+const NOTES: usize = 1024;
+
+/// Maior texto de uma tool com este limite de saída, em bytes, sem os escapes do
+/// JSON. Quem reserva RAM para a resposta parte daqui.
+pub fn max_text(limit: u64) -> usize {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    limit
+        .saturating_add(limit / STDERR_PART)
+        .saturating_add(NOTES)
+}
+
 /// Saída guardada, cada uma até o próprio limite.
 pub struct Capture {
     pub stdout: Vec<u8>,
@@ -222,6 +235,25 @@ mod tests {
             let text = capture(8, stdout, stderr).into_failure("Why");
             assert_eq!(text, format!("Why\n\nstdout:\n{expected}"));
         }
+    }
+
+    /// Com o maior motivo, as duas saídas cortadas e bytes que crescem na troca.
+    #[test]
+    fn no_text_is_larger_than_announced() {
+        let reason = format!("The command timed out after {:?}.", Duration::MAX);
+        for limit in [1024, 4099, 128 * 1024, 64 * 1024 * 1024] {
+            let size = usize::try_from(limit).unwrap();
+            for byte in [b'x', 0xFF, 1] {
+                let output = vec![byte; size + 1];
+                let text = capture(limit, &output, &output).into_failure(&reason);
+                assert!(text.len() <= max_text(limit), "{limit}: {}", text.len());
+                // O anúncio é justo: a sobra é só a das anotações.
+                assert!(byte == 0xFF || text.len() + NOTES > max_text(limit));
+                let text = capture(limit, &output, b"").into_success();
+                assert!(text.len() <= max_text(limit));
+            }
+        }
+        assert_eq!(max_text(u64::MAX), usize::MAX);
     }
 
     /// RF-16: nem que a tool escreva os avisos antes.

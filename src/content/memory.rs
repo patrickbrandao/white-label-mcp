@@ -451,7 +451,7 @@ impl ServerHandle for MemoryHandle {
         }
     }
 
-    fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription {
+    async fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription {
         let subscription = self.server.0.hub.subscribe_with(interest, grant);
         subscription.review(&self.server.requirement());
         subscription
@@ -703,7 +703,7 @@ mod tests {
         let source = MemorySource::single(server.clone());
 
         let handle = source.open(None).await.ok().unwrap();
-        let channel = handle.subscribe(Interest::lists());
+        let channel = handle.subscribe(Interest::lists()).await;
         assert_eq!((server.uses(), server.entered()), (0, 0));
         assert!(server.has_subscribers());
 
@@ -845,7 +845,7 @@ mod tests {
             ..Interest::lists()
         };
         let handle = source.open(None).await.ok().unwrap();
-        let mut channel = handle.subscribe(interest);
+        let mut channel = handle.subscribe(interest).await;
 
         server.put_prompt(prompt("a"));
         assert_eq!(channel.next().await, Some(Change::Prompts));

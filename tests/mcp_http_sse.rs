@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     Content, Mode, Server, eventually,
-    mcp::{HTTP_SSE, METHOD_NOT_FOUND, Sse, message, notification},
+    mcp::{HTTP_SSE, METHOD_NOT_FOUND, Sse, initialize_params, message, notification},
 };
 use reqwest::Method;
 use serde_json::json;
@@ -20,6 +20,9 @@ mcp_tests! {
         closing_the_connection_ends_the_session,
         unknown_session_is_refused,
         change_notices_reach_the_connection,
+        change_right_after_the_connection_is_not_lost,
+        newer_versions_are_negotiated,
+        accept_is_not_checked_in_messages,
         connections_do_not_delay_the_exit,
     ]
 }
@@ -27,6 +30,7 @@ mcp_tests! {
 async fn start(mode: Mode) -> Server {
     let content = Content::new()
         .file("INSTRUCTIONS.md", "Use the prompts.")
+        .file("server.yaml", "title: Demo")
         .file("prompts/hello.md", "Hello.");
     mode.fast(content).start().await
 }
@@ -139,6 +143,51 @@ async fn change_notices_reach_the_connection(mode: Mode) {
     sse.request("prompts/list", json!({})).await.unwrap();
     server.content().write("prompts/new.md", "New.");
     sse.notice("notifications/prompts/list_changed").await;
+}
+
+/// Nenhuma lista foi pedida antes da mudança.
+async fn change_right_after_the_connection_is_not_lost(mode: Mode) {
+    let server = start(mode).await;
+    let (mut sse, _) = Sse::connect(&server.mcp()).await;
+    server.content().write("prompts/new.md", "New.");
+    sse.notice("notifications/prompts/list_changed").await;
+    let list = sse.request("prompts/list", json!({})).await.unwrap();
+    assert_eq!(list["prompts"].as_array().unwrap().len(), 2);
+}
+
+/// RF-30.
+async fn newer_versions_are_negotiated(mode: Mode) {
+    let server = start(mode).await;
+    for (requested, negotiated) in [
+        (HTTP_SSE, HTTP_SSE),
+        ("2025-03-26", "2025-03-26"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-11-25", "2025-11-25"),
+        ("2026-07-28", "2025-11-25"),
+        ("2099-01-01", "2025-11-25"),
+    ] {
+        let mut sse = Sse::open(&server.mcp()).await;
+        let params = initialize_params(requested);
+        let info = sse.request("initialize", params).await.unwrap();
+        assert_eq!(info["protocolVersion"], negotiated, "{requested}");
+        // `title` só existe a partir de 2025-06-18.
+        let has_title = info["serverInfo"].get("title").is_some();
+        assert_eq!(has_title, negotiated >= "2025-06-18", "{info}");
+        let list = sse.request("prompts/list", json!({})).await.unwrap();
+        assert_eq!(list["prompts"][0]["name"], "hello");
+    }
+}
+
+/// RF-28: a resposta vai pela conexão, e não no POST.
+async fn accept_is_not_checked_in_messages(mode: Mode) {
+    let server = start(mode).await;
+    let (mut sse, _) = Sse::connect(&server.mcp()).await;
+    for accept in ["text/html", "application/json;q=0", "*/*;q=0"] {
+        let ping = message(json!(accept), "ping", json!({}));
+        let reply = sse.post(ping).header("accept", accept).send().await;
+        assert_eq!(reply.status, 202, "{accept}: {reply:#?}");
+        assert_eq!(sse.events.message().await["id"], accept);
+    }
 }
 
 /// 001, encerramento.

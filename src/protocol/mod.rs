@@ -47,7 +47,7 @@ pub use error::{
 pub use id::RequestId;
 pub use listen::{Feed, Listen};
 pub use message::{Accepted, BATCH_MAX, Batch, Incoming, Mirror, Route, declared_version};
-pub use reply::{Outcome, Reply};
+pub use reply::{Outcome, Reply, max_tool_reply};
 pub use request::Request;
 pub use version::Version;
 

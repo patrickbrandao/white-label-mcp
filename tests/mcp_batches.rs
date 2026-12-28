@@ -23,6 +23,7 @@ mcp_tests! {
         batch_of_notifications_has_no_answer,
         initialize_in_a_batch_is_refused,
         other_versions_refuse_batches,
+        header_of_another_version_does_not_change_the_session,
         missing_version_header_uses_the_session,
         missing_version_header_and_session_is_2025_03_26,
     ]
@@ -116,13 +117,24 @@ async fn initialize_in_a_batch_is_refused(mode: Mode) {
             let reply = request.send().await;
             assert_eq!(reply.header("mcp-session-id"), None, "{reply:#?}");
             let messages = reply.messages();
-            // Recusado o lote inteiro ou só o `initialize`.
             let refused = |m: &Value| m["error"]["code"] == INVALID_REQUEST;
             assert!(messages.iter().any(refused), "{messages:#?}");
             let started = |m: &Value| m["result"].get("protocolVersion").is_some();
             assert!(!messages.iter().any(started), "{messages:#?}");
         }
     }
+    // Os outros itens são atendidos.
+    let reply = session.post(json!([ping(2), initialize, ping(3)]));
+    let reply = reply.send().await;
+    assert_eq!(reply.status, 200, "{reply:#?}");
+    let messages = reply.messages();
+    assert_eq!(messages.len(), 3, "{messages:#?}");
+    for (index, id) in [(0, 2), (2, 3)] {
+        assert_eq!(messages[index]["id"], id);
+        assert_eq!(messages[index]["result"], json!({}));
+    }
+    assert_eq!(messages[1]["id"], 1);
+    assert_eq!(messages[1]["error"]["code"], INVALID_REQUEST);
 }
 
 async fn other_versions_refuse_batches(mode: Mode) {
@@ -139,6 +151,34 @@ async fn other_versions_refuse_batches(mode: Mode) {
     let request = endpoint.call("prompts/list", json!({})).body(pings(2));
     let reply = request.send().await;
     assert_eq!(reply.status, 400, "{MODERN}: {reply:#?}");
+}
+
+/// RF-13: na sessão, vale a versão negociada, seja qual for o cabeçalho.
+async fn header_of_another_version_does_not_change_the_session(mode: Mode) {
+    let server = start(mode).await;
+    let endpoint = server.mcp();
+    for negotiated in common::mcp::LEGACY {
+        let session = Session::open(&endpoint, negotiated).await;
+        let batches = negotiated == BATCHES;
+        for declared in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let case = format!("{declared} em {negotiated}");
+            let with = |request: common::mcp::Request| {
+                request.header("mcp-protocol-version", declared).send()
+            };
+            // Uma mensagem comum não é recusada pela divergência.
+            let reply = with(session.call("prompts/list", json!({}))).await;
+            assert_eq!(reply.result()["prompts"][0]["name"], "hello", "{case}");
+            let notice = notification("notifications/initialized");
+            with(session.post(notice)).await.assert_accepted();
+
+            let reply = with(session.post(pings(2))).await;
+            if batches {
+                assert_eq!(reply.messages().len(), 2, "{case}");
+            } else {
+                refuse_batch(&reply);
+            }
+        }
+    }
 }
 
 async fn missing_version_header_uses_the_session(mode: Mode) {

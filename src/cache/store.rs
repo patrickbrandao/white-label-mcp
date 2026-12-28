@@ -18,7 +18,7 @@ use tokio::{
 
 use super::{
     Stats,
-    shelf::{Flight, Garbage, Shelf},
+    shelf::{Flight, Garbage, Landing, Shelf},
     value::{Key, Name, Opened, Unit, Value},
     watch::Watcher,
 };
@@ -193,7 +193,7 @@ impl Store {
     ) -> Result<Option<Arc<T>>, LoadFailed> {
         let mut step = Some(step);
         loop {
-            let (mut flight, is_mine) = {
+            let (mut landing, is_mine, is_outdated) = {
                 let mut shelf = self.shelf();
                 let cached = shelf.get(name, &key).map(|(it, stale)| (it.clone(), stale));
                 let cached = cached.as_ref();
@@ -205,11 +205,17 @@ impl Store {
                 }
                 let place = (Arc::clone(name), key.clone());
                 if let Some(flight) = shelf.flights.get(&place) {
-                    (flight.clone(), false)
+                    let state = shelf.servers.get(name);
+                    let is_outdated = state.is_some_and(|it| it.is_outdated(flight.began));
+                    (flight.landing.clone(), false, is_outdated)
                 } else if let Some(step) = step.take() {
                     let previous = cached.map(|(value, _)| Arc::clone(value));
-                    let (sender, flight) = watch::channel(None);
-                    shelf.flights.insert(place, flight.clone());
+                    let (sender, landing) = watch::channel(None);
+                    let flight = Flight {
+                        landing: landing.clone(),
+                        began: std::time::Instant::now(),
+                    };
+                    shelf.flights.insert(place, flight);
                     let store = Arc::clone(self);
                     let (name, key) = (Arc::clone(name), key.clone());
                     // Em outra tarefa: quem pediu pode desistir, e os outros não.
@@ -218,13 +224,18 @@ impl Store {
                         // Ninguém mais espera, se der erro.
                         let _ = sender.send(Some(result));
                     });
-                    (flight, true)
+                    (landing, true, false)
                 } else {
                     // Só quem inicia a leitura consome `step`, e ele retorna.
                     return Err(LoadFailed);
                 }
             };
-            let result = landed(&mut flight).await?;
+            let result = landed(&mut landing).await;
+            if is_outdated {
+                // Pode ser de antes de uma mudança já avisada: lê de novo.
+                continue;
+            }
+            let result = result?;
             match result.as_ref().and_then(T::unwrap) {
                 // A leitura de outro pode ter partido de dados anteriores.
                 Some(value) if !is_mine && !is_valid(value) => {}
@@ -271,7 +282,7 @@ impl Store {
         let mut garbage = Garbage::new();
         let mut is_crowded = false;
         let mut shelf = self.shelf();
-        shelf.flights.remove(&(Arc::clone(name), key.clone()));
+        let flight = shelf.flights.remove(&(Arc::clone(name), key.clone()));
         let result = match loaded {
             Ok((_, Ok(Some(value)))) => {
                 if let Value::Opened(opened) = &value {
@@ -284,6 +295,11 @@ impl Store {
                     }
                 }
                 let delivered = self.keep(&mut shelf, &mut garbage, name, key, value);
+                if let (Some(flight), Some(state)) = (flight, shelf.servers.get_mut(name))
+                    && state.is_outdated(flight.began)
+                {
+                    state.mark_stale(key);
+                }
                 is_crowded = delivered.is_err();
                 self.after_load(&mut shelf, name);
                 delivered.map(Some)
@@ -375,6 +391,7 @@ impl Store {
         if let Some(state) = shelf.servers.remove(name) {
             state.hub.close();
             state.wake.notify_one();
+            state.checked.notify_waiters();
         }
         garbage
     }
@@ -408,8 +425,8 @@ impl Store {
 }
 
 /// Espera uma leitura terminar.
-async fn landed(flight: &mut Flight) -> Result<Option<Value>, LoadFailed> {
-    let result = flight.wait_for(Option::is_some).await;
+async fn landed(landing: &mut Landing) -> Result<Option<Value>, LoadFailed> {
+    let result = landing.wait_for(Option::is_some).await;
     // Só há erro se o runtime estiver sendo encerrado.
     let result = result.map_err(|_| LoadFailed)?;
     result.clone().unwrap_or(Err(LoadFailed))

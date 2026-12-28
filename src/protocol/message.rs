@@ -50,8 +50,8 @@ pub enum Route {
     /// que for negociada, em [`Request::version`]. Se o resultado não for erro,
     /// crie a sessão.
     Initialize,
-    /// Exige sessão. Use [`Incoming::with_version`] com a versão daqui; se não
-    /// houver, com a da sessão; e, por fim, com [`Version::ASSUMED`].
+    /// Exige sessão. Use [`Incoming::with_version`] com a versão negociada nela, e
+    /// não com a daqui, que é só a declarada (004 RF-13).
     Session(Option<Version>),
 }
 

@@ -167,7 +167,7 @@ impl Prompts {
 }
 
 /// Prompt com o corpo.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Body {
     pub prompt: Arc<Prompt>,
     signature: u64,

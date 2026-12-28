@@ -126,10 +126,11 @@ impl Sessions {
         let id = SessionId::random()?;
         let mut table = self.current();
         while table.sessions.len() >= self.max {
-            let Some(first) = table.ranking.first() else {
+            let is_busy = |id: SessionId| self.calls.is_active(id.key());
+            let Some(next) = table.ranking.next(is_busy) else {
                 break;
             };
-            table.remove(first, "limit");
+            table.remove(next, "limit");
             if let Some(skipped) = table.warnings.pass(std::time::Instant::now()) {
                 log::warn("session_limit_reached")
                     .field("limit", self.max)
@@ -329,7 +330,7 @@ mod tests {
     use tokio::time::{advance, timeout};
 
     use super::*;
-    use crate::protocol::Incoming;
+    use crate::protocol::{Incoming, RequestId};
 
     const TIMEOUT: Duration = Duration::from_secs(60);
     const VERSION: Version = Version::V2025_11_25;
@@ -532,6 +533,58 @@ mod tests {
             assert!(!sessions.has(ended));
         }
         assert!(sessions.has(third) && sessions.has(ids[3]));
+        sessions.current().assert_consistent();
+    }
+
+    /// 004 RF-18: vale entre as sessões do cliente escolhido, e não entre os
+    /// clientes. Quem tem mais não protege as suas com chamadas abertas.
+    #[tokio::test]
+    async fn calls_in_progress_protect_a_session_only_from_its_own_client() {
+        let sessions = sessions(6);
+        let busy = |id: SessionId| {
+            sessions
+                .calls
+                .start(id.key(), RequestId::Number("1".into()))
+        };
+        let others = ["45.80.10.1", "45.80.10.2"].map(|ip| sessions.open_from(ip));
+        let greedy = "45.80.10.9";
+        let [first, second, third, fourth] = [(); 4].map(|()| sessions.open_from(greedy));
+        // A ocupada mais antiga fica, e nem o canal salva a sem chamada.
+        let _calls = [first, third, fourth].map(busy);
+        let _channel = sessions.connect(second, None).unwrap();
+        let fifth = sessions.open_from(greedy);
+        assert!(!sessions.has(second));
+        assert_eq!(sessions.alive(&[first, third, fourth, fifth]), 4);
+
+        // Todas ocupadas: ainda assim, sai uma dele.
+        let _last = busy(fifth);
+        let sixth = sessions.open_from(greedy);
+        assert!(!sessions.has(first));
+        assert_eq!(sessions.alive(&[third, fourth, fifth, sixth]), 4);
+        assert_eq!(sessions.alive(&others), 2);
+        sessions.current().assert_consistent();
+    }
+
+    #[tokio::test]
+    async fn in_a_tie_the_sessions_with_calls_stay() {
+        let sessions = sessions(4);
+        let busy = |id: SessionId| {
+            sessions
+                .calls
+                .start(id.key(), RequestId::Number("1".into()))
+        };
+        let ids = [1, 1, 2, 2].map(|it| sessions.open_from(&format!("45.80.10.{it}")));
+        // A segunda do primeiro cliente é mais antiga que as do segundo.
+        let _calls = [ids[0], ids[2]].map(busy);
+        let third = sessions.open_from("45.80.10.3");
+        assert!(!sessions.has(ids[1]));
+        // O segundo tem mais, e é a vez da que não tem chamada.
+        let fourth = sessions.open_from("45.80.10.4");
+        assert!(!sessions.has(ids[3]));
+        // Uma de cada: antes das ocupadas, as outras duas.
+        sessions.open_from("45.80.10.5");
+        assert!(!sessions.has(third) && sessions.has(fourth));
+        assert_eq!(sessions.alive(&[ids[0], ids[2]]), 2);
         sessions.current().assert_consistent();
     }
 

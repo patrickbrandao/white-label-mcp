@@ -885,6 +885,53 @@ async fn skill_tools_respect_the_output_limit() {
     assert_eq!(output(&found), (expected, false));
 }
 
+/// Devolve o texto guardado, com a folga que ele tiver.
+struct Says(Mutex<Option<String>>);
+
+impl<A: ActiveServer> ToolRunner<A> for Says {
+    async fn run(&self, _: &A, _: ToolCall<'_>) -> Result<ToolOutput, ToolFailed> {
+        let text = self.0.lock().unwrap().take().unwrap();
+        Ok(ToolOutput {
+            text,
+            is_error: true,
+        })
+    }
+}
+
+/// 004 RF-29: com o pior identificador e o pior texto, a resposta cabe no espaço
+/// reservado para ela, e os escapes não mudam o que chega.
+#[tokio::test]
+async fn no_tool_reply_is_larger_than_announced() {
+    let server = server();
+    let active = enter(&server).await;
+    let id = "\u{1}".repeat(1024);
+    let request = json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo"},
+    });
+    let request = serde_json::to_vec(&request).unwrap();
+    for size in [0, 1024, PART_MAX, PART_MAX + 1, 6 * PART_MAX, 200 * 1024] {
+        for piece in ["x", "\"", "\u{1}", "é"] {
+            let mut text = String::with_capacity(2 * size);
+            text.push_str(&piece.repeat(size / piece.len()));
+            let says = Says(Mutex::new(Some(text.clone())));
+            let Ok(Accepted::Request(request)) = accept(Version::V2025_11_25, &request) else {
+                panic!("not a request");
+            };
+            let answer = protocol().answer(request, &active, &says).await;
+            let Answer::Reply(mut reply) = answer else {
+                panic!("not a reply");
+            };
+            reply.trim();
+            let (held, max) = (reply.size(), max_tool_reply(size));
+            assert!(held >= text.len(), "{size} {piece:?}: {held}");
+            assert!(held <= max, "{size} {piece:?}: {held} > {max}");
+            let message: Value = serde_json::from_str(&text_of(reply).await.0).unwrap();
+            assert_eq!(message["id"], id);
+            assert_eq!(output(&message["result"]), (&*text, true));
+        }
+    }
+}
+
 // --- Versão e campos repetidos fora do corpo ---------------------------------
 
 fn discover(meta: &Value) -> Vec<u8> {
@@ -1402,7 +1449,9 @@ async fn listen(server: &MemoryServer, id: Value, filter: Value) -> Feed {
     let Answer::Listen(listen) = answer else {
         panic!("not a subscription");
     };
-    listen.open(|interest| handle.subscribe(interest))
+    listen
+        .open(async |interest| handle.subscribe(interest).await)
+        .await
 }
 
 /// Próxima mensagem, a começar pela confirmação.

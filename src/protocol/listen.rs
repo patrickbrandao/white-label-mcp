@@ -38,11 +38,11 @@ impl Listen {
     }
 
     /// Abre o canal. `subscribe` recebe o que o cliente quer acompanhar. O canal
-    /// existe antes da confirmação, então nenhuma mudança posterior a ela se
-    /// perde.
-    pub fn open(self, subscribe: impl FnOnce(Interest) -> Subscription) -> Feed {
+    /// existe antes da confirmação e já tem com o que comparar, então nenhuma
+    /// mudança posterior a ela se perde.
+    pub async fn open(self, subscribe: impl AsyncFnOnce(Interest) -> Subscription) -> Feed {
         Feed {
-            subscription: subscribe(self.interest),
+            subscription: subscribe(self.interest).await,
             unconfirmed: Some(0),
             tag: Some(self.tag),
             closing: Some(self.closing),

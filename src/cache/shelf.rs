@@ -6,6 +6,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
+    time::Instant as Moment,
 };
 
 use tokio::{
@@ -15,7 +16,7 @@ use tokio::{
 
 use super::value::{Key, ListKind, Name, Value, Version};
 use crate::content::{
-    changes::{Change, ChangeHub},
+    changes::{Change, ChangeHub, Interest},
     disk::Stamp,
     model::{Revision, SKILL_FILE},
     resources::FileBody,
@@ -26,7 +27,13 @@ use crate::content::{
 /// Valores retirados. Descarte-os depois de soltar a trava.
 pub type Garbage = Vec<Value>;
 /// Resultado de uma leitura, entregue a todos os que esperam por ela.
-pub type Flight = watch::Receiver<Option<Result<Option<Value>, LoadFailed>>>;
+pub type Landing = watch::Receiver<Option<Result<Option<Value>, LoadFailed>>>;
+
+/// Leitura em andamento.
+pub struct Flight {
+    pub landing: Landing,
+    pub began: Moment,
+}
 
 pub struct Shelf {
     max_bytes: u64,
@@ -74,6 +81,11 @@ pub struct State {
     known: [Known; 3],
     /// Resources assinados.
     pub followed: BTreeMap<ResourceUri, Followed>,
+    /// Avisa quem abre um canal de que uma checagem terminou.
+    pub checked: Arc<Notify>,
+    /// Quando a última mudança foi percebida. Uma leitura que começou antes pode
+    /// trazer o que havia antes dela.
+    changed: Option<Moment>,
 }
 
 /// O que se sabe de um resource assinado.
@@ -81,8 +93,10 @@ pub struct Followed {
     /// Última versão vista. `None` até a primeira checagem; a versão, se o
     /// arquivo não existir.
     pub seen: Option<Option<Stamp>>,
+    /// Um canal se abriu sem que fosse possível ver a versão: é preciso avisar.
+    unsure: bool,
     /// Canais que o assinam.
-    channels: usize,
+    channels: u32,
 }
 
 struct Entry {
@@ -102,8 +116,9 @@ struct Known {
     signature: Option<u64>,
     /// Última lista montada.
     revision: Option<Revision>,
-    /// A lista foi montada depois da checagem, sem outra anterior para comparar:
-    /// se os arquivos tiverem mudado entre as duas, é preciso avisar.
+    /// Não há com o que comparar, e na próxima diferença é preciso avisar: a lista
+    /// foi montada depois da checagem, sem outra anterior, ou um canal se abriu
+    /// sem que os arquivos pudessem ser conferidos.
     unsure: bool,
 }
 
@@ -113,6 +128,17 @@ pub enum ListCheck {
     Same,
     /// Montar a lista de novo: [`State::note`] avisa se ela mudou.
     Rebuild,
+}
+
+fn kinds(interest: &Interest) -> impl Iterator<Item = ListKind> {
+    let wanted = [
+        (interest.tools, ListKind::Tools),
+        (interest.prompts, ListKind::Prompts),
+        (interest.resources, ListKind::Resources),
+    ];
+    wanted
+        .into_iter()
+        .filter_map(|(is, kind)| is.then_some(kind))
 }
 
 impl State {
@@ -130,6 +156,8 @@ impl State {
             wake: Arc::default(),
             known: Default::default(),
             followed: BTreeMap::new(),
+            checked: Arc::default(),
+            changed: None,
         }
     }
 
@@ -171,14 +199,91 @@ impl State {
         }
     }
 
+    /// Uma mudança foi percebida. O que foi lido desde `tick`, ou ainda está
+    /// sendo, pode ser de antes dela, e não é entregue a quem pedir depois.
+    pub fn distrust_since(&mut self, tick: u64) {
+        self.changed = Some(Moment::now());
+        for entry in self.entries.values_mut().filter(|it| it.id > tick) {
+            entry.stale = true;
+        }
+    }
+
+    /// A lista mudou: os itens dela são conferidos antes de serem entregues.
+    pub fn distrust_items(&mut self, kind: ListKind) {
+        self.changed = Some(Moment::now());
+        for (key, entry) in &mut self.entries {
+            entry.stale |= match kind {
+                ListKind::Tools => false,
+                ListKind::Prompts => matches!(key, Key::Prompt(_)),
+                ListKind::Resources => matches!(key, Key::File(_)),
+            };
+        }
+    }
+
+    /// A leitura começou antes da última mudança percebida?
+    pub fn is_outdated(&self, began: Moment) -> bool {
+        self.changed.is_some_and(|changed| began <= changed)
+    }
+
+    /// Uma mudança no que `interest` acompanha já seria percebida?
+    pub fn has_baseline(&self, interest: &Interest) -> bool {
+        let is_known = |kind: &ListKind| {
+            let known = &self.known[*kind as usize];
+            known.signature.is_some() || known.revision.is_some() || known.unsure
+        };
+        let is_seen = |uri: &ResourceUri| {
+            let followed = self.followed.get(uri);
+            followed.is_none_or(|it| it.seen.is_some() || it.unsure)
+        };
+        kinds(interest).all(|kind| is_known(&kind)) && interest.uris.iter().all(is_seen)
+    }
+
+    /// Algo não pôde ser conferido. Os canais não esperam: o que não tem ponto de
+    /// partida gera um aviso quando puder ser visto.
+    pub fn miss(&mut self) {
+        for kind in kinds(&self.hub.wanted()) {
+            let known = &mut self.known[kind as usize];
+            known.unsure |= known.signature.is_none() && known.revision.is_none();
+        }
+        for followed in self.followed.values_mut() {
+            followed.unsure |= followed.seen.is_none();
+        }
+    }
+
     /// Uma lista foi montada. Avisa os canais se o cliente a veria diferente da
-    /// anterior.
-    pub fn note(&mut self, kind: ListKind, revision: Revision) {
+    /// anterior, e diz se avisou.
+    pub fn note(&mut self, kind: ListKind, revision: Revision) -> bool {
         let known = &mut self.known[kind as usize];
         match known.revision.replace(revision) {
-            None => known.unsure = known.signature.is_some(),
-            Some(old) if old != revision => self.publish(kind),
+            None => known.unsure |= known.signature.is_some(),
+            Some(old) if old != revision => {
+                self.publish(kind);
+                return true;
+            }
             Some(_) => {}
+        }
+        false
+    }
+
+    /// A lista ou o resource está como na última checagem?
+    pub fn is_same_list(&self, kind: ListKind, signature: u64) -> bool {
+        self.known[kind as usize].signature == Some(signature)
+    }
+
+    pub fn is_same_resource(&self, uri: &ResourceUri, stamp: Option<Stamp>) -> bool {
+        let followed = self.followed.get(uri);
+        followed.is_none_or(|it| it.seen == Some(stamp))
+    }
+
+    /// Compara a versão de um resource assinado com a da última checagem.
+    pub fn check_resource(&mut self, uri: ResourceUri, stamp: Option<Stamp>) {
+        let Some(followed) = self.followed.get_mut(&uri) else {
+            return;
+        };
+        let was_unsure = std::mem::take(&mut followed.unsure);
+        let old = followed.seen.replace(stamp);
+        if old.map_or(was_unsure, |old| old != stamp) {
+            self.hub.publish(&Change::Resource(uri));
         }
     }
 
@@ -191,7 +296,7 @@ impl State {
         if old == Some(signature) {
             return ListCheck::Same;
         }
-        if old.is_some() && (was_unsure || !has_revision) {
+        if was_unsure || (old.is_some() && !has_revision) {
             // Não há com o que comparar a lista nova: na dúvida, avisa.
             self.publish(kind);
         }
@@ -226,9 +331,12 @@ impl State {
                 Some(Value::File(file)) => Some(Some(file.stamp)),
                 _ => None,
             };
-            let channels = 1;
-            self.followed
-                .insert(uri.clone(), Followed { seen, channels });
+            let followed = Followed {
+                seen,
+                unsure: false,
+                channels: 1,
+            };
+            self.followed.insert(uri.clone(), followed);
         }
     }
 
@@ -402,6 +510,11 @@ impl Shelf {
 
     pub fn items(&self) -> usize {
         self.items
+    }
+
+    /// Um item guardado depois disto tem um identificador maior.
+    pub fn tick(&self) -> u64 {
+        self.tick
     }
 
     pub fn evictions(&self) -> u64 {

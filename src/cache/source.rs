@@ -11,7 +11,7 @@ use super::{
     value::{Key, ListKind, Name, Opened, Value},
 };
 use crate::{
-    config::Token,
+    config::{RefreshMode, Token},
     content::{
         changes::{Interest, Subscription},
         disk::Stamp,
@@ -89,8 +89,8 @@ impl ServerHandle for Handle {
         }
     }
 
-    fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription {
-        self.store.subscribe(&self.name, interest, grant)
+    async fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription {
+        self.store.subscribe(&self.name, interest, grant).await
     }
 }
 
@@ -147,8 +147,12 @@ impl ActiveServer for Active {
             self.name(),
             key,
             |_| true,
-            move |folder, previous: Option<&PromptBody>| {
-                prompts::load_body(folder, &name, previous)
+            move |folder, previous: Option<&PromptBody>| match previous {
+                // Só a lista mudou.
+                Some(it) if matches!(it.version().is_current(folder), Ok(true)) => {
+                    Ok(Some(it.clone()))
+                }
+                _ => prompts::load_body(folder, &name, previous),
             },
         );
         let body = load.await?.ok_or(ItemError::NotFound)?;
@@ -255,8 +259,11 @@ impl Store {
         kind: ListKind,
         list: &Arc<List<T>>,
     ) -> Arc<List<T>> {
-        if let Some(state) = self.shelf().servers.get_mut(name) {
-            state.note(kind, list.revision());
+        if let Some(state) = self.shelf().servers.get_mut(name)
+            && state.note(kind, list.revision())
+            && self.refresh() != RefreshMode::Off
+        {
+            state.distrust_items(kind);
         }
         Arc::clone(list)
     }
@@ -430,6 +437,7 @@ impl Store {
                 main = (**path == *SKILL_FILE).then_some(valid);
             }
             let mut file = FileLoad::new(Arc::clone(uri));
+            let (wanted, mut is_first) = (Arc::clone(uri), true);
             let load = self.fetch_in_steps(
                 name,
                 key.clone(),
@@ -437,11 +445,22 @@ impl Store {
                     main.is_none_or(|main| it.stamp == main)
                         && it.retry_at.is_none_or(|at| Instant::now() < at)
                 },
-                move |folder, previous: Option<&File>| match previous {
-                    Some(it) if main == Some(it.stamp) && it.retry_at.is_none() => {
-                        Ok(Progress::Done(Some(it.clone())))
+                move |folder, previous: Option<&File>| {
+                    let is_current = |it: &&File| match main {
+                        Some(main) => it.stamp == main,
+                        // Só a lista mudou.
+                        None => {
+                            let stamp = resources::stamp(folder, &wanted);
+                            matches!(stamp, Ok(Some(stamp)) if stamp == it.stamp)
+                        }
+                    };
+                    if std::mem::take(&mut is_first)
+                        && let Some(it) = previous.filter(|it| it.retry_at.is_none())
+                        && is_current(&it)
+                    {
+                        return Ok(Progress::Done(Some(it.clone())));
                     }
-                    _ => file.step(folder, previous),
+                    file.step(folder, previous)
                 },
             );
             let file = load.await?;

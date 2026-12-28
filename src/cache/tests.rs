@@ -120,6 +120,12 @@ async fn is_quiet(channel: &mut Subscription) -> bool {
     timeout(2 * INTERVAL, channel.next()).await.is_err()
 }
 
+/// Adianta a próxima checagem do único servidor em uso.
+fn check_at(rig: &Rig, at: tokio::time::Instant) {
+    let mut shelf = rig.source.0.shelf();
+    shelf.servers.values_mut().next().unwrap().check_by(at);
+}
+
 /// Pede tudo o que um servidor publica.
 async fn read_everything(active: &Active) {
     active.instructions().await.unwrap();
@@ -798,11 +804,13 @@ async fn channels_are_told_only_about_real_changes() {
     let handle = rig.open().await;
     let active = handle.enter();
     read_everything(&active).await;
-    let mut lists = handle.subscribe(Interest::lists());
-    let mut files = handle.subscribe(Interest {
-        uris: vec![uri("a.md"), uri("new.md")],
-        ..Interest::default()
-    });
+    let mut lists = handle.subscribe(Interest::lists()).await;
+    let mut files = handle
+        .subscribe(Interest {
+            uris: vec![uri("a.md"), uri("new.md")],
+            ..Interest::default()
+        })
+        .await;
     assert!(is_quiet(&mut lists).await);
 
     // O conteúdo muda, a lista não.
@@ -831,19 +839,21 @@ async fn channels_are_told_only_about_real_changes() {
 async fn closed_channels_leave_no_followed_resources() {
     let rig = Rig::new(&sample());
     let handle = rig.open().await;
-    let subscribe = |uris: &[ResourceUri]| {
-        handle.subscribe(Interest {
-            uris: uris.to_vec(),
-            ..Interest::default()
-        })
+    let subscribe = async |uris: &[ResourceUri]| {
+        handle
+            .subscribe(Interest {
+                uris: uris.to_vec(),
+                ..Interest::default()
+            })
+            .await
     };
     let followed = || {
         let mut shelf = rig.source.0.shelf();
         let state = shelf.servers.values_mut().next();
         state.map_or(0, |state| state.followed.len())
     };
-    let mut kept = subscribe(&[uri("a.md")]);
-    let other = subscribe(&[uri("a.md"), uri("b.md")]);
+    let mut kept = subscribe(&[uri("a.md")]).await;
+    let other = subscribe(&[uri("a.md"), uri("b.md")]).await;
     assert_eq!(followed(), 2);
     drop(other);
     assert_eq!(followed(), 1);
@@ -864,10 +874,12 @@ async fn change_between_the_list_and_the_channel_is_not_lost() {
     read_everything(&active).await;
     rig.write("prompts/new.md", "x");
     rig.write("resources/a.md", "changed");
-    let mut channel = handle.subscribe(Interest {
-        uris: vec![uri("a.md")],
-        ..Interest::lists()
-    });
+    let mut channel = handle
+        .subscribe(Interest {
+            uris: vec![uri("a.md")],
+            ..Interest::lists()
+        })
+        .await;
     assert_eq!(channel.next().await, Some(Change::Resource(uri("a.md"))));
     assert_eq!(channel.next().await, Some(Change::Prompts));
     assert!(is_quiet(&mut channel).await);
@@ -879,7 +891,7 @@ async fn channel_without_a_previous_list_still_hears_changes() {
     let rig = Rig::new(&sample());
     let handle = rig.open().await;
     let _active = handle.enter();
-    let mut channel = handle.subscribe(Interest::lists());
+    let mut channel = handle.subscribe(Interest::lists()).await;
     assert!(is_quiet(&mut channel).await);
     // Assinar não faz ler as listas.
     assert_eq!(rig.source.stats().items, 1);
@@ -888,13 +900,141 @@ async fn channel_without_a_previous_list_still_hears_changes() {
     assert!(is_quiet(&mut channel).await);
 }
 
+/// 004 RF-11: nenhuma mudança posterior à abertura do canal se perde, mesmo que
+/// nada do que ele acompanha tenha sido pedido antes.
+#[tokio::test(start_paused = true)]
+async fn change_right_after_the_channel_opens_is_not_lost() {
+    for mode in ["poll", "off"] {
+        let rig = Rig::with(&sample(), &[SINGLE, ("WLM_REFRESH_MODE", mode)]);
+        let handle = rig.open().await;
+        let _active = handle.enter();
+        let mut channel = handle
+            .subscribe(Interest {
+                uris: vec![uri("a.md"), uri("new.md")],
+                ..Interest::lists()
+            })
+            .await;
+        rig.write("resources/a.md", "changed");
+        rig.write("resources/new.md", "x");
+        rig.write("prompts/new.md", "x");
+        rig.write("tools/new.yaml", "command: [echo]");
+        // Em `off`, só outra checagem percebe.
+        check_at(&rig, tokio::time::Instant::now() + INTERVAL);
+        let mut found = Vec::new();
+        while let Ok(change) = timeout(2 * INTERVAL, channel.next()).await {
+            found.push(change.unwrap());
+        }
+        let expected = [
+            Change::Resource(uri("a.md")),
+            Change::Resource(uri("new.md")),
+            Change::Tools,
+            Change::Prompts,
+            Change::Resources,
+        ];
+        assert_eq!(found, expected, "{mode}");
+    }
+}
+
+/// Sem conseguir ver o que havia, não há como saber se mudou: na dúvida, avisa.
+/// O canal não espera o disco voltar para se abrir.
+#[tokio::test(start_paused = true)]
+async fn channel_opened_while_the_disk_fails_is_told_when_it_returns() {
+    let rig = Rig::with(&[("one/prompts/a.md", "x")], &[MULTI]);
+    let handle = rig.source.open(Some("one")).await.unwrap();
+    let _active = handle.enter();
+    let root = rig.folder.path().to_owned();
+    let away = root.with_extension("away");
+    std::fs::rename(&root, &away).unwrap();
+    let mut channel = handle
+        .subscribe(Interest {
+            uris: vec![uri("a.md")],
+            prompts: true,
+            ..Interest::default()
+        })
+        .await;
+    assert!(is_quiet(&mut channel).await);
+    std::fs::rename(&away, &root).unwrap();
+    for expected in [Change::Resource(uri("a.md")), Change::Prompts] {
+        let change = timeout(2 * INTERVAL, channel.next()).await;
+        assert_eq!(change, Ok(Some(expected)));
+    }
+    assert!(is_quiet(&mut channel).await);
+}
+
+/// O aviso só serve se a leitura seguinte já traz a versão nova. A gravação e
+/// outra leitura caem em qualquer ponto da checagem.
+#[tokio::test(start_paused = true)]
+async fn reads_after_a_notice_are_never_older_than_it() {
+    let rig = Rig::new(&sample());
+    let handle = rig.open().await;
+    let active = Arc::new(handle.enter());
+    read_everything(&active).await;
+    let mut channel = handle
+        .subscribe(Interest {
+            uris: vec![uri("a.md")],
+            ..Interest::lists()
+        })
+        .await;
+    let store = &rig.source.0;
+    for round in 0..200_u32 {
+        // Em sistemas com relógio de baixa resolução, outra versão.
+        std::thread::sleep(Duration::from_millis(5));
+        let is_file = round % 2 == 0;
+        let (path, key) = match is_file {
+            true => ("resources/a.md", file_key("a.md")),
+            false => ("prompts/ask.md", Key::Prompts),
+        };
+        if round % 4 > 1 {
+            // Fora do cache, a leitura e a checagem ocorrem ao mesmo tempo.
+            drop(store.shelf().remove("", &key));
+        }
+        check_at(&rig, tokio::time::Instant::now());
+        let root = rig.folder.path().to_owned();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(u64::from(round / 4) * 10));
+            let text = format!("---\ndescription: v{round}\n---\nv{round}");
+            crate::content::site::testing::write(&root, path, text);
+        });
+        let reader = tokio::spawn({
+            let active = Arc::clone(&active);
+            async move {
+                match is_file {
+                    true => drop(text(&active, &uri("a.md")).await),
+                    false => drop(active.prompts().await),
+                }
+            }
+        });
+        let change = timeout(10 * INTERVAL, channel.next()).await;
+        let change = change.unwrap_or_else(|_| panic!("{round}: a mudança se perdeu"));
+        let expected = format!("v{round}");
+        if is_file {
+            assert_eq!(change, Some(Change::Resource(uri("a.md"))));
+            let text = text(&active, &uri("a.md")).await.unwrap();
+            assert!(text.ends_with(&expected), "{round}: {text}");
+        } else {
+            assert_eq!(change, Some(Change::Prompts));
+            let prompts = active.prompts().await.unwrap();
+            let description = prompts.items()[0].description.as_deref();
+            assert_eq!(description, Some(&*expected), "{round}");
+            let prompt = active.prompt("ask").await.unwrap();
+            assert_eq!(prompt.body().as_str(), expected, "{round}");
+        }
+        reader.await.unwrap();
+        writer.join().unwrap();
+        // Uma troca pode ser vista em dois passos, porque o sistema acerta a data
+        // logo depois dela, e o segundo aviso não pode passar pelo da próxima.
+        while timeout(2 * INTERVAL, channel.next()).await.is_ok() {}
+    }
+    rig.bytes();
+}
+
 #[tokio::test(start_paused = true)]
 async fn removed_server_closes_its_channels() {
     let rig = Rig::with(&[("one/prompts/a.md", "x")], &[MULTI]);
     let handle = rig.source.open(Some("one")).await.unwrap();
     let active = handle.enter();
     active.prompts().await.unwrap();
-    let mut channel = handle.subscribe(Interest::lists());
+    let mut channel = handle.subscribe(Interest::lists()).await;
     rig.remove("one");
     assert_eq!(channel.next().await, None);
     let error = rig.source.open(Some("one")).await.err();
@@ -909,8 +1049,9 @@ const OLD: &str = "token: {value: old}";
 const NEW: &str = "token: {value: new}";
 
 /// Canal aberto com `token`, sem token global.
-fn channel(handle: &Handle, token: &str) -> Subscription {
-    handle.subscribe_with(Interest::lists(), Grant::new(Some(token.as_bytes()), false))
+async fn channel(handle: &Handle, token: &str) -> Subscription {
+    let grant = Grant::new(Some(token.as_bytes()), false);
+    handle.subscribe_with(Interest::lists(), grant).await
 }
 
 /// O canal se encerrou agora?
@@ -923,8 +1064,8 @@ async fn channel_ends_one_interval_after_its_token_changes() {
     let rig = Rig::new(&[("server.yaml", OLD), ("prompts/ask.md", "Ask")]);
     let handle = rig.open().await;
     let _active = handle.enter();
-    let mut old = channel(&handle, "old");
-    let mut kept = handle.subscribe(Interest::lists());
+    let mut old = channel(&handle, "old").await;
+    let mut kept = handle.subscribe(Interest::lists()).await;
     pass(INTERVAL).await;
     let before = rig.operations();
     pass(10 * INTERVAL).await;
@@ -956,11 +1097,11 @@ async fn channel_opened_with_a_token_already_changed_ends_at_once() {
         // Relido por outra requisição.
         rig.source.0.mark_stale("", &Key::Server);
         let fresh = rig.open().await;
-        assert!(is_over(&mut channel(&stale, "old")).await, "{mode}");
-        assert!(!is_over(&mut channel(&fresh, "new")).await);
+        assert!(is_over(&mut channel(&stale, "old").await).await, "{mode}");
+        assert!(!is_over(&mut channel(&fresh, "new").await).await);
 
         // Fora do cache, a checagem que o canal provoca o lê.
-        let mut late = channel(&stale, "old");
+        let mut late = channel(&stale, "old").await;
         drop(rig.source.0.shelf().remove("", &Key::Server));
         assert_eq!(late.next().await, None, "{mode}");
     }
@@ -973,7 +1114,7 @@ async fn evicted_server_file_still_ends_the_channel() {
     let rig = Rig::new(&[("server.yaml", OLD)]);
     let handle = rig.open().await;
     let _active = handle.enter();
-    let mut old = channel(&handle, "old");
+    let mut old = channel(&handle, "old").await;
     assert!(is_quiet(&mut old).await);
     drop(rig.source.0.shelf().remove("", &Key::Server));
     rig.write("server.yaml", NEW);
@@ -990,10 +1131,10 @@ async fn idle_server_ends_the_channel_only_when_it_resumes() {
         let rig = Rig::with(&[("server.yaml", OLD)], &variables);
         let handle = rig.open().await;
         drop(handle.enter());
-        let mut old = channel(&handle, "old");
-        let mut new = channel(&handle, "new");
+        let mut old = channel(&handle, "old").await;
+        let mut new = channel(&handle, "new").await;
         assert!(is_over(&mut new).await);
-        let mut same = channel(&handle, "old");
+        let mut same = channel(&handle, "old").await;
         pass(IDLE).await;
         assert_eq!(rig.bytes(), 0);
         let before = rig.operations();
@@ -1014,8 +1155,8 @@ async fn broken_server_file_ends_the_channel_only_without_a_previous_version() {
     let rig = Rig::new(&[("server.yaml", OLD)]);
     let handle = rig.open().await;
     let active = handle.enter();
-    let mut old = channel(&handle, "old");
-    let mut global = handle.subscribe(Interest::lists());
+    let mut old = channel(&handle, "old").await;
+    let mut global = handle.subscribe(Interest::lists()).await;
     rig.write("server.yaml", "token: [");
     for _ in 0..5 {
         pass(INTERVAL).await;
@@ -1044,7 +1185,7 @@ async fn removed_server_file_ends_the_channel_when_it_is_confirmed() {
         let handle = rig.open().await;
         let _active = handle.enter();
         let grant = Grant::new(Some(b"old"), true);
-        let mut old = handle.subscribe_with(Interest::lists(), grant);
+        let mut old = handle.subscribe_with(Interest::lists(), grant).await;
         assert!(is_quiet(&mut old).await);
         rig.remove("server.yaml");
         // Em `off`, nada é conferido até outra requisição.
@@ -1112,10 +1253,12 @@ async fn open_channel_does_not_prevent_the_release_and_hears_on_return() {
         let handle = rig.open().await;
         let active = handle.enter();
         read_everything(&active).await;
-        let mut channel = handle.subscribe(Interest {
-            uris: vec![uri("b.md")],
-            ..Interest::lists()
-        });
+        let mut channel = handle
+            .subscribe(Interest {
+                uris: vec![uri("b.md")],
+                ..Interest::lists()
+            })
+            .await;
         drop(active);
         assert!(is_quiet(&mut channel).await);
         pass(IDLE).await;
@@ -1234,7 +1377,7 @@ async fn lost_link_targets_keep_the_previous_version_with_one_error_each() {
     read_everything(&active).await;
     let resources = active.resources().await.unwrap();
     assert_eq!(resources.items().len(), 3);
-    let mut channel = handle.subscribe(Interest::lists());
+    let mut channel = handle.subscribe(Interest::lists()).await;
     assert!(is_quiet(&mut channel).await);
     rig.folder.log();
     for data in DATA {
@@ -1357,7 +1500,7 @@ async fn unreadable_folder_keeps_the_previous_list_with_one_error() {
         let active = handle.enter();
         read_everything(&active).await;
         text(&active, &skill_uri("extra.md")).await.unwrap();
-        let mut channel = handle.subscribe(Interest::lists());
+        let mut channel = handle.subscribe(Interest::lists()).await;
         assert!(is_quiet(&mut channel).await);
         rig.folder.log();
         set_mode(closed);
@@ -1473,7 +1616,7 @@ async fn prompt_never_read_leaves_the_list_when_it_breaks() {
     let active = handle.enter();
     assert_eq!(keys(&active.prompts().await.unwrap()), ["a", "b"]);
     active.prompt("a").await.unwrap();
-    let mut channel = handle.subscribe(Interest::lists());
+    let mut channel = handle.subscribe(Interest::lists()).await;
     pass(Duration::ZERO).await;
     for path in ["prompts/a.md", "prompts/b.md"] {
         rig.write(path, "{{broken}}");
@@ -1525,7 +1668,7 @@ async fn resource_never_read_leaves_the_list_when_it_breaks() {
     for path in ["a", "sub/a"] {
         text(&active, &uri(path)).await.unwrap();
     }
-    let mut channel = handle.subscribe(Interest::lists());
+    let mut channel = handle.subscribe(Interest::lists()).await;
     pass(Duration::ZERO).await;
     rig.folder.log();
     let path = |name: &str| rig.folder.path().join("resources").join(name);
@@ -1594,7 +1737,7 @@ async fn unreadable_resource_leaves_the_list_unless_it_is_cached() {
     for name in ["a", "large"] {
         active.read(&uri(name)).await.unwrap();
     }
-    let mut channel = handle.subscribe(Interest::lists());
+    let mut channel = handle.subscribe(Interest::lists()).await;
     pass(Duration::ZERO).await;
     rig.folder.log();
     set_mode(0o000);
@@ -1813,10 +1956,12 @@ async fn skill_over_the_limit_leaves_every_way_and_comes_back() {
     let handle = rig.open().await;
     let active = handle.enter();
     assert_eq!(ways(&active).await, [true; 5]);
-    let mut channel = handle.subscribe(Interest {
-        resources: true,
-        ..Default::default()
-    });
+    let mut channel = handle
+        .subscribe(Interest {
+            resources: true,
+            ..Default::default()
+        })
+        .await;
     pass(Duration::ZERO).await;
 
     let large = rig.folder.path().join("skills/review/large");
@@ -1869,10 +2014,12 @@ async fn broken_skill_stays_while_its_text_is_cached() {
     let active = handle.enter();
     active.resources().await.unwrap();
     let main = text(&active, &skill_uri(SKILL_FILE)).await.unwrap();
-    let mut channel = handle.subscribe(Interest {
-        resources: true,
-        ..Default::default()
-    });
+    let mut channel = handle
+        .subscribe(Interest {
+            resources: true,
+            ..Default::default()
+        })
+        .await;
     pass(Duration::ZERO).await;
     rig.write("skills/review/SKILL.md", "broken");
     for _ in 0..3 {
@@ -2143,7 +2290,7 @@ mod watch {
         })
         .await;
 
-        let mut channel = handle.subscribe(Interest::lists());
+        let mut channel = handle.subscribe(Interest::lists()).await;
         settle(&rig).await;
         rig.write("prompts/new.md", "x");
         let change = timeout(LIMIT, channel.next()).await;

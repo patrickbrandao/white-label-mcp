@@ -40,8 +40,9 @@ use crate::{
     },
     protocol::{
         Accepted, Answer, Calls, Feed, Incoming, Outcome, Rejection, Reply, Status, ToolRunner,
-        Version,
+        Version, max_tool_reply,
     },
+    tools::max_text,
 };
 
 /// Requisições de uma conexão ainda sem resposta. Além disso, 503.
@@ -217,15 +218,19 @@ impl<A: ActiveServer, R: ToolRunner<A>> Job<A, R> {
     ) -> Option<(Done<A::Parts>, Option<Space>)> {
         // A espera também aparece no log, se for cancelada.
         self.tracker.set_request(&self.request);
-        let limit = usize::try_from(self.server.limits().tool_max_output).unwrap_or(usize::MAX);
-        let Some(mut space) = call.run(connection.backlog.answer(process, limit)).await? else {
+        // Tudo o que a resposta pode ocupar: depois, talvez não haja mais espaço.
+        let max = max_tool_reply(max_text(self.server.limits().tool_max_output));
+        let Some(mut space) = call.run(connection.backlog.answer(process, max)).await? else {
             let rejection = Rejection::busy(self.request.id().clone());
             let outcome = Outcome::Error(rejection.code());
             self.tracker.finish(Ending::Answered(outcome));
             return Some((Done::from(rejection), None));
         };
-        let done = self.done(call).await?;
-        space.resize(done.reply.size());
+        let mut done = self.done(call).await?;
+        done.reply.trim();
+        let size = done.reply.size();
+        debug_assert!(space.covers(size), "{size} bytes, more than {max}");
+        space.resize(size);
         Some((done, Some(space)))
     }
 }
@@ -246,7 +251,7 @@ where
     R: ToolRunner<Active<S>>,
 {
     /// `/sse`.
-    pub(super) fn connect(&self, visit: Visit<'_, S::Server>) -> Response {
+    pub(super) async fn connect(&self, visit: Visit<'_, S::Server>) -> Response {
         if visit.parts.method != Method::GET {
             return visit.refuse_method("GET");
         }
@@ -278,7 +283,7 @@ where
             id.to_text()
         );
         let grant = self.access.grant(&visit.parts.headers);
-        let mut feed = Feed::lists(visit.server.subscribe_with(Interest::lists(), grant));
+        let mut feed = Feed::lists(visit.server.subscribe_with(Interest::lists(), grant).await);
         let mut shutdown = self.shutdown.clone();
         visit.tracker.finish(Ending::Accepted);
 

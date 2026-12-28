@@ -38,6 +38,7 @@ use crate::{
         source::{ActiveServer, PART_MAX},
     },
     protocol::{ToolCall, ToolFailed, ToolOutput, Version},
+    tools::max_text,
 };
 
 const MODERN: &str = "2026-07-28";
@@ -96,16 +97,21 @@ impl Tools {
 }
 
 impl<A: ActiveServer> ToolRunner<A> for Runner {
-    async fn run(&self, _: &A, call: ToolCall<'_>) -> Result<ToolOutput, ToolFailed> {
+    async fn run(&self, server: &A, call: ToolCall<'_>) -> Result<ToolOutput, ToolFailed> {
         let state = &self.tools.0;
         state.running.fetch_add(1, SeqCst);
         let _running = Running(Arc::clone(state));
         match call.tool.name() {
-            "stuck" => state.gate.acquire().await.unwrap().forget(),
+            "stuck" | "worst" => state.gate.acquire().await.unwrap().forget(),
             "panics" => panic!("falha proposital do teste"),
             _ => {}
         }
         state.finished.fetch_add(1, SeqCst);
+        if call.tool.name() == "worst" {
+            // Cada byte vira seis no JSON.
+            let size = max_text(server.limits().tool_max_output);
+            return Ok(ToolOutput::error("\u{1}".repeat(size)));
+        }
         if call.tool.name() == "large" {
             return Ok(ToolOutput::success("x".repeat(128 * 1024)));
         }
@@ -168,7 +174,7 @@ struct Harness {
 fn demo() -> MemoryServer {
     let server = MemoryServer::new("demo");
     server.set_instructions(Some("Use with care"));
-    for name in ["echo", "stuck", "panics", "large"] {
+    for name in ["echo", "stuck", "panics", "large", "worst"] {
         let command = Command {
             program: "echo".into(),
             arguments: Box::new([]),
@@ -614,6 +620,17 @@ async fn formats_are_negotiated() {
         ("application/*", 200),
         ("text/event-stream", 406),
         ("application/json;q=0, text/html", 406),
+        // 004 RF-28: vale o que diz o tipo, e não o curinga, em qualquer ordem.
+        ("application/json;q=0, */*", 406),
+        ("*/*, application/json;q=0", 406),
+        ("application/json; Q=0.000, application/*", 406),
+        ("application/*;q=0, */*", 406),
+        ("application/json;q=0, application/json", 406),
+        ("*/*;q=0", 406),
+        ("application/json, */*;q=0", 200),
+        ("application/json;q=0.1, application/*;q=0", 200),
+        ("application/*;q=0.1, */*;q=0", 200),
+        ("text/event-stream;q=0, */*", 200),
         ("text/*", 406),
         ("json", 406),
         ("", 406),
@@ -638,20 +655,23 @@ async fn formats_are_negotiated() {
     assert_eq!(status(&[], params).await, 415);
 
     // Um canal só pode ser respondido em SSE.
-    let mut listen = call(
-        MODERN,
-        "",
-        "subscriptions/listen",
-        json!({"notifications": {}}),
-    );
-    let accept = HeaderValue::from_static("application/json");
-    listen.headers_mut().insert(header::ACCEPT, accept);
-    assert_eq!(harness.send(listen).await.status(), 406);
     let session = harness.open("2025-11-25").await;
-    let mut channel = without_body(Method::GET, &session);
-    let accept = HeaderValue::from_static("application/json");
-    channel.headers_mut().insert(header::ACCEPT, accept);
-    assert_eq!(harness.send(channel).await.status(), 406);
+    for (accept, expected) in [
+        ("application/json", 406),
+        ("text/event-stream;q=0, */*", 406),
+        ("application/json, text/*;q=0, */*;q=0.1", 406),
+        ("*/*", 200),
+    ] {
+        let params = json!({"notifications": {}});
+        let listen = call(MODERN, "", "subscriptions/listen", params);
+        for mut channel in [listen, without_body(Method::GET, &session), get("/sse")] {
+            let value = HeaderValue::from_static(accept);
+            channel.headers_mut().insert(header::ACCEPT, value);
+            let uri = channel.uri().clone();
+            let found = harness.send(channel).await.status();
+            assert_eq!(found, expected, "{uri} {accept}");
+        }
+    }
 }
 
 // --- Acesso ------------------------------------------------------------------
@@ -1743,9 +1763,9 @@ async fn sse_tools_wait_for_the_client_to_read() {
             .await;
     }
     sleep(Duration::from_millis(50)).await;
-    // 1 MiB, com 128 KiB cada.
+    // 1,5 MiB, com 171 KiB cada antes de terminar e cerca de 130 KiB depois.
     let finished = harness.tools.finished();
-    assert!((6..=8).contains(&finished), "{finished}");
+    assert!((8..=11).contains(&finished), "{finished}");
     // Outro cliente não é afetado.
     let mut other = Connection::ready(&harness).await;
     let found = other.call(&harness, "tools/call", large).await;
@@ -1761,6 +1781,48 @@ async fn sse_tools_wait_for_the_client_to_read() {
     assert_eq!(ids, Vec::from_iter(0..32));
     drop((connection, other));
     assert_eq!(harness.service.connections.free(), [4 * BODY_MAX; 2]);
+}
+
+/// RF-29: o que espera o cliente nunca ocupa mais do que foi reservado, mesmo com
+/// as duas saídas no máximo (006 RF-16) e todo o texto com escapes.
+#[tokio::test]
+async fn sse_tools_never_hold_more_than_their_space() {
+    for limit in [1024, 19 * 1024, 128 * 1024, 512 * 1024] {
+        let harness = Harness::new();
+        harness.server.set_limits(crate::content::model::Limits {
+            tool_timeout: LIMIT,
+            tool_max_output: limit,
+        });
+        let mut connection = Connection::ready(&harness).await;
+        assert!(connection.channel.is_quiet().await);
+        for id in 0..12 {
+            connection
+                .start(&harness, id, "tools/call", json!({"name": "worst"}))
+                .await;
+        }
+        // As que couberem reservam juntas, antes de qualquer uma terminar.
+        sleep(Duration::from_millis(50)).await;
+        let finished = harness.tools.running();
+        assert!(finished > 0);
+        harness.tools.0.gate.add_permits(finished);
+        eventually("tools terminadas", || harness.tools.finished() == finished).await;
+        sleep(Duration::from_millis(50)).await;
+        let text = max_text(limit);
+        if text > PART_MAX {
+            // Nenhuma foi entregue inteira: todas ainda ocupam o próprio texto.
+            let held = 4 * BODY_MAX - harness.service.connections.free()[1];
+            assert!(held >= finished * text, "{limit}: {held} for {finished}");
+            assert!(held <= 1536 * 1024, "{limit}: {held} for {finished}");
+        }
+        harness.tools.0.gate.add_permits(12 - finished);
+        for _ in 0..12 {
+            let found = connection.channel.message().await;
+            let found = found["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(found.len() == text && found.bytes().all(|byte| byte == 1));
+        }
+        drop(connection);
+        assert_eq!(harness.service.connections.free(), [4 * BODY_MAX; 2]);
+    }
 }
 
 /// Se os outros clientes ocupam tudo, a espera tem prazo e termina em erro.

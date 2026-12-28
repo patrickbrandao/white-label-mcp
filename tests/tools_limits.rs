@@ -473,7 +473,7 @@ async fn skill_tools_are_outside_the_limits(mode: Mode) {
     hold.finish("first", first).await;
 }
 
-/// 004 RF-29: 1 MiB por conexão, com 128 KiB para cada resposta.
+/// 004 RF-29: 1,5 MiB por conexão, com espaço para a maior resposta de cada tool.
 async fn connection_has_space_for_eight_answers(mode: Mode) {
     let server = mode.builder(tools::content()).start().await;
     let hold = Hold::new(&server);

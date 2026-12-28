@@ -92,7 +92,7 @@ where
     ) -> Response {
         match visit.parts.method {
             Method::POST => self.post(visit, body).await,
-            Method::GET => self.open_channel(visit),
+            Method::GET => self.open_channel(visit).await,
             Method::DELETE => self.end_session(visit),
             _ => visit.refuse_method("GET, POST, DELETE"),
         }
@@ -124,14 +124,14 @@ where
                 (incoming.stateless(&mirror), None)
             }
             Route::Initialize => (incoming.with_version(Version::ASSUMED), None),
-            Route::Session(declared) => {
+            Route::Session(_) => {
                 let (id, negotiated) = match self.enter_session(&visit) {
                     Ok(entered) => entered,
                     Err((status, reason)) => return visit.tracker.refuse_with(status, reason),
                 };
-                let version = declared.unwrap_or(negotiated);
-                visit.tracker.version = Some(version);
-                (incoming.with_version(version), Some(id))
+                // O cabeçalho pode divergir, mas não muda a sessão (RF-13).
+                visit.tracker.version = Some(negotiated);
+                (incoming.with_version(negotiated), Some(id))
             }
         };
         let accepted = match accepted {
@@ -211,7 +211,8 @@ where
             Some((Answer::Reply(reply), room)) => (reply, room),
             Some((Answer::Listen(listen), _)) => {
                 let grant = self.access.grant(&visit.parts.headers);
-                let feed = listen.open(|interest| visit.server.subscribe_with(interest, grant));
+                let subscribe = async |interest| visit.server.subscribe_with(interest, grant).await;
+                let feed = listen.open(subscribe).await;
                 let closed = std::future::pending();
                 let shutdown = self.shutdown.clone();
                 return stream::notices(feed, held, shutdown, super::KEEP_ALIVE, closed);
@@ -287,7 +288,7 @@ where
     }
 
     /// `GET`: canal de avisos das versões com `initialize` (004 RF-16).
-    fn open_channel(self: &Arc<Self>, visit: Visit<'_, S::Server>) -> Response {
+    async fn open_channel(self: &Arc<Self>, visit: Visit<'_, S::Server>) -> Response {
         let (visit, id) = match self.enter_without_body(visit) {
             Ok(entered) => entered,
             Err(response) => return response,
@@ -300,7 +301,7 @@ where
             return visit.tracker.refuse_with(status, UNKNOWN_SESSION);
         };
         let grant = self.access.grant(&visit.parts.headers);
-        let feed = Feed::lists(visit.server.subscribe_with(Interest::lists(), grant));
+        let feed = Feed::lists(visit.server.subscribe_with(Interest::lists(), grant).await);
         visit.tracker.finish(Ending::Accepted);
         let shutdown = self.shutdown.clone();
         stream::notices(feed, (), shutdown, super::KEEP_ALIVE, channel.closed())
@@ -332,7 +333,7 @@ where
         }
         match self.enter_session(&visit) {
             Ok((id, negotiated)) => {
-                visit.tracker.version = Some(declared.unwrap_or(negotiated));
+                visit.tracker.version = Some(negotiated);
                 Ok((visit, id))
             }
             Err((status, reason)) => Err(visit.tracker.refuse_with(status, reason)),
