@@ -618,6 +618,21 @@ mod tests {
             .unwrap_or_else(|| panic!("falta {series} em\n{page}"))
     }
 
+    /// Espera as conexões abertas chegarem a este número. O servidor só deixa de
+    /// contar uma depois que o cliente fecha o lado dele (001 RF-07), logo após a
+    /// resposta inteira.
+    fn wait_connections(address: SocketAddr, expected: &str) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let open = metric(address, "wlm_connections");
+            if open == expected {
+                return;
+            }
+            assert!(Instant::now() < limit, "{open} conexões, e não {expected}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// 010 RF-18 e RF-19.
     #[test]
     fn metrics_have_their_own_address_and_follow_the_server() {
@@ -634,7 +649,7 @@ mod tests {
         assert!(page.contains("content-type: text/plain; version=0.0.4"));
         assert!(get(metrics, "/healthz").starts_with("HTTP/1.1 404"));
         assert!(get(address, "/metrics").starts_with("HTTP/1.1 404"));
-        assert_eq!(metric(metrics, "wlm_connections"), "0");
+        wait_connections(metrics, "0");
 
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
         let request = format!(
@@ -671,11 +686,11 @@ mod tests {
             ),
             (r#"wlm_sessions{transport="streamable-http"}"#, "1"),
             (r#"wlm_sessions{transport="http+sse"}"#, "1"),
-            ("wlm_connections", "1"),
             ("wlm_tools_running", "0"),
         ] {
             assert_eq!(metric(metrics, series), value, "{series}");
         }
+        wait_connections(metrics, "1");
         assert_ne!(metric(metrics, "wlm_cache_bytes"), "0");
 
         // As proteções de 001 também valem aqui.
