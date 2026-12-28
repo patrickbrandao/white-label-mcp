@@ -31,6 +31,7 @@ use super::{
     *,
 };
 use crate::{
+    config::Token,
     content::{
         memory::{Availability, MemoryServer, MemorySource},
         model::{Command, Environment, Prompt, PromptArgument, PromptInfo, Template, Tool},
@@ -1490,6 +1491,60 @@ async fn sse_message_needs_a_known_connection() {
         assert_eq!(reply.status(), 405);
         assert_eq!(reply.header("allow"), Some(allowed));
     }
+}
+
+fn with_token(mut request: Request, token: &str) -> Request {
+    let value = HeaderValue::try_from(format!("Bearer {token}")).unwrap();
+    request.headers_mut().insert(header::AUTHORIZATION, value);
+    request
+}
+
+/// 008 RF-21, nos três transportes. A troca não espera o cliente nem uma
+/// requisição dele.
+#[tokio::test]
+async fn channels_end_when_their_token_is_no_longer_valid() {
+    let token = |text| Some(Token::new(text).unwrap());
+    let harness = Harness::with(&[("WLM_TOKEN", "global")]);
+    harness.server.set_token(token("old"));
+    let open = async |text: &str| {
+        let filter = json!({"notifications": {"promptsListChanged": true}});
+        let request = call(MODERN, "", "subscriptions/listen", filter);
+        let mut listen = harness.send(with_token(request, text)).await;
+        listen.message().await;
+        let reply = harness.send(with_token(initialize("2025-11-25"), text));
+        let reply = reply.await;
+        let session = reply.header("mcp-session-id").unwrap();
+        let channel = without_body(Method::GET, session);
+        let channel = harness.send(with_token(channel, text)).await;
+        let mut sse = harness.send(with_token(get("/sse"), text)).await;
+        sse.chunk().await.unwrap().unwrap();
+        [listen, channel, sse]
+    };
+    let mut old = open("old").await;
+    let mut global = open("global").await;
+    assert_eq!(harness.service.connections.len(), 2);
+
+    // O aviso ainda não lido não chega a quem perdeu o acesso.
+    harness.server.put_prompt(prompt("other"));
+    harness.server.set_token(token("new"));
+    let last = old[0].message().await;
+    assert_eq!((&last["id"], last.get("method")), (&json!(7), None));
+    for channel in &mut old {
+        channel.assert_closed().await;
+    }
+    drop(old);
+    assert_eq!(harness.service.connections.len(), 1);
+    // A sessão não dá acesso sem o token e segue até vencer.
+    assert_eq!(harness.sessions(), 2);
+
+    harness.server.set_token(None);
+    harness.server.set_availability(Availability::Unavailable);
+    for channel in &mut global[..2] {
+        let notice = channel.message().await;
+        assert_eq!(notice["method"], "notifications/prompts/list_changed");
+        assert!(channel.is_quiet().await);
+    }
+    assert!(global[2].is_quiet().await);
 }
 
 fn request_to(method: Method, path: &str) -> Request {

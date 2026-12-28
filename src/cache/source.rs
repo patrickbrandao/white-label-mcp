@@ -15,6 +15,7 @@ use crate::{
     content::{
         changes::{Interest, Subscription},
         disk::Stamp,
+        grant::Grant,
         model::{
             Identity, Limits, List, Prompt, PromptInfo, ResourceInfo, SKILL_FILE, Skill, SkillInfo,
             Tool,
@@ -88,8 +89,8 @@ impl ServerHandle for Handle {
         }
     }
 
-    fn subscribe(&self, interest: Interest) -> Subscription {
-        self.store.subscribe(&self.name, interest)
+    fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription {
+        self.store.subscribe(&self.name, interest, grant)
     }
 }
 

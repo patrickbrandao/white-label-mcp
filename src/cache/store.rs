@@ -26,6 +26,7 @@ use crate::{
     config::{Config, RefreshMode},
     content::{
         disk::{DiskError, Trace},
+        grant::Requirement,
         resources::Progress,
         server,
         site::{Folder, Site},
@@ -273,10 +274,14 @@ impl Store {
         shelf.flights.remove(&(Arc::clone(name), key.clone()));
         let result = match loaded {
             Ok((_, Ok(Some(value)))) => {
-                if let Value::Opened(opened) = &value
-                    && !self.site.multi
-                {
-                    shelf.label = Some(Arc::clone(&opened.label));
+                if let Value::Opened(opened) = &value {
+                    if !self.site.multi {
+                        shelf.label = Some(Arc::clone(&opened.label));
+                    }
+                    if let Some(state) = shelf.servers.get(name) {
+                        let server = opened.loaded.server.as_deref();
+                        state.hub.review(&Requirement::of(server));
+                    }
                 }
                 let delivered = self.keep(&mut shelf, &mut garbage, name, key, value);
                 is_crowded = delivered.is_err();

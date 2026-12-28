@@ -32,6 +32,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     changes::{Change, ChangeHub, Interest, Subscription},
+    grant::{Grant, Requirement},
     model::{
         Digest, Identity, Limits, List, Prompt, PromptInfo, ResourceInfo, SKILL_FILE, Skill,
         SkillFile, SkillInfo, Tool,
@@ -178,12 +179,23 @@ impl MemoryServer {
 
     pub fn set_token(&self, token: Option<Token>) {
         self.state().token = token;
+        self.0.hub.review(&self.requirement());
+    }
+
+    fn requirement(&self) -> Requirement {
+        let state = self.state();
+        match state.availability {
+            Availability::Ready => Requirement::from_token(state.token.as_ref()),
+            _ => Requirement::unknown(),
+        }
     }
 
     pub fn set_availability(&self, availability: Availability) {
         self.state().availability = availability;
         if availability == Availability::Removed {
             self.0.hub.close();
+        } else {
+            self.0.hub.review(&self.requirement());
         }
     }
 
@@ -439,8 +451,10 @@ impl ServerHandle for MemoryHandle {
         }
     }
 
-    fn subscribe(&self, interest: Interest) -> Subscription {
-        self.server.0.hub.subscribe(interest)
+    fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription {
+        let subscription = self.server.0.hub.subscribe_with(interest, grant);
+        subscription.review(&self.server.requirement());
+        subscription
     }
 }
 

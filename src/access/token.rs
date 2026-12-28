@@ -3,7 +3,7 @@
 use axum::http::{HeaderMap, header};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 
-use crate::config::Token;
+use crate::{config::Token, content::grant::Grant};
 
 /// Confere o token da requisição: primeiro o global, depois o do servidor. Sem
 /// nenhum dos dois, o acesso é aberto e o cabeçalho nem é lido.
@@ -18,6 +18,15 @@ pub(super) fn accepts(global: Option<&Token>, server: Option<&Token>, headers: &
         expected.is_some_and(|token| same(presented, token.expose().as_bytes()))
     };
     matches(global) || matches(server)
+}
+
+/// O que mantém aberto o canal de uma requisição que [`accepts`] aceitou.
+pub(super) fn grant(global: Option<&Token>, headers: &HeaderMap) -> Grant {
+    let presented = bearer(headers);
+    match (global, presented) {
+        (Some(global), Some(token)) if same(token, global.expose().as_bytes()) => Grant::always(),
+        _ => Grant::new(presented, global.is_some()),
+    }
 }
 
 /// Token do cabeçalho. O esquema não diferencia maiúsculas e pode ser seguido de

@@ -277,7 +277,8 @@ where
             folder.unwrap_or_default(),
             id.to_text()
         );
-        let mut feed = Feed::lists(visit.server.subscribe(Interest::lists()));
+        let grant = self.access.grant(&visit.parts.headers);
+        let mut feed = Feed::lists(visit.server.subscribe_with(Interest::lists(), grant));
         let mut shutdown = self.shutdown.clone();
         visit.tracker.finish(Ending::Accepted);
 

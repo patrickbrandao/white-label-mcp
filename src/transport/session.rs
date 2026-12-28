@@ -9,7 +9,9 @@ use std::{
 
 use tokio::{sync::Notify, time::Instant};
 
+use super::ranking::{Place, Ranking};
 use crate::{
+    access::client_of,
     observability::log::{self, Throttle},
     protocol::{Calls, Version},
 };
@@ -62,10 +64,10 @@ pub(super) struct Sessions {
 
 struct Table {
     sessions: HashMap<SessionId, Session>,
-    /// Ordem do último uso das sessões sem canal aberto.
+    /// Ordem do último uso das sessões sem canal aberto. As que têm não vencem.
     idle: BTreeMap<u64, SessionId>,
-    /// O mesmo para as que têm. Elas não vencem.
-    connected: BTreeMap<u64, SessionId>,
+    /// Quem cede lugar no teto.
+    ranking: Ranking,
     next_turn: u64,
     warnings: Throttle,
 }
@@ -77,10 +79,23 @@ struct Session {
     version: Version,
     created_by: IpAddr,
     used: Instant,
-    /// Posição em `idle` ou `connected`.
+    /// Posição em `idle` e em `ranking`.
     turn: u64,
     /// Fecha o canal de avisos, se houver um.
     channel: Option<Arc<Notify>>,
+}
+
+impl Session {
+    fn client(&self) -> IpAddr {
+        client_of(self.created_by)
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            has_channel: self.channel.is_some(),
+            turn: self.turn,
+        }
+    }
 }
 
 impl Sessions {
@@ -89,7 +104,7 @@ impl Sessions {
             table: Mutex::new(Table {
                 sessions: HashMap::new(),
                 idle: BTreeMap::new(),
-                connected: BTreeMap::new(),
+                ranking: Ranking::default(),
                 next_turn: 0,
                 warnings: Throttle::new(WARNING_INTERVAL),
             }),
@@ -99,8 +114,9 @@ impl Sessions {
         }
     }
 
-    /// Cria uma sessão e, se for preciso, encerra a menos usada para dar lugar.
-    /// `None` se o sistema não tiver uma fonte aleatória.
+    /// Cria uma sessão e, se for preciso, encerra uma do cliente que tem mais
+    /// (004 RF-18). `created_by` é o IP do cliente, já resolvido. `None` se o
+    /// sistema não tiver uma fonte aleatória.
     pub fn create(
         &self,
         server: Option<&str>,
@@ -110,11 +126,10 @@ impl Sessions {
         let id = SessionId::random()?;
         let mut table = self.current();
         while table.sessions.len() >= self.max {
-            let first = table.idle.values().next();
-            let Some(oldest) = first.or_else(|| table.connected.values().next()).copied() else {
+            let Some(first) = table.ranking.first() else {
                 break;
             };
-            table.remove(oldest, "limit");
+            table.remove(first, "limit");
             if let Some(skipped) = table.warnings.pass(std::time::Instant::now()) {
                 log::warn("session_limit_reached")
                     .field("limit", self.max)
@@ -123,18 +138,17 @@ impl Sessions {
             }
         }
         let turn = table.take_turn();
+        let session = Session {
+            server: server.map(Into::into),
+            version,
+            created_by,
+            used: Instant::now(),
+            turn,
+            channel: None,
+        };
         table.idle.insert(turn, id);
-        table.sessions.insert(
-            id,
-            Session {
-                server: server.map(Into::into),
-                version,
-                created_by,
-                used: Instant::now(),
-                turn,
-                channel: None,
-            },
-        );
+        table.ranking.insert(session.client(), session.place(), id);
+        table.sessions.insert(id, session);
         Some(id)
     }
 
@@ -219,31 +233,32 @@ impl Table {
 
     /// Põe a sessão no fim da fila de uso.
     fn touch(&mut self, id: SessionId) {
+        self.renew(id, |_| {});
+    }
+
+    /// Troca o canal e conta como uso.
+    fn set_channel(&mut self, id: SessionId, channel: Option<Arc<Notify>>) {
+        self.renew(id, |session| {
+            if let Some(previous) = std::mem::replace(&mut session.channel, channel) {
+                previous.notify_one();
+            }
+        });
+    }
+
+    fn renew(&mut self, id: SessionId, change: impl FnOnce(&mut Session)) {
         let turn = self.take_turn();
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        let queue = match session.channel {
-            Some(_) => &mut self.connected,
-            None => &mut self.idle,
-        };
-        queue.remove(&session.turn);
-        queue.insert(turn, id);
+        let old = session.place();
+        change(session);
         session.turn = turn;
         session.used = Instant::now();
-    }
-
-    /// Troca o canal, muda a sessão de fila e conta como uso.
-    fn set_channel(&mut self, id: SessionId, channel: Option<Arc<Notify>>) {
-        let Some(session) = self.sessions.get_mut(&id) else {
-            return;
-        };
-        self.idle.remove(&session.turn);
-        self.connected.remove(&session.turn);
-        if let Some(previous) = std::mem::replace(&mut session.channel, channel) {
-            previous.notify_one();
+        self.idle.remove(&old.turn);
+        if session.channel.is_none() {
+            self.idle.insert(turn, id);
         }
-        self.touch(id);
+        self.ranking.renew(session.client(), old, session.place());
     }
 
     fn remove(&mut self, id: SessionId, reason: &'static str) {
@@ -251,7 +266,7 @@ impl Table {
             return;
         };
         self.idle.remove(&session.turn);
-        self.connected.remove(&session.turn);
+        self.ranking.remove(session.client(), session.place());
         if let Some(channel) = session.channel {
             channel.notify_one();
         }
@@ -264,6 +279,19 @@ impl Table {
             .field("reason", reason)
             .field("client_ip", session.created_by)
             .emit();
+    }
+}
+
+#[cfg(test)]
+impl Table {
+    fn assert_consistent(&self) {
+        let sessions = || self.sessions.iter();
+        let idle = sessions().filter(|(_, session)| session.channel.is_none());
+        let idle: BTreeMap<_, _> = idle.map(|(id, it)| (it.turn, id.key())).collect();
+        let found = self.idle.iter().map(|(turn, id)| (*turn, id.key()));
+        assert_eq!(found.collect::<BTreeMap<_, _>>(), idle);
+        let all = sessions().map(|(id, it)| ((it.client(), it.place()), id.key()));
+        self.ranking.assert_consistent(all.collect());
     }
 }
 
@@ -314,6 +342,14 @@ mod tests {
         fn open(&self, server: Option<&str>) -> SessionId {
             let ip = Ipv4Addr::LOCALHOST.into();
             self.create(server, VERSION, ip).unwrap()
+        }
+
+        fn open_from(&self, ip: &str) -> SessionId {
+            self.create(None, VERSION, ip.parse().unwrap()).unwrap()
+        }
+
+        fn alive(&self, ids: &[SessionId]) -> usize {
+            ids.iter().filter(|id| self.has(**id)).count()
         }
 
         fn has(&self, id: SessionId) -> bool {
@@ -425,6 +461,104 @@ mod tests {
         assert!(!is_closed(&channels[0]).await);
     }
 
+    /// 004 RF-18.
+    #[tokio::test]
+    async fn a_client_with_many_sessions_only_ends_its_own() {
+        let sessions = sessions(10);
+        // As mais antigas do container, uma delas com canal.
+        let others = ["45.80.10.1", "45.80.10.2", "2804:1:2:3::1"];
+        let others = others.map(|ip| sessions.open_from(ip));
+        let channel = sessions.connect(others[1], None).unwrap();
+        let greedy = "45.80.10.9";
+        let connected = sessions.open_from(greedy);
+        let greedy_channel = sessions.connect(connected, None).unwrap();
+        let mut last = connected;
+        for _ in 0..1000 {
+            last = sessions.open_from(greedy);
+        }
+        assert_eq!(sessions.len(), 10);
+        assert_eq!(sessions.alive(&others), 3);
+        assert!(!is_closed(&channel).await);
+        // Das dele, saem antes as que não têm canal.
+        assert!(sessions.has(connected) && sessions.has(last));
+        assert!(!is_closed(&greedy_channel).await);
+
+        // Quem chega depois também toma o lugar das dele.
+        let late = sessions.open_from("45.80.10.3");
+        assert_eq!(sessions.alive(&others), 3);
+        assert!(sessions.has(late) && sessions.has(last));
+        sessions.current().assert_consistent();
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_block_is_a_single_client() {
+        let sessions = sessions(5);
+        let neighbor = sessions.open_from("2804:1:2:4::1");
+        let ipv4 = sessions.open_from("45.80.10.1");
+        let mapped = sessions.open_from("::ffff:45.80.10.1");
+        let block = ["2804:1:2:3::1", "2804:1:2:3::2", "2804:1:2:3:f:1:2:3"];
+        let block = block.map(|ip| sessions.open_from(ip));
+        // Com duas de cada, o empate levou a sem uso há mais tempo.
+        assert!(!sessions.has(ipv4));
+        assert_eq!(sessions.alive(&block), 3);
+        // Só o bloco tem três.
+        let next = sessions.open_from("45.80.10.2");
+        assert!([neighbor, mapped, next].iter().all(|id| sessions.has(*id)));
+        assert_eq!(sessions.alive(&block), 2);
+        assert!(!sessions.has(block[0]));
+        sessions.current().assert_consistent();
+    }
+
+    #[tokio::test]
+    async fn a_tie_between_clients_ends_the_least_used() {
+        let sessions = sessions(5);
+        // A mais antiga de todas, de quem só tem ela.
+        let alone = sessions.open_from("45.80.10.9");
+        let ids = [1, 2, 1, 2].map(|it| sessions.open_from(&format!("45.80.10.{it}")));
+        // A mais antiga do primeiro foi usada: a vez é da do segundo.
+        sessions.enter(ids[0], None);
+        let third = sessions.open_from("45.80.10.3");
+        assert!(!sessions.has(ids[1]));
+        // Desfeito o empate, sai uma do primeiro.
+        let fourth = sessions.open_from("45.80.10.4");
+        assert!(!sessions.has(ids[2]));
+        assert!(sessions.has(alone));
+        // Com uma de cada, vale só o uso, e as com canal ficam por último.
+        let _channel = sessions.connect(ids[3], None).unwrap();
+        sessions.enter(third, None);
+        for (client, ended) in [(5, alone), (6, ids[0]), (7, fourth)] {
+            assert!(sessions.has(ended));
+            sessions.open_from(&format!("45.80.10.{client}"));
+            assert!(!sessions.has(ended));
+        }
+        assert!(sessions.has(third) && sessions.has(ids[3]));
+        sessions.current().assert_consistent();
+    }
+
+    /// A conta por cliente acompanha todo caminho por onde uma sessão entra, muda
+    /// de fila ou sai.
+    #[tokio::test(start_paused = true)]
+    async fn clients_without_sessions_are_forgotten() {
+        let sessions = sessions(50);
+        let mut channels = Vec::new();
+        for round in 0..400_u32 {
+            let id = sessions.open_from(&format!("45.80.{}.{}", round % 7, round % 11));
+            match round % 5 {
+                0 => channels.extend(sessions.connect(id, None)),
+                1 => assert!(sessions.end(id, None)),
+                2 => drop(channels.pop()),
+                _ => drop(sessions.enter(id, None)),
+            }
+            sessions.current().assert_consistent();
+            advance(TIMEOUT / 20).await;
+        }
+        assert!(sessions.len() > 0);
+        channels.clear();
+        advance(TIMEOUT).await;
+        assert_eq!(sessions.len(), 0);
+        sessions.current().assert_consistent();
+    }
+
     #[tokio::test]
     async fn a_new_channel_replaces_the_previous_one() {
         let sessions = sessions(10);
@@ -435,12 +569,11 @@ mod tests {
         // Fechado depois, o antigo não leva o novo junto.
         drop(first);
         assert!(!is_closed(&second).await);
-        assert_eq!(sessions.current().connected.len(), 1);
+        sessions.current().assert_consistent();
 
         assert!(sessions.end(id, None));
         assert!(is_closed(&second).await);
         drop(second);
-        let table = sessions.current();
-        assert!(table.idle.is_empty() && table.connected.is_empty());
+        sessions.current().assert_consistent();
     }
 }

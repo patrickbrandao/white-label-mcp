@@ -1,4 +1,5 @@
-//! Avisos de mudança de um servidor MCP (005 RF-11 e RF-14).
+//! Avisos de mudança de um servidor MCP (005 RF-11 e RF-14) e fim dos canais cujo
+//! token deixou de valer (008 RF-21).
 //!
 //! Cada servidor tem um [`ChangeHub`], que pertence a quem implementa a
 //! interface; cada canal aberto por um cliente tem uma [`Subscription`]. Avisos
@@ -9,7 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 
-use super::{footprint::Footprint, uri::ResourceUri};
+use super::{
+    footprint::Footprint,
+    grant::{Grant, Requirement},
+    uri::ResourceUri,
+};
 
 /// O que mudou. O aviso não traz o conteúdo: o cliente o pede de novo.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +88,7 @@ struct Channels {
 
 struct Channel {
     interest: Interest,
+    grant: Grant,
     pending: Mutex<Pending>,
     wake: Notify,
 }
@@ -99,11 +105,18 @@ impl ChangeHub {
         Self::default()
     }
 
-    /// Abre um canal. Só chegam as mudanças publicadas a partir daqui.
+    /// [`Self::subscribe_with`] de um canal que nunca perde o acesso.
+    #[cfg(test)]
     pub fn subscribe(&self, interest: Interest) -> Subscription {
+        self.subscribe_with(interest, Grant::always())
+    }
+
+    /// Abre um canal. Só chegam as mudanças publicadas a partir daqui.
+    pub fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription {
         let mut channels = lock(&self.0);
         let channel = Arc::new(Channel {
             interest,
+            grant,
             pending: Mutex::new(Pending {
                 closed: channels.closed,
                 changes: Vec::new(),
@@ -123,7 +136,7 @@ impl ChangeHub {
         for channel in &lock(&self.0).open {
             if channel.interest.includes(change) {
                 let mut pending = lock(&channel.pending);
-                if !pending.changes.contains(change) {
+                if !pending.closed && !pending.changes.contains(change) {
                     pending.changes.push(change.clone());
                     channel.wake.notify_one();
                 }
@@ -140,6 +153,20 @@ impl ChangeHub {
             lock(&channel.pending).closed = true;
             channel.wake.notify_one();
         }
+    }
+
+    /// O arquivo do servidor MCP foi lido: encerra os canais que não seriam mais
+    /// aceitos.
+    pub fn review(&self, requirement: &Requirement) {
+        for channel in &lock(&self.0).open {
+            channel.review(requirement);
+        }
+    }
+
+    /// Há canal que pode deixar de ser aceito?
+    pub fn has_conditional(&self) -> bool {
+        let channels = lock(&self.0);
+        channels.open.iter().any(|it| it.grant.is_conditional())
     }
 
     /// Há canal aberto? Decide se o resumo das listas fica na RAM.
@@ -159,6 +186,18 @@ impl ChangeHub {
     }
 }
 
+impl Channel {
+    fn review(&self, requirement: &Requirement) {
+        if !self.grant.allows(requirement) {
+            let mut pending = lock(&self.pending);
+            pending.closed = true;
+            // Quem perdeu o acesso não recebe nem o que já o esperava.
+            pending.changes.clear();
+            self.wake.notify_one();
+        }
+    }
+}
+
 /// Canal de avisos de um cliente. Descartá-lo o fecha.
 pub struct Subscription {
     hub: ChangeHub,
@@ -175,13 +214,18 @@ impl Subscription {
         self
     }
 
+    /// Confere só este canal, para o que mudou antes de ele se abrir.
+    pub fn review(&self, requirement: &Requirement) {
+        self.channel.review(requirement);
+    }
+
     /// O que este canal acompanha.
     pub fn interest(&self) -> &Interest {
         &self.channel.interest
     }
 
-    /// Espera o próximo aviso. `None`: o servidor MCP deixou de existir, e o
-    /// canal deve ser encerrado.
+    /// Espera o próximo aviso. `None`: o servidor MCP deixou de existir ou não
+    /// aceita mais o token do canal, que deve ser encerrado.
     ///
     /// Pode ser cancelada sem perder avisos, por exemplo em um `select!`.
     pub async fn next(&mut self) -> Option<Change> {
@@ -284,6 +328,37 @@ mod tests {
         assert_eq!(channel.next().await, Some(Change::Tools));
         assert_eq!(channel.next().await, None);
         assert_eq!(hub.subscribe(Interest::lists()).next().await, None);
+    }
+
+    /// 008 RF-21.
+    #[tokio::test(start_paused = true)]
+    async fn review_ends_only_the_channels_without_access() {
+        let token = |text| Requirement::from_token(Some(&crate::config::Token::new(text).unwrap()));
+        let hub = ChangeHub::new();
+        let mut kept = hub.subscribe(Interest::lists());
+        assert!(!hub.has_conditional());
+        let open =
+            |token: &[u8]| hub.subscribe_with(Interest::lists(), Grant::new(Some(token), false));
+        let (mut old, mut new) = (open(b"old"), open(b"new"));
+        assert!(hub.has_conditional());
+        hub.review(&token("old"));
+        hub.publish(&Change::Tools);
+        assert_eq!(old.next().await, Some(Change::Tools));
+        // O que estava pendente não é entregue, nem o que vem depois.
+        hub.publish(&Change::Prompts);
+        hub.review(&token("new"));
+        hub.publish(&Change::Resources);
+        assert_eq!(old.next().await, None);
+        // Fechado na conferência com `old`, não volta com `new`.
+        assert_eq!(new.next().await, None);
+        assert_eq!(kept.next().await, Some(Change::Tools));
+
+        // Um canal que espera acorda.
+        let mut waiting = open(b"new");
+        let waiting = tokio::spawn(async move { waiting.next().await });
+        tokio::task::yield_now().await;
+        hub.review(&Requirement::unknown());
+        assert_eq!(waiting.await.unwrap(), None);
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod backlog;
 mod body;
 mod http_sse;
 pub mod observer;
+mod ranking;
 pub mod server;
 mod session;
 mod stream;

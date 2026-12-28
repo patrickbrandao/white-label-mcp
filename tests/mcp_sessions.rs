@@ -26,6 +26,7 @@ mcp_tests! {
         unused_session_expires,
         delete_ends_only_its_session,
         least_recently_used_session_gives_place,
+        client_with_many_sessions_does_not_end_the_others,
         change_notices_reach_the_channel,
         unsupported_version_header_is_refused,
         unknown_methods_and_bad_messages_are_refused,
@@ -193,6 +194,25 @@ async fn least_recently_used_session_gives_place(mode: Mode) {
     assert!(!second.is_alive().await);
     assert!(first.is_alive().await);
     assert!(third.is_alive().await);
+}
+
+/// RF-18. O IPv6 é contado por bloco: trocar de endereço não ajuda.
+async fn client_with_many_sessions_does_not_end_the_others(mode: Mode) {
+    let builder = mode.builder(content()).env("WLM_SESSION_MAX", "4");
+    let server = builder.start().await;
+    let endpoint = server.mcp();
+    let open = async |ip: &str| {
+        let endpoint = endpoint.with("x-forwarded-for", ip);
+        Session::open(&endpoint, "2025-11-25").await
+    };
+    let others = [open("45.80.10.1").await, open("2804:1:2:4::1").await];
+    let mut last = open("2804:1:2:3::1").await;
+    for address in 2..20 {
+        last = open(&format!("2804:1:2:3::{address}")).await;
+    }
+    for session in others.iter().chain([&last]) {
+        assert!(session.is_alive().await);
+    }
 }
 
 /// RF-16 e RF-19: os três avisos, e só quando a lista muda.

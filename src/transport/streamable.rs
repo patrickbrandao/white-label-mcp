@@ -210,7 +210,8 @@ where
         let (reply, room) = match answered {
             Some((Answer::Reply(reply), room)) => (reply, room),
             Some((Answer::Listen(listen), _)) => {
-                let feed = listen.open(|interest| visit.server.subscribe(interest));
+                let grant = self.access.grant(&visit.parts.headers);
+                let feed = listen.open(|interest| visit.server.subscribe_with(interest, grant));
                 let closed = std::future::pending();
                 let shutdown = self.shutdown.clone();
                 return stream::notices(feed, held, shutdown, super::KEEP_ALIVE, closed);
@@ -298,7 +299,8 @@ where
             let status = StatusCode::NOT_FOUND;
             return visit.tracker.refuse_with(status, UNKNOWN_SESSION);
         };
-        let feed = Feed::lists(visit.server.subscribe(Interest::lists()));
+        let grant = self.access.grant(&visit.parts.headers);
+        let feed = Feed::lists(visit.server.subscribe_with(Interest::lists(), grant));
         visit.tracker.finish(Ending::Accepted);
         let shutdown = self.shutdown.clone();
         stream::notices(feed, (), shutdown, super::KEEP_ALIVE, channel.closed())

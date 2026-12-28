@@ -34,6 +34,7 @@ use std::{error::Error, fmt, path::Path, sync::Arc};
 
 use super::{
     changes::{Interest, Subscription},
+    grant::Grant,
     model::{Identity, Limits, List, Prompt, PromptInfo, ResourceInfo, Skill, SkillInfo, Tool},
     uri::ResourceUri,
 };
@@ -81,8 +82,18 @@ pub trait ServerHandle: Send + Sync + 'static {
     /// Abre um canal de avisos. Chame só depois de conferir o acesso. Não conta
     /// como uso: com o servidor ocioso, o aviso espera a próxima requisição.
     ///
+    /// O canal se encerra quando `grant` deixa de valer, até um intervalo de
+    /// atualização depois da mudança (008 RF-21). Com o servidor ocioso, isso
+    /// também espera a próxima requisição.
+    ///
     /// Respeite [`Interest::MAX_URIS`].
-    fn subscribe(&self, interest: Interest) -> Subscription;
+    fn subscribe_with(&self, interest: Interest, grant: Grant) -> Subscription;
+
+    /// [`Self::subscribe_with`] de um canal que nunca perde o acesso.
+    #[cfg(test)]
+    fn subscribe(&self, interest: Interest) -> Subscription {
+        self.subscribe_with(interest, Grant::always())
+    }
 }
 
 /// Servidor MCP em uso, com acesso ao conteúdo.

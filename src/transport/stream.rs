@@ -158,9 +158,9 @@ pub(super) fn event_stream(body: Body) -> Response {
 }
 
 /// Canal de avisos: envia o que vier de `feed` e um comentário a cada
-/// `keep_alive`, até o servidor encerrar, `closed` terminar ou o servidor MCP
-/// deixar de existir (004 RF-11 e RF-16). `held` é descartado depois de o canal
-/// se fechar.
+/// `keep_alive`, até o servidor encerrar, `closed` terminar ou `feed` acabar,
+/// porque o servidor MCP deixou de existir ou não aceita mais o token (004 RF-11
+/// e RF-16, 008 RF-21). `held` é descartado depois de o canal se fechar.
 pub(super) fn notices(
     feed: Feed,
     held: impl Send + 'static,

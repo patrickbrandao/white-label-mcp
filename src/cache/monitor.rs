@@ -24,8 +24,10 @@ use crate::{
     content::{
         changes::{Change, Interest, Subscription},
         disk::{DiskError, Stamp, Trace},
+        grant::{Grant, Requirement},
         resources,
         site::Folder,
+        source::LoadFailed,
         uri::ResourceUri,
     },
 };
@@ -160,12 +162,22 @@ impl Store {
         }
     }
 
-    pub fn subscribe(self: &Arc<Self>, name: &Name, interest: Interest) -> Subscription {
+    pub fn subscribe(
+        self: &Arc<Self>,
+        name: &Name,
+        interest: Interest,
+        grant: Grant,
+    ) -> Subscription {
         let mut shelf = self.shelf();
         let state = shelf.state(name);
         interest.uris.iter().for_each(|uri| state.follow(uri));
         let uris = interest.uris.clone();
-        let subscription = state.hub.subscribe(interest);
+        let subscription = state.hub.subscribe_with(interest, grant);
+        // O arquivo do servidor pode ter sido relido depois de o acesso ser
+        // conferido. Se não estiver em cache, a checagem abaixo o lê.
+        if let Some(Value::Opened(opened)) = state.peek(&Key::Server) {
+            subscription.review(&Requirement::of(opened.loaded.server.as_deref()));
+        }
         let guard = ForgetOnClose {
             uris,
             store: Arc::clone(self),
@@ -310,16 +322,44 @@ impl Store {
         })
     }
 
+    /// Lê o arquivo do servidor, se ele mudou ou saiu do cache, quando há canal
+    /// que depende dele: é a leitura que confere os canais (008 RF-21). Com o
+    /// arquivo em cache, nada é lido.
+    async fn review_channels(self: &Arc<Self>, name: &Name, id: u64) {
+        let is_needed = {
+            let mut shelf = self.shelf();
+            let state = shelf.same_state(name, id);
+            state.is_some_and(|state| state.hub.has_conditional())
+        };
+        if !is_needed {
+            return;
+        }
+        let is_settled = match self.open(name).await {
+            Ok(Some(opened)) => opened.loaded.is_settled(),
+            // A pasta sumiu, e os canais já se encerraram.
+            Ok(None) => true,
+            Err(LoadFailed) => false,
+        };
+        if !is_settled && let Some(state) = self.shelf().same_state(name, id) {
+            // Fora de `poll`, nada mais traria a checagem de volta.
+            state.check_by(Instant::now() + self.refresh_interval);
+        }
+    }
+
     /// Marca o que será relido e avisa os canais.
     async fn apply(self: &Arc<Self>, name: &Name, id: u64, findings: Findings) {
+        if let Some(state) = self.shelf().same_state(name, id) {
+            for (key, id) in &findings.stale {
+                state.mark_same_stale(key, *id);
+            }
+        }
+        // Antes dos avisos: quem perdeu o acesso não os recebe.
+        self.review_channels(name, id).await;
         let rebuild: Vec<_> = {
             let mut shelf = self.shelf();
             let Some(state) = shelf.same_state(name, id) else {
                 return;
             };
-            for (key, id) in &findings.stale {
-                state.mark_same_stale(key, *id);
-            }
             for (uri, stamp) in findings.followed {
                 let Some(followed) = state.followed.get_mut(&uri) else {
                     continue;

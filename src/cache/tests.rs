@@ -19,6 +19,7 @@ use super::{
 };
 use crate::content::{
     changes::{Change, Interest, Subscription},
+    grant::Grant,
     model::{List, Listed, SKILL_FILE},
     site::testing::{TestFolder, config},
     source::{
@@ -900,6 +901,161 @@ async fn removed_server_closes_its_channels() {
     assert_eq!(error, Some(OpenError::NotFound));
     drop((active, channel));
     assert_eq!((rig.bytes(), rig.source.0.shelf().servers.len()), (0, 0));
+}
+
+// --- Fim do acesso (008 RF-21) -----------------------------------------------
+
+const OLD: &str = "token: {value: old}";
+const NEW: &str = "token: {value: new}";
+
+/// Canal aberto com `token`, sem token global.
+fn channel(handle: &Handle, token: &str) -> Subscription {
+    handle.subscribe_with(Interest::lists(), Grant::new(Some(token.as_bytes()), false))
+}
+
+/// O canal se encerrou agora?
+async fn is_over(channel: &mut Subscription) -> bool {
+    timeout(Duration::from_millis(1), channel.next()).await == Ok(None)
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_ends_one_interval_after_its_token_changes() {
+    let rig = Rig::new(&[("server.yaml", OLD), ("prompts/ask.md", "Ask")]);
+    let handle = rig.open().await;
+    let _active = handle.enter();
+    let mut old = channel(&handle, "old");
+    let mut kept = handle.subscribe(Interest::lists());
+    pass(INTERVAL).await;
+    let before = rig.operations();
+    pass(10 * INTERVAL).await;
+    // Só as checagens: com o arquivo igual, conferir o canal não lê nada.
+    assert_eq!(rig.operations(), before + 10);
+
+    // Uma mudança sem relação com o acesso não encerra nada.
+    rig.write("server.yaml", format!("{OLD}\nname: other"));
+    assert_eq!(old.next().await, Some(Change::Tools));
+    assert_eq!(kept.next().await, Some(Change::Tools));
+
+    rig.write("server.yaml", NEW);
+    rig.write("prompts/new.md", "x");
+    assert!(!is_over(&mut old).await);
+    pass(INTERVAL).await;
+    // Sem os avisos da mesma checagem.
+    assert!(is_over(&mut old).await);
+    assert!(!is_over(&mut kept).await);
+}
+
+/// Trocado entre a conferência do acesso e a abertura do canal.
+#[tokio::test(start_paused = true)]
+async fn channel_opened_with_a_token_already_changed_ends_at_once() {
+    for mode in ["poll", "off"] {
+        let variables = [SINGLE, ("WLM_REFRESH_MODE", mode)];
+        let rig = Rig::with(&[("server.yaml", OLD)], &variables);
+        let stale = rig.open().await;
+        rig.write("server.yaml", NEW);
+        // Relido por outra requisição.
+        rig.source.0.mark_stale("", &Key::Server);
+        let fresh = rig.open().await;
+        assert!(is_over(&mut channel(&stale, "old")).await, "{mode}");
+        assert!(!is_over(&mut channel(&fresh, "new")).await);
+
+        // Fora do cache, a checagem que o canal provoca o lê.
+        let mut late = channel(&stale, "old");
+        drop(rig.source.0.shelf().remove("", &Key::Server));
+        assert_eq!(late.next().await, None, "{mode}");
+    }
+}
+
+/// O teto do cache pode expulsar o arquivo do servidor, e a troca do token não
+/// pode passar despercebida por isso.
+#[tokio::test(start_paused = true)]
+async fn evicted_server_file_still_ends_the_channel() {
+    let rig = Rig::new(&[("server.yaml", OLD)]);
+    let handle = rig.open().await;
+    let _active = handle.enter();
+    let mut old = channel(&handle, "old");
+    assert!(is_quiet(&mut old).await);
+    drop(rig.source.0.shelf().remove("", &Key::Server));
+    rig.write("server.yaml", NEW);
+    pass(INTERVAL).await;
+    assert!(is_over(&mut old).await);
+}
+
+/// O canal não faz um servidor ocioso ler o disco: a troca é percebida na
+/// requisição seguinte, mesmo que ela seja recusada.
+#[tokio::test(start_paused = true)]
+async fn idle_server_ends_the_channel_only_when_it_resumes() {
+    for mode in ["poll", "off"] {
+        let variables = [SINGLE, ("WLM_REFRESH_MODE", mode)];
+        let rig = Rig::with(&[("server.yaml", OLD)], &variables);
+        let handle = rig.open().await;
+        drop(handle.enter());
+        let mut old = channel(&handle, "old");
+        let mut new = channel(&handle, "new");
+        assert!(is_over(&mut new).await);
+        let mut same = channel(&handle, "old");
+        pass(IDLE).await;
+        assert_eq!(rig.bytes(), 0);
+        let before = rig.operations();
+        rig.write("server.yaml", NEW);
+        pass(10 * IDLE).await;
+        assert_eq!(rig.operations(), before, "{mode}");
+        assert!(!is_over(&mut old).await);
+
+        rig.open().await;
+        assert!(is_over(&mut old).await && is_over(&mut same).await);
+    }
+}
+
+/// 005 RF-16 e RF-17: a versão anterior vale enquanto estiver em cache. Depois,
+/// ninguém sabe o que o servidor exige.
+#[tokio::test(start_paused = true)]
+async fn broken_server_file_ends_the_channel_only_without_a_previous_version() {
+    let rig = Rig::new(&[("server.yaml", OLD)]);
+    let handle = rig.open().await;
+    let active = handle.enter();
+    let mut old = channel(&handle, "old");
+    let mut global = handle.subscribe(Interest::lists());
+    rig.write("server.yaml", "token: [");
+    for _ in 0..5 {
+        pass(INTERVAL).await;
+        assert!(!is_over(&mut old).await);
+    }
+    let log = rig.folder.log();
+    let errors = log.iter().filter(|it| it.starts_with("content_invalid"));
+    assert_eq!(errors.count(), 1, "{log:?}");
+
+    drop(active);
+    pass(IDLE).await;
+    assert!(!is_over(&mut old).await);
+    let error = rig.source.open(None).await.err();
+    assert_eq!(error, Some(OpenError::Unavailable));
+    assert!(is_over(&mut old).await);
+    assert!(!is_over(&mut global).await);
+}
+
+/// 005 RF-17: a falta do arquivo leva 5 s para se confirmar. Com um token
+/// global, o servidor não abre, mas o token dele deixa de valer.
+#[tokio::test(start_paused = true)]
+async fn removed_server_file_ends_the_channel_when_it_is_confirmed() {
+    for mode in ["poll", "off"] {
+        let variables = [SINGLE, ("WLM_REFRESH_MODE", mode), ("WLM_TOKEN", "global")];
+        let rig = Rig::with(&[("server.yaml", OLD)], &variables);
+        let handle = rig.open().await;
+        let _active = handle.enter();
+        let grant = Grant::new(Some(b"old"), true);
+        let mut old = handle.subscribe_with(Interest::lists(), grant);
+        assert!(is_quiet(&mut old).await);
+        rig.remove("server.yaml");
+        // Em `off`, nada é conferido até outra requisição.
+        rig.source.0.mark_stale("", &Key::Server);
+        rig.open().await;
+        assert!(!is_over(&mut old).await, "{mode}");
+        pass(3 * INTERVAL).await;
+        assert_eq!(is_over(&mut old).await, mode == "poll", "{mode}");
+        rig.open().await;
+        assert!(is_over(&mut old).await, "{mode}");
+    }
 }
 
 // --- Ociosidade --------------------------------------------------------------

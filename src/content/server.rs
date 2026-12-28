@@ -155,6 +155,12 @@ impl Loaded {
         self.recheck_at.is_none_or(|at| Instant::now() < at)
     }
 
+    /// O que o disco tem já se confirmou? Se não, uma leitura futura pode mudar o
+    /// resultado sem que o arquivo mude.
+    pub fn is_settled(&self) -> bool {
+        self.recheck_at.is_none()
+    }
+
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
         folder.warn_ignored();
         let item = folder.definition(FILE)?;

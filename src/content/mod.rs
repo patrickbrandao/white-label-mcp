@@ -6,6 +6,7 @@
 //! - [`source`]: a interface que `protocol` e `transport` consomem e `cache`
 //!   implementa. Comece por ela;
 //! - [`changes`]: canal de avisos de mudança;
+//! - [`grant`]: até quando o token de um canal vale;
 //! - [`memory`]: implementação em memória, só para testes e fuzzing;
 //! - [`site`]: a pasta montada: modo, servidores MCP e arquivos de definição;
 //! - [`server`], [`tools`], [`prompts`], [`resources`] e [`skills`]: leitura e
@@ -24,6 +25,7 @@
 pub mod changes;
 pub mod disk;
 pub mod footprint;
+pub mod grant;
 pub mod guard;
 pub mod markdown;
 pub mod memory;

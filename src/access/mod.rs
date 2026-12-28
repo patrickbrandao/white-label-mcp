@@ -12,6 +12,9 @@
 //! 4. [`Access::admit`], com o que `ContentSource::open` devolveu. É o que dá o
 //!    servidor MCP para uso.
 //!
+//! Quem abre um canal também leva o resultado de [`Access::grant`]: a requisição
+//! termina ali, mas o canal só dura enquanto o token valer.
+//!
 //! O limite de tools por cliente é de [`ToolSlots`], que o executor de tools
 //! consulta em cada chamada. O do espaço das assinaturas é de [`Budget`], que o
 //! transporte consulta ao abrir cada uma.
@@ -38,13 +41,17 @@ use ipnet::IpNet;
 
 use crate::{
     config::{Config, Token},
-    content::source::{OpenError, ServerHandle},
+    content::{
+        grant::Grant,
+        source::{OpenError, ServerHandle},
+    },
     observability::log::{self, Throttle},
 };
 
 pub use budget::{Budget, Share};
 pub use client_ip::{ClientIp, IpSource};
 pub use origin::Cors;
+pub(crate) use slots::client_of;
 pub use slots::{Busy, Permit, SlotStats, ToolSlots};
 
 /// Intervalo mínimo entre avisos de proxy que não informa o cliente.
@@ -108,6 +115,12 @@ impl Access {
             Err(Denied::Unauthorized)
         }
     }
+
+    /// Até quando vale o acesso de uma requisição já aceita por [`Self::admit`],
+    /// para o canal que ela abre (008 RF-21).
+    pub fn grant(&self, headers: &HeaderMap) -> Grant {
+        token::grant(self.token.as_ref(), headers)
+    }
 }
 
 /// Por que uma requisição foi recusada. Vira resposta sem corpo, que o
@@ -160,6 +173,7 @@ impl IntoResponse for Denied {
 mod tests {
     use super::*;
     use crate::content::{
+        grant::Requirement,
         memory::{MemoryServer, MemorySource},
         source::ContentSource,
     };
@@ -211,6 +225,27 @@ mod tests {
             for (headers, expected) in headers.into_iter().zip(expected) {
                 let status = status(&access, server, headers).await;
                 assert_eq!(status, expected, "{global:?} {server:?} {headers:?}");
+            }
+        }
+    }
+
+    /// 008 RF-21: um canal continua exatamente enquanto a requisição que o abriu
+    /// seria aceita.
+    #[tokio::test]
+    async fn grant_follows_what_would_be_admitted() {
+        let headers = [None, Some("wrong"), Some("global"), Some("a"), Some("b")];
+        let headers = headers.map(|it| it.map_or_else(HeaderMap::new, bearer));
+        for variables in [&[][..], &[("WLM_TOKEN", "global")]] {
+            let access = access(variables);
+            for headers in &headers {
+                let grant = access.grant(headers);
+                for server in [None, Some("a"), Some("b"), Some("global")] {
+                    let token = server.map(|text| Token::new(text).unwrap());
+                    let requirement = Requirement::from_token(token.as_ref());
+                    let is_admitted = status(&access, server, headers).await == 200;
+                    let context = format!("{variables:?} {headers:?} {server:?}");
+                    assert_eq!(grant.allows(&requirement), is_admitted, "{context}");
+                }
             }
         }
     }
