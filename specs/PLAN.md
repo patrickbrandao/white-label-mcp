@@ -51,7 +51,7 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - `protocolo` e `conteudo`: ajustes que o teste de carga indicar.
 - **Critério de saída:**
   - [ ] Critérios de aceite do MVP em 000 atendidos.
-  - [ ] Valores de 0013 marcados "antes da versão 0.1.0" revistos.
+  - [x] Valores de 0013 marcados "antes da versão 0.1.0" revistos.
   - [ ] Imagens publicadas nos dois registros, com digests iguais.
 
 ## Fase 5 — Versão 1.0.0

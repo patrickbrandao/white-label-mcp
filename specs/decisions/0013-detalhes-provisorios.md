@@ -34,6 +34,12 @@ A entrevista não cobriu todos os detalhes de que as specs precisam. Os valores 
 | Memória no compose | 256 MB | Reserva para processos das tools | Uso real |
 | Corpo da requisição | 1 MiB | Conter a RAM | Um caso real precisar de mais |
 
+## Revisões
+
+### 2026-12-27, antes da versão 0.1.0
+- **Prefixo `WLM_`:** mantido. Todas as variáveis próprias o usam, inclusive as que só o compose lê, e nenhuma colisão apareceu na implementação nem nos guias. `TRUSTED_PROXIES` segue sem prefixo.
+- **Porta 8080, pasta `/data` e UID 10001:** mantidos. Funcionaram nas duas variantes e plataformas, com raiz somente leitura e sem privilégios, e no roteiro do README. A porta publicada muda por `WLM_PORT`.
+
 ## Alternativas consideradas
 Voltar à entrevista para cada item. Todos têm um padrão razoável e reversível antes da primeira versão pública.
 
