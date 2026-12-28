@@ -25,4 +25,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Proteção dos tokens contra leitura pelas tools.
 - Tetos no compose para `/tmp`, `/run`, `/dev/shm` e IPC System V, para uma tool não esgotar a memória.
 - README com roteiro até a primeira tool e guias de uso em `docs/`.
+- Publicação automática no GHCR por tag de versão, com cópia conferida para o Docker Hub.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.
