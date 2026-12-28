@@ -58,6 +58,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 - RF-22: há um alvo de fuzzing para cada entrada que vem de fora ou define o que será executado: mensagens JSON-RPC, definições em YAML e JSON, cabeçalhos de IP e montagem do comando. Cada um verifica propriedades, como não falhar, não passar dos limites e nunca trocar o programa executado, e não só a ausência de `panic`. Toda falha encontrada vira teste de regressão.
 - RF-23: antes de cada versão principal, cada alvo roda 10 minutos sem falha.
 - RF-24: o teste de resistência mantém carga por 1 hora com os três tipos de cliente, chamadas de tools, arquivos que mudam e sessões que nascem e morrem. Reprova com qualquer erro ou se a RAM em uso crescer mais de 10% depois do aquecimento. Roda sozinho na máquina, antes de cada versão principal, com um modo curto para conferir o próprio teste: `tests/load/run.sh --endurance [duração]`. O aquecimento termina por uma regra fixa, definida no próprio teste, e o crescimento compara a mediana do último quarto da medição com a do primeiro.
+- RF-25: `--pressure` repete a verificação de saúde a cada segundo, junto com uma rajada de tools, com os mesmos limites e metas. Roda por 5 minutos antes da medição de 1 hora, porque a verificação normal, a cada 30 s, quase nunca acusa falta de memória em uma medição curta.
 
 ## CI
 - GitHub Actions. A verificação completa roda a cada push no `main` e em cada tag de versão; a publicação depende dela.

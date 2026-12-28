@@ -27,6 +27,7 @@ Primeira versão estável. Variáveis, rotas, formato da pasta, eventos do log e
 - `TRUSTED_PROXIES` recusa faixas IPv4 escritas em IPv6 com prefixo menor que 96, que cobririam endereços demais.
 
 ### Corrigido
+- Com 32 MB e 200 clientes, o servidor podia ser encerrado por falta de memória quando coincidia com a verificação de saúde do Docker. A RAM dos blocos grandes agora volta ao sistema assim que é liberada, cerca de 5 MB a menos em uso. O preço é cerca de 10% da vazão máxima.
 - Depois de um aviso de mudança, a leitura nunca traz a versão antiga. Antes, isso ocorria em cerca de 3% das vezes sob carga.
 - Uma mudança feita logo após abrir um canal de eventos não se perde mais.
 - Uma sessão com chamada em andamento é a última do cliente a ser encerrada quando falta espaço.

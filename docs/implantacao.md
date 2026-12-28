@@ -60,6 +60,8 @@ O **Podman sem root** pode recusar os três `--sysctl`. Nesse caso, retire-os, s
 
 O servidor sozinho cabe em **32 MB**. As tools precisam de mais: cada processo ocupa a própria memória. Só para iniciar, um Python leva cerca de 7 MB e um Node, 50 MB. Calcule `WLM_MEMORY` pela tool mais pesada vezes as chamadas simultâneas esperadas, e reduza `WLM_TOOL_MAX_TOTAL` se não houver memória para 100. Quando falta memória, o Linux encerra primeiro as tools, e o servidor continua.
 
+O Docker inicia a verificação de saúde e cada `docker exec` dentro do container, e isso ocupa até 9 MB por alguns milissegundos. Os 32 MB já contam com uma verificação por vez: com esse limite, não use `docker exec`, porque esses processos não são encerrados antes do servidor.
+
 Ao aumentar `WLM_TMP_SIZE` ou `WLM_RUN_SIZE`, aumente `WLM_MEMORY` também.
 
 ## Variáveis do container

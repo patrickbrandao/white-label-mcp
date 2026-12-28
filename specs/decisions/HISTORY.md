@@ -19,5 +19,6 @@
 | [0015](0015-alinhamento-com-as-fontes-mcp.md) | Ajustes de protocolo e skills após comparar as specs com as fontes MCP | aceita |
 | [0016](0016-protecao-das-conexoes.md) | Limites por conexão, teto de conexões e loopback IPv6 confiável | aceita |
 | [0017](0017-raiz-ambigua.md) | `server.yaml` na raiz com subpastas de servidor impede a partida em `auto` | aceita |
+| [0018](0018-alocador-proprio.md) | Blocos grandes de memória com páginas próprias, no Linux | aceita |
 
 Consulte este índice antes de propor mudança de stack, arquitetura ou processo. Uma decisão aceita só é reaberta diante de um fato novo: cria-se outra ADR a partir de [TEMPLATE.md](TEMPLATE.md), e a anterior é marcada como substituída.

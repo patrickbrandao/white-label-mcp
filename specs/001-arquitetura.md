@@ -18,6 +18,7 @@ Um único processo, sem estado persistente, que lê uma pasta e fala MCP por HTT
 | `src/cache` | Cache em RAM, atualização e liberação | Conteúdo em memória |
 | `src/tools` | Execução de processos | Processos em andamento |
 | `src/observability` | Logs, métricas e `/healthz` | Métricas |
+| `src/memory.rs` | Alocador do processo: no Linux, blocos de duas páginas ou mais voltam ao sistema ao serem liberados ([0018](decisions/0018-alocador-proprio.md)) | Nenhum |
 
 `protocol` não conhece HTTP nem arquivos. `content` não conhece o protocolo. `main` liga os módulos.
 
