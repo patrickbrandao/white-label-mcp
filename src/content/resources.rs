@@ -219,10 +219,12 @@ fn paths(folder: &Folder) -> Result<Paths, DiskError> {
                 journal.invalid(&format!("{NAME}/{path}"), None, reason);
                 paths.broken.insert(path.to_owned());
             },
-        )?;
-        if !is_whole {
+        );
+        // A própria pasta também pode ter sumido, depois de aberta.
+        if matches!(is_whole, Ok(false) | Err(DiskError::Missing)) {
             folder.lose();
         }
+        is_whole?;
         folder.listed(NAME, &dir);
         Ok(())
     });

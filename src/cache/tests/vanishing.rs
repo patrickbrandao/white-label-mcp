@@ -4,7 +4,10 @@
 use std::{path::PathBuf, time::Instant};
 
 use super::*;
-use crate::content::disk::testing::{Step, before};
+use crate::content::{
+    disk::testing::{Step, before},
+    site::testing::write,
+};
 
 const REVIEW: &str = "---\nname: review\ndescription: Reviews\n---\nbody";
 const OTHER: &str = "---\nname: other\ndescription: Other\n---\nbody";
@@ -60,6 +63,16 @@ impl Rig {
         let path = self.path(path);
         before(Step::Rescan, self.folder.path(), move || {
             std::fs::write(path, text).unwrap();
+        });
+    }
+
+    /// [`Self::vanish_folder`], e a pasta volta com `file` antes da varredura
+    /// seguinte.
+    fn swap_folder(&self, path: &str, file: &'static str, text: &'static str) {
+        self.vanish_folder(path);
+        let folder = self.folder.path().to_owned();
+        before(Step::Rescan, self.folder.path(), move || {
+            write(&folder, file, text);
         });
     }
 
@@ -201,6 +214,27 @@ async fn yaml_takes_the_place_of_a_removed_json() {
     rig.vanish("tools/a.json");
     let tool = active.tool("a").await.unwrap();
     assert!(!format!("{tool:?}").contains("\"j\""));
+}
+
+/// O JSON some por um instante, depois de listado: o YAML que ele esconde não é
+/// publicado no lugar.
+#[tokio::test(start_paused = true)]
+async fn json_being_replaced_does_not_reveal_the_yaml_it_hides() {
+    let rig = rig(&[("tools/a.json", r#"{"command": ["echo"]}"#)]);
+    let active = rig.enter().await;
+    let (folder, path) = (rig.path("tools"), rig.path("tools/a.json"));
+    let file = path.clone();
+    // A pasta é aberta para ser listada e, depois, para achar cada item.
+    before(Step::Open, &folder, || {});
+    before(Step::Open, &folder, move || {
+        std::fs::remove_file(file).unwrap();
+    });
+    before(Step::Rescan, rig.folder.path(), move || {
+        std::fs::write(path, r#"{"command": ["echo"], "description": "new"}"#).unwrap();
+    });
+    let tool = active.tool("a").await.unwrap();
+    assert!(format!("{tool:?}").contains("new"));
+    rig.assert_no_failure();
 }
 
 // --- Resources ---------------------------------------------------------------
@@ -363,6 +397,70 @@ async fn skill_files_that_vanish_do_not_take_the_skill_with_them() {
     active.skills().await.unwrap();
     rig.vanish_folder("skills/review/refs");
     assert_eq!(paths(&active).await, [SKILL_FILE, "x.md"]);
+    rig.assert_no_failure();
+}
+
+/// O `SKILL.md` some entre ser achado e a pasta da skill ser listada, ou volta
+/// nesse meio tempo.
+#[tokio::test(start_paused = true)]
+async fn main_file_seen_in_only_one_step_is_looked_for_again() {
+    for returns in [false, true] {
+        let rig = rig(&[]);
+        let active = rig.enter().await;
+        let path = rig.path("skills/review/SKILL.md");
+        let (file, again) = (path.clone(), path.clone());
+        let folder = rig.path("skills/review");
+        if returns {
+            std::fs::remove_file(&path).unwrap();
+            before(Step::List, &folder, move || {
+                std::fs::write(file, REVIEW).unwrap();
+            });
+        } else {
+            before(Step::List, &folder, move || {
+                std::fs::remove_file(file).unwrap();
+            });
+            before(Step::Rescan, rig.folder.path(), move || {
+                std::fs::write(again, REVIEW).unwrap();
+            });
+        }
+        let skills = active.skills().await.unwrap();
+        assert_eq!(keys(&skills), ["other", "review"], "{returns}");
+        assert!(rig.folder.log().iter().all(|it| !it.contains("SKILL.md")));
+    }
+}
+
+/// O mesmo quando os digests são calculados, com o cabeçalho já em cache.
+#[tokio::test(start_paused = true)]
+async fn skill_being_replaced_after_it_is_listed_has_digests() {
+    let rig = rig(&[]);
+    let active = rig.enter().await;
+    active.skills().await.unwrap();
+    let path = rig.path("skills/review/SKILL.md");
+    let (away, back) = (rig.path("away"), path.clone());
+    std::fs::rename(&path, &away).unwrap();
+    before(Step::Rescan, rig.folder.path(), move || {
+        std::fs::rename(away, back).unwrap();
+    });
+    let skill = active.skill("review").await.unwrap();
+    assert_eq!(skill.files.len(), 3);
+}
+
+/// Uma pasta de itens que some depois de aberta pode estar em troca, e não vale
+/// como vazia.
+#[tokio::test(start_paused = true)]
+async fn item_folders_being_replaced_are_read() {
+    let rig = rig(&[]);
+    let active = rig.enter().await;
+    rig.swap_folder("prompts", "prompts/new.md", "N");
+    let prompts = keys(&*active.prompts().await.unwrap()) == ["new"];
+    rig.swap_folder("skills", "skills/review/SKILL.md", REVIEW);
+    let skills = keys(&*active.skills().await.unwrap()) == ["review"];
+    rig.swap_folder("resources", "resources/new.md", "N");
+    let new = "wlm://resources/new.md".to_owned();
+    let resources = uris(&active).await.contains(&new);
+    rig.swap_folder("tools", "tools/new.yaml", "command: [echo]");
+    let tools = active.tool("new").await.is_ok();
+    assert_eq!([prompts, skills, resources, tools], [true; 4]);
     rig.assert_no_failure();
 }
 

@@ -75,7 +75,7 @@ fn map(size: usize) -> *mut u8 {
     pages.map_or(null_mut(), |it| it.cast())
 }
 
-/// Blocos de [`MIN`] bytes sem uso. Todos têm zeros e não ocupam RAM.
+/// Blocos de [`MIN`] bytes sem uso. Não ocupam RAM.
 struct Spares<const COUNT: usize>([AtomicPtr<u8>; COUNT]);
 
 impl<const COUNT: usize> Spares<COUNT> {
@@ -114,7 +114,19 @@ impl<const COUNT: usize> Spares<COUNT> {
     }
 }
 
-/// Um bloco com páginas próprias, com zeros.
+/// Devolve a RAM de um trecho cujas páginas não puderam ser desfeitas. Os
+/// endereços continuam ocupados, sem outro custo.
+///
+/// # Safety
+/// O trecho começa em uma página e é de um bloco com páginas próprias, e quem
+/// chama não o usa mais.
+unsafe fn discard(start: *mut u8, size: usize) {
+    // SAFETY: ninguém usa o conteúdo, e um uso novo encontraria zeros. Não divide a
+    // região, e por isso não esbarra no limite delas.
+    let _ = unsafe { madvise(start.cast(), size, Advice::LinuxDontNeed) };
+}
+
+/// Um bloco com páginas próprias, sem garantia do conteúdo.
 fn obtain(size: usize) -> *mut u8 {
     let spare = if size == MIN { SPARES.take() } else { None };
     spare.unwrap_or_else(|| map(size))
@@ -135,7 +147,8 @@ unsafe impl GlobalAlloc for Pages {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_mapped(layout) {
-            return obtain(layout.size());
+            // Nunca um guardado: os zeros não dependem de `madvise` ter funcionado.
+            return map(layout.size());
         }
         // SAFETY: as mesmas exigências, garantidas por quem chama.
         unsafe { System.alloc_zeroed(layout) }
@@ -143,14 +156,17 @@ unsafe impl GlobalAlloc for Pages {
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         if is_mapped(layout) {
-            // Só falharia por falta de memória do sistema, ao dividir uma região;
-            // o bloco ficaria ocupado, sem outro efeito.
             // SAFETY: o bloco tem páginas próprias e este tamanho, e quem chama não
             // o usa mais. Se `keep` devolve `false`, ele não foi guardado.
-            let _ = unsafe {
-                (layout.size() == MIN && SPARES.keep(block))
-                    || munmap(block.cast(), layout.size()).is_ok()
-            };
+            unsafe {
+                let is_gone = (layout.size() == MIN && SPARES.keep(block))
+                    || munmap(block.cast(), layout.size()).is_ok();
+                // Desfazer o meio de uma região a divide, e o sistema limita
+                // quantas há (`vm.max_map_count`).
+                if !is_gone {
+                    discard(block, layout.size());
+                }
+            }
             return;
         }
         // SAFETY: as mesmas exigências, garantidas por quem chama.
@@ -167,7 +183,21 @@ unsafe impl GlobalAlloc for Pages {
                 // SAFETY: o bloco tem páginas próprias e o tamanho antigo. Em uma
                 // falha, continua como estava.
                 let moved = unsafe { mremap(block.cast(), old.size(), size, MremapFlags::MAYMOVE) };
-                moved.map_or(null_mut(), |it| it.cast())
+                match moved {
+                    Ok(moved) => moved.cast(),
+                    // Diminuir também divide a região. O bloco já serve: uma falha
+                    // aqui encerraria o processo.
+                    Err(_) if size <= old.size() => {
+                        let end = size.next_multiple_of(page_size());
+                        if end < old.size() {
+                            // SAFETY: o trecho é do bloco, depois da última página
+                            // que o tamanho novo usa.
+                            unsafe { discard(block.add(end), old.size() - end) };
+                        }
+                        block
+                    }
+                    Err(_) => null_mut(),
+                }
             }
             _ => {
                 // SAFETY: `new` é válido, e o bloco novo não se sobrepõe ao
@@ -188,7 +218,7 @@ unsafe impl GlobalAlloc for Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, hint::black_box};
+    use std::{fs, hint::black_box, sync::atomic::Ordering::AcqRel};
 
     /// RAM do processo sem os arquivos, em bytes.
     fn in_use() -> usize {
@@ -247,6 +277,79 @@ mod tests {
         }
     }
 
+    /// Nem que um guardado não tenha zeros, por falha do sistema.
+    #[test]
+    fn zeroed_blocks_are_always_new() {
+        for place in &SPARES.0 {
+            let block = map(MIN);
+            // SAFETY: cada bloco tem `MIN` bytes, e o que sai da lista é só deste
+            // teste.
+            unsafe {
+                block.write_bytes(7, MIN);
+                let old = place.swap(block, AcqRel);
+                if !old.is_null() {
+                    munmap(old.cast(), MIN).unwrap();
+                }
+            }
+        }
+        let blocks = [(); 64].map(|()| vec![0_u8; MIN]);
+        assert!(blocks.iter().flatten().all(|it| *it == 0));
+    }
+
+    /// Desfazer o meio de uma região a divide em duas, e o sistema limita quantas
+    /// há (`vm.max_map_count`). Ocupa só endereços e cerca de 50 MB de RAM.
+    #[test]
+    #[ignore = "esgota os mapeamentos do processo: só sozinho, em container com limites"]
+    fn memory_leaves_even_at_the_limit_of_mappings() {
+        const COUNT: usize = 2_000;
+        let page = page_size();
+        let size = 3 * page;
+        let layout = Layout::from_size_align(size, 1).unwrap();
+        let limit = fs::read_to_string("/proc/sys/vm/max_map_count").unwrap();
+        let limit: usize = limit.trim().parse().unwrap();
+        assert!(limit <= 1 << 20, "{limit}: o teste demoraria demais");
+        // Páginas para atingir o limite e, depois delas, os blocos.
+        let pages = 2 * limit * page;
+        let total = pages + (2 * COUNT + 3) * size;
+        let region = map(total);
+        assert!(!region.is_null());
+        // SAFETY: tudo fica dentro de `region`, que é só deste teste. Cada bloco
+        // tem páginas próprias e é liberado uma vez.
+        unsafe {
+            // Como no servidor: com páginas de 2 MB, os vizinhos também a ocupariam.
+            madvise(region.cast(), total, Advice::LinuxNoHugepage).unwrap();
+            let unmap = |index: usize| munmap(region.add(index * page).cast(), page);
+            let is_full = (1..2 * limit).step_by(2).any(|it| unmap(it).is_err());
+            assert!(is_full, "o limite não foi atingido");
+            // Folga para o resto do processo: páginas já isoladas saem inteiras.
+            for index in (0..100).step_by(2) {
+                unmap(index).unwrap();
+            }
+            let block = |index: usize| region.add(pages + index * size);
+            let before = in_use();
+            let used = (0..COUNT).map(|it| block(2 * it + 1));
+            for block in used.clone() {
+                block.write_bytes(1, size);
+            }
+            let full = in_use() - before;
+            assert!(full > COUNT * size / 2, "{full} bytes");
+            for block in used {
+                Pages.dealloc(block, layout);
+            }
+            let left = in_use().saturating_sub(before);
+            assert!(left < full / 4, "{left} de {full} bytes");
+
+            // Diminuir também divide a região.
+            let shrunk = block(2 * COUNT + 1);
+            shrunk.write_bytes(1, size);
+            assert_eq!(Pages.realloc(shrunk, layout, 2 * page), shrunk);
+            let bytes = std::slice::from_raw_parts(shrunk, size);
+            assert!(bytes[..2 * page].iter().all(|it| *it == 1));
+            assert!(bytes[2 * page..].iter().all(|it| *it == 0));
+            munmap(region.cast(), total).unwrap();
+        }
+    }
+
     /// Um bloco guardado nunca é entregue a dois donos.
     #[test]
     fn threads_never_share_a_block() {
@@ -255,10 +358,18 @@ mod tests {
                 scope.spawn(move || {
                     for round in 0..5_000_usize {
                         let mark = 1 + thread * 60 + (round % 60) as u8;
-                        let mut blocks = [(); 3].map(|()| vec![0_u8; MIN]);
+                        // Só os que não pedem zeros vêm dos guardados.
+                        let mut blocks = [true, false, false].map(|is_zeroed| {
+                            if is_zeroed {
+                                let block = vec![0_u8; MIN];
+                                assert!(block.iter().all(|it| *it == 0));
+                                return block;
+                            }
+                            Vec::with_capacity(MIN)
+                        });
                         for block in &mut blocks {
-                            assert!(block.iter().all(|it| *it == 0));
-                            block.fill(mark);
+                            block.clear();
+                            block.resize(MIN, mark);
                         }
                         black_box(&mut blocks);
                         let mut bytes = blocks.iter().flatten();

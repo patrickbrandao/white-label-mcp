@@ -101,15 +101,24 @@ fn files(folder: &Folder, dir: &Dir, name: &str) -> Result<Vec<(String, Stamp)>,
             files.push((path.to_owned(), file.stamp));
         },
         &mut |path, reason| journal.invalid(&format!("{label}/{path}"), None, reason),
-    )?;
-    if !is_whole {
+    );
+    // A própria pasta também pode ter sumido, depois de aberta.
+    if matches!(is_whole, Ok(false) | Err(DiskError::Missing)) {
         folder.lose();
     }
+    is_whole?;
     if files.iter().map(|(_, stamp)| stamp.size).sum::<u64>() > BYTES_MAX {
         return Err(DiskError::Refused("the skill is larger than 16 MiB"));
     }
     files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     Ok(files)
+}
+
+/// O que o volume acha como `SKILL.md` tem outro nome, como `skill.md`? Só ocorre
+/// nos que não diferenciam maiúsculas.
+fn has_other_name(dir: &Dir) -> bool {
+    dir.find_file(SKILL_FILE).is_ok()
+        && matches!(dir.find_exact(SKILL_FILE), Err(DiskError::Missing))
 }
 
 fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
@@ -123,7 +132,7 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
             };
         }
     };
-    for name in folder.file_names(FOLDER)? {
+    for name in folder.names_in(FOLDER, &base)? {
         let label = format!("{FOLDER}/{name}");
         let found = base.find(&name);
         if matches!(found, Err(DiskError::Missing)) {
@@ -148,11 +157,15 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
         };
         let tree = match files(folder, &dir, &name) {
             Ok(files) => {
-                // Em um volume que não diferencia maiúsculas, `skill.md` também é
-                // achado, mas não é o nome publicado.
-                if main.is_ok_and(|it| it.is_some())
-                    && !files.iter().any(|(path, _)| path == SKILL_FILE)
-                {
+                let is_found = main.is_ok_and(|it| it.is_some());
+                let is_listed = files.iter().any(|(path, _)| path == SKILL_FILE);
+                // Sumiu ou voltou entre os dois passos, a não ser que o achado seja
+                // `skill.md`, que não é o nome publicado.
+                if is_found != is_listed {
+                    if is_listed || !has_other_name(&dir) {
+                        folder.lose();
+                        continue;
+                    }
                     main = Ok(None);
                 }
                 Ok(summary(files))
@@ -161,10 +174,7 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
                 Err("the skill has more than 512 files or 512 folders")
             }
             Err(DiskError::Refused(reason)) => Err(reason),
-            Err(DiskError::Missing) => {
-                folder.lose();
-                continue;
-            }
+            Err(DiskError::Missing) => continue,
             Err(error) => return Err(folder.failed(&label, error)),
         };
         skills.push((name, Seen { main, tree }));
@@ -398,13 +408,20 @@ fn load_digests_once(
     let found = skill_dir(folder, name).and_then(|dir| Ok((files(folder, &dir, name)?, dir)));
     let (mut seen, dir) = match found {
         Ok(found) => found,
-        Err(DiskError::Missing | DiskError::Refused(_)) => return Ok(DigestsResult::Gone),
+        Err(DiskError::Missing) => {
+            // Ela está na lista: pode estar em troca.
+            folder.lose();
+            return Ok(DigestsResult::Gone);
+        }
+        Err(DiskError::Refused(_)) => return Ok(DigestsResult::Gone),
         Err(error) => return Err(folder.failed(FOLDER, error)),
     };
-    let signature = summary(&seen);
+    // O que sumir até ser lido não faz parte do que foi visto.
+    let mut listed = seen.clone();
     let held = skills.held_stamp(name).is_some();
     if let Err(place) = seen.binary_search_by(|(path, _)| (**path).cmp(SKILL_FILE)) {
         if !held {
+            folder.lose();
             return Ok(DigestsResult::Gone);
         }
         // O do disco não pode ser publicado, mas o do cache está no ar.
@@ -466,6 +483,7 @@ fn load_digests_once(
                         // Sem ele, não há skill para publicar.
                         return Ok(DigestsResult::Outdated);
                     }
+                    listed.retain(|(it, _)| *it != path);
                 }
                 let label = format!("{FOLDER}/{name}/{path}");
                 if folder.journal().disk(&label, None, &error) {
@@ -482,7 +500,7 @@ fn load_digests_once(
         }),
         retry_at: None,
         stamps: stamps.into(),
-        signature,
+        signature: summary(listed),
     }))
 }
 
@@ -552,8 +570,13 @@ impl Digests {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
-    use crate::content::site::testing::TestFolder;
+    use crate::content::{
+        disk::testing::{Step, before},
+        site::testing::TestFolder,
+    };
 
     const MAIN: &str = "skills/review/SKILL.md";
     /// `SKILL.md` que os testes dizem estar em cache.
@@ -634,10 +657,16 @@ mod tests {
     fn main_file_must_have_the_exact_name() {
         let text = "---\nname: review\ndescription: Reviews\n---\n";
         let folder = TestFolder::new(&[("skills/review/skill.md", text)]);
+        let is_rescanned = Arc::new(AtomicBool::new(false));
+        let mark = Arc::clone(&is_rescanned);
+        before(Step::Rescan, folder.path(), move || {
+            mark.store(true, Ordering::Relaxed);
+        });
         let skills = load(&folder.open(), None, |_, _| None).unwrap();
         assert!(skills.list.items().is_empty());
         let log = folder.log().join("\n");
         assert!(log.contains("the folder has no SKILL.md"), "{log}");
+        assert!(!is_rescanned.load(Ordering::Relaxed), "nada sumiu");
     }
 
     #[test]
@@ -710,6 +739,36 @@ mod tests {
             first.stamp("references/a.md")
         );
         assert_eq!(second.stamp("none"), None);
+    }
+
+    /// Um arquivo que some nas três varreduras e volta como era, dentro da pasta que
+    /// o contém, tem o mesmo instante de mudança.
+    #[test]
+    fn file_that_comes_back_unchanged_is_not_left_out() {
+        let folder = TestFolder::new(&[(MAIN, &main("x")), ("skills/review/refs/a.md", "a")]);
+        let skills = load_all(&folder, None);
+        let refs = folder.path().join("skills/review/refs");
+        let away = folder.path().join("away");
+        for scan in 0..3 {
+            // A pasta é aberta para ser listada e, depois, para achar o arquivo.
+            before(Step::Open, &refs, || {});
+            let (from, to) = (refs.clone(), away.clone());
+            before(Step::Open, &refs, move || {
+                std::fs::rename(from, to).unwrap()
+            });
+            if scan < 2 {
+                let (from, to) = (away.clone(), refs.clone());
+                let back = move || std::fs::rename(from, to).unwrap();
+                before(Step::Rescan, folder.path(), back);
+            }
+        }
+        let first = digests(&folder, &skills, None);
+        assert_eq!(paths(&first), [SKILL_FILE]);
+        assert!(first.is_current(&folder.open()).unwrap());
+        std::fs::rename(away, refs).unwrap();
+        assert!(!first.is_current(&folder.open()).unwrap());
+        let second = digests(&folder, &skills, Some(&first));
+        assert_eq!(paths(&second), [SKILL_FILE, "refs/a.md"]);
     }
 
     /// 003 RF-04: uma skill não publica arquivos de outra, mas pode ter os seus

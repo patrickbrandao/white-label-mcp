@@ -337,6 +337,8 @@ pub struct FoundFile {
     /// De onde ele foi procurado, se houve links no caminho: o destino pode ter
     /// mudado de lugar.
     origin: Option<(Dir, PathBuf)>,
+    /// Ver [`Self::only`].
+    expected: Option<Stamp>,
 }
 
 /// Conteúdo lido de um arquivo.
@@ -585,6 +587,7 @@ impl Dir {
                         parent: current,
                         name,
                         origin: None,
+                        expected: None,
                     }));
                 }
                 _ => return Err(DiskError::Refused("not a regular file")),
@@ -619,8 +622,16 @@ impl Dir {
         }
     }
 
+    /// A pasta foi apagada depois de aberta? Lida assim, ela só parece vazia. No
+    /// Linux, ela não tem mais nenhum nome; o macOS e os volumes do Docker Desktop
+    /// não dizem isso, e resta procurar o caminho.
+    fn is_removed(&self) -> Result<bool, DiskError> {
+        let is_missing = || fs::stat(&self.0.path).is_err_and(|errno| errno == Errno::NOENT);
+        Ok(fs::fstat(&self.0.fd)?.st_nlink == 0 || is_missing())
+    }
+
     /// Nomes dos itens, em ordem, sem os iniciados por ponto (003 RF-03). Falha
-    /// se passarem de `max`, antes de guardar os demais.
+    /// se passarem de `max`, antes de guardar os demais, ou se a pasta foi apagada.
     pub fn names(&self, max: usize) -> Result<Vec<OsString>, DiskError> {
         let mut names = Vec::new();
         for entry in self.entries()? {
@@ -633,6 +644,9 @@ impl Dir {
                 return Err(DiskError::Refused(TOO_MANY));
             }
             names.push(OsStr::from_bytes(name).to_owned());
+        }
+        if names.is_empty() && self.is_removed()? {
+            return Err(DiskError::Missing);
         }
         names.sort_unstable();
         Ok(names)
@@ -707,17 +721,35 @@ impl FoundFile {
         Ok((file, Stamp::of_metadata(self.stamp.place, &metadata)))
     }
 
+    /// O mesmo arquivo, para ler só a versão `expected`: com outra no lugar, antes
+    /// ou depois da leitura, [`Self::read`] devolve [`DiskError::Missing`].
+    pub fn only(mut self, expected: Option<Stamp>) -> Self {
+        self.expected = expected;
+        self
+    }
+
+    fn check_version(&self, stamp: Stamp) -> Result<(), DiskError> {
+        match self.expected {
+            Some(expected) if expected != stamp => Err(DiskError::Missing),
+            _ => Ok(()),
+        }
+    }
+
     /// Lê o arquivo inteiro, se couber em `max` bytes.
     pub fn read(&self, max: u64) -> Result<Content, DiskError> {
         let mut attempt = 1;
         loop {
             let (file, stamp) = self.open()?;
+            self.check_version(stamp)?;
             if stamp.size > max {
                 return Ok(Content::TooLarge(stamp));
             }
+            #[cfg(test)]
+            testing::reach(testing::Step::Read, &self.parent.0.path.join(&self.name));
             let mut bytes = Vec::with_capacity(usize::try_from(stamp.size).unwrap_or_default());
             (&file).take(max + 1).read_to_end(&mut bytes)?;
             let after = Stamp::of_metadata(stamp.place, &file.metadata()?);
+            self.check_version(after)?;
             let stable = after == stamp && bytes.len() as u64 == stamp.size;
             if stable || attempt == TRIES {
                 // Em mudança constante, vale a versão anterior à leitura: a
@@ -747,6 +779,8 @@ pub mod testing {
     pub enum Step {
         /// O item já foi achado, e será aberto.
         Open,
+        /// O arquivo já foi aberto, e será lido.
+        Read,
         /// A pasta já foi aberta, e será lida.
         List,
         /// Algo sumiu, e o servidor MCP desta pasta será varrido de novo.
@@ -971,6 +1005,7 @@ mod tests {
             stamp: Stamp::new(0, 0, (0, 0), (0, 0)),
             is_public: true,
             origin: None,
+            expected: None,
         };
         assert!(is_refused(file.open()));
     }

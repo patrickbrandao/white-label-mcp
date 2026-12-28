@@ -92,8 +92,8 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
     };
     let (declaration, stamp) = match read(folder, item.as_ref()) {
         Ok(Ok(read)) => read,
-        // Sumiu depois de achado, ou falhou, já com o registro no log. A versão
-        // anterior sem arquivo não serve: este pode pedir um token.
+        // Sumiu ou mudou depois de achado, ou falhou, já com o registro no log. A
+        // versão anterior sem arquivo não serve: este pode pedir um token.
         Err(_) => {
             guards.protect(folder.name(), format);
             return Ok(keep_previous(Some(Instant::now() + RECHECK)));
@@ -118,12 +118,14 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
             return Ok(keep_previous(Some(Instant::now() + RECHECK)));
         }
     }
-    if let Some(path) = &token_file {
-        settle_secret(path);
+    let secret_stamp = token_file.as_deref().map(settle_secret);
+    let signature = signature((items_signature(item.as_ref()), secret_stamp));
+    let token = declaration.secret.as_ref().map(|it| resolve(it, folder));
+    if file_signature(item.as_ref(), token_file.as_deref()) != signature {
+        // O segredo mudou depois de conferido: o que foi lido pode ser só o começo.
+        return Ok(keep_previous(Some(Instant::now() + RECHECK)));
     }
-    // Antes de ler o segredo: se ele mudar no meio, a próxima checagem percebe.
-    let signature = file_signature(item.as_ref(), token_file.as_deref());
-    let server = match declaration.secret.as_ref().map(|it| resolve(it, folder)) {
+    let server = match token {
         Some(Err(reason)) => {
             folder.journal().invalid(file, stamp, &reason);
             None
@@ -228,13 +230,17 @@ fn settle(folder: &Folder, mut may_be_back: bool) -> Result<(Option<Item>, bool)
 }
 
 /// O mesmo para o arquivo de um segredo, que também pode estar sendo trocado.
-fn settle_secret(path: &Path) {
+/// Devolve a última versão vista.
+fn settle_secret(path: &Path) -> Option<Stamp> {
+    let mut stamp = Stamp::of_path(path);
     for _ in 0..2 * SETTLE_LOOKS {
-        if Stamp::of_path(path).is_some_and(|it| !it.is_newer_than(SETTLE)) {
+        if stamp.is_some_and(|it| !it.is_newer_than(SETTLE)) {
             break;
         }
         thread::sleep(SETTLE / SETTLE_LOOKS);
+        stamp = Stamp::of_path(path);
     }
+    stamp
 }
 
 type ReadResult = Result<(Declaration, Option<Stamp>), (Option<Stamp>, String)>;
@@ -247,7 +253,9 @@ fn read(folder: &Folder, item: Option<&Item>) -> Result<ReadResult, DiskError> {
         let declaration = declaration.map_err(|reason| (None, reason));
         return Ok(declaration.map(|it| (it, None)));
     };
-    let read = folder.read_text(item).map_err(|error| match error {
+    // Só a versão que `settle` confirmou: outra pode ser o começo de uma gravação,
+    // ainda sem o token.
+    let read = folder.read_version(item).map_err(|error| match error {
         // Apagado ou em troca depois de achado. Não é o mesmo que não haver um: este
         // podia pedir um token.
         DiskError::Missing => {
@@ -362,7 +370,11 @@ pub fn is_variable_name(text: &str) -> bool {
 
 fn resolve(secret: &Secret, folder: &Folder) -> Result<Token, String> {
     let (field, token) = match secret {
-        Secret::File(path) => ("token.file", Token::from_file(path)),
+        Secret::File(path) => {
+            #[cfg(test)]
+            super::disk::testing::reach(super::disk::testing::Step::Open, path);
+            ("token.file", Token::from_file(path))
+        }
         Secret::Value(text) => ("token.value", Token::new(text)),
         Secret::Variable(name) => {
             let value = (folder.site.variable)(name).filter(|value| !value.is_empty());
@@ -505,6 +517,7 @@ mod tests {
 
     use super::*;
     use crate::content::{
+        disk::testing::{Step, before},
         guard::ABSENCE,
         site::testing::{TestFolder, write},
     };
@@ -884,6 +897,105 @@ mod tests {
         write(&folder.path().join("server.yaml"), "name: a");
         assert!(load(&folder.open(), None).unwrap().server.is_some());
         assert!(load_secrets(&folder.open()).is_some());
+    }
+
+    /// O que uma gravação no lugar, em mais de um `write`, pode deixar por um
+    /// instante: YAML válido, ainda sem o token.
+    const PARTIAL: &str = "name: a\n";
+
+    /// Muda o disco depois de a versão do arquivo ser confirmada, em cada momento
+    /// em que isso pode ocorrer: antes de ele ser aberto e durante a leitura.
+    fn change_before_reading(folder: &TestFolder, step: Step, change: fn(&Path)) {
+        let path = folder.path().join("server.yaml");
+        let file = path.clone();
+        before(step, &path, move || change(&file));
+    }
+
+    /// 005 RF-17: só vale a versão que foi vista sem mudança.
+    #[tokio::test(start_paused = true)]
+    async fn file_rewritten_after_it_settled_never_opens_the_server() {
+        fn write_part(path: &Path) {
+            std::fs::write(path, PARTIAL).unwrap();
+        }
+        // Um link no lugar do arquivo é seguido na hora, para outro que é antigo.
+        fn link(path: &Path) {
+            std::fs::remove_file(path).unwrap();
+            std::os::unix::fs::symlink("other.yaml", path).unwrap();
+        }
+        for (step, change) in [
+            (Step::Open, write_part as fn(&Path)),
+            (Step::Read, write_part),
+            (Step::Open, link),
+        ] {
+            let folder = TestFolder::new(&[("server.yaml", TOKEN), ("other.yaml", PARTIAL)]);
+            change_before_reading(&folder, step, change);
+            let first = load(&folder.open(), None).unwrap();
+            assert!(first.server.is_none());
+            assert!(first.is_final() && !first.is_settled());
+
+            // Com uma versão anterior, é ela que vale.
+            folder.write("server.yaml", TOKEN);
+            let second = load(&folder.open(), Some(&first)).unwrap();
+            assert_eq!(token(&second), Some("s3cret"));
+            change_before_reading(&folder, step, change);
+            let third = load(&folder.open(), Some(&second)).unwrap();
+            assert_eq!(token(&third), Some("s3cret"));
+            advance(RECHECK).await;
+            assert!(!third.is_final());
+            folder.write("server.yaml", "token: {value: other}");
+            let last = load(&folder.open(), Some(&third)).unwrap();
+            assert_eq!(token(&last), Some("other"));
+        }
+    }
+
+    /// O mesmo na leitura inicial e na das variáveis que guardam tokens.
+    #[test]
+    fn file_rewritten_after_it_settled_does_not_hide_its_variable() {
+        for step in [Step::Open, Step::Read] {
+            let folder = TestFolder::new(&[("server.yaml", "token: {env: TOKEN_A}")]);
+            change_before_reading(&folder, step, |path| std::fs::write(path, PARTIAL).unwrap());
+            assert!(load_secrets(&folder.open()).is_none());
+            assert_eq!(folder.site.guards.known(""), Known::Protected);
+            folder.write("server.yaml", "token: {env: TOKEN_A}");
+            assert!(load_secrets(&folder.open()).is_some());
+            assert_eq!(barred(&folder), "TOKEN_A");
+        }
+    }
+
+    /// Meio segredo não vale como token.
+    #[test]
+    fn secret_rewritten_after_it_settled_is_not_used() {
+        let folder = TestFolder::new(&[(".secret", "s3cret")]);
+        let path = folder.path().canonicalize().unwrap().join(".secret");
+        folder.write(
+            "server.yaml",
+            format!("token: {{file: {}}}", path.display()),
+        );
+        let rewrite = |text: &'static str| {
+            let file = path.clone();
+            before(Step::Open, &path, move || {
+                std::fs::write(file, text).unwrap()
+            });
+        };
+        rewrite("s");
+        let first = load(&folder.open(), None).unwrap();
+        assert!(first.server.is_none() && !first.is_settled());
+        folder.write(".secret", "s3cret");
+        let second = load(&folder.open(), Some(&first)).unwrap();
+        assert_eq!(token(&second), Some("s3cret"));
+        for text in ["o", ""] {
+            rewrite(text);
+            let third = load(&folder.open(), Some(&second)).unwrap();
+            assert_eq!(token(&third), Some("s3cret"));
+            assert!(!third.is_settled());
+        }
+        // Vazio e parado, ele falta (008 RF-05).
+        assert!(
+            load(&folder.open(), Some(&second))
+                .unwrap()
+                .server
+                .is_none()
+        );
     }
 
     const TOKEN: &str = "token: {value: s3cret}";

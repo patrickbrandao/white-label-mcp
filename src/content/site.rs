@@ -570,15 +570,19 @@ impl Folder {
         stems.dedup();
         let mut items = Vec::new();
         for stem in stems {
-            if let Some(item) = self.definition(&format!("{folder}/{stem}"))? {
-                items.push((stem, item));
-                continue;
-            }
-            // Só com o `.yml`, que não vale, nada sumiu. Os nomes estão em ordem.
+            let item = self.definition(&format!("{folder}/{stem}"))?;
+            // Os nomes estão em ordem.
             let is_listed = |it: &str| names.binary_search(&format!("{stem}.{it}")).is_ok();
-            if ["json", "yaml"].into_iter().any(is_listed) {
+            let has_lost = match &item {
+                // O JSON que o escondia pode estar em troca.
+                Some(item) => item.format != Format::Json && is_listed("json"),
+                // Só com o `.yml`, que não vale, nada sumiu.
+                None => is_listed("json") || is_listed("yaml"),
+            };
+            if has_lost {
                 self.lose();
             }
+            items.extend(item.map(|item| (stem, item)));
         }
         Ok(items)
     }
@@ -586,16 +590,25 @@ impl Folder {
     /// Nomes em uma pasta de definições. Vazio se ela não existir; falha se não
     /// puder ser lida ou se passar de [`Site::max_items`].
     pub fn file_names(&self, folder: &str) -> Result<Vec<String>, DiskError> {
-        let listed = self.dir.find_dir(folder).and_then(|dir| {
-            let names = dir.names(self.site.max_items)?;
-            self.listed(folder, &dir);
-            Ok(names)
-        });
-        let names = match listed {
+        match self.dir.find_dir(folder) {
+            Ok(dir) => self.names_in(folder, &dir),
+            Err(DiskError::Missing) => Ok(Vec::new()),
+            Err(error) => Err(self.closed(folder, error)),
+        }
+    }
+
+    /// [`Self::file_names`] de `dir`, a pasta `folder` já aberta.
+    pub fn names_in(&self, folder: &str, dir: &Dir) -> Result<Vec<String>, DiskError> {
+        let names = match dir.names(self.site.max_items) {
             Ok(names) => names,
-            Err(DiskError::Missing) => return Ok(Vec::new()),
+            // Removida depois de aberta: pode estar em troca.
+            Err(DiskError::Missing) => {
+                self.lose();
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(self.closed(folder, error)),
         };
+        self.listed(folder, dir);
         let texts = names.into_iter().filter_map(|name| {
             let text = name.to_str().map(str::to_owned);
             if text.is_none() {
@@ -612,6 +625,13 @@ impl Folder {
     /// depois de achado; ver [`Self::rescan`].
     pub fn read_text(&self, item: &Item) -> Result<TextResult, DiskError> {
         self.read_found(item, self.dir.find_file(&item.file))
+    }
+
+    /// [`Self::read_text`] só da versão de `item`. Se há outra no lugar, ou se ela
+    /// muda durante a leitura, é como se o arquivo tivesse sumido.
+    pub fn read_version(&self, item: &Item) -> Result<TextResult, DiskError> {
+        let found = self.dir.find_file(&item.file);
+        self.read_found(item, found.map(|file| file.only(item.version())))
     }
 
     /// [`Self::read_text`] de um arquivo achado a partir de outro limite.

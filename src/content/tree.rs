@@ -176,8 +176,7 @@ mod tests {
             let mut file = |path: &str, _: &FoundFile| files.push(path.to_owned());
             let is_whole = walk(&dir, room, &mut file, &mut |_, _| {}).unwrap();
             assert_eq!(files, ["a", "c/file", "d"]);
-            // Lida depois de apagada, a pasta pode só parecer vazia.
-            assert!(!is_whole || step == Step::List);
+            assert!(!is_whole);
         }
     }
 
