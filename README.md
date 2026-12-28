@@ -146,7 +146,13 @@ O cliente e o servidor negociam a versão; não há o que configurar.
 
 Medido com 1 núcleo, 32 MB de memória e 200 clientes simultâneos, com conteúdo em cache e sem contar os processos das tools.
 
-<!-- carga -->
+| Cliente | p95 a 330 req/s | Vazão máxima | Memória em uso | Pico do container |
+|---|---|---|---|---|
+| 2026-07-28 | 0,44 ms | 11,7 mil req/s | 15,0 MB | 23,3 MB |
+| 2025-11-25, com sessão | 0,42 ms | 12,0 mil req/s | 15,1 MB | 26,7 MB |
+| 2024-11-05, HTTP+SSE | 0,46 ms | 11,1 mil req/s | 15,5 MB | 27,6 MB |
+
+Medição de 2026-12-27 no CI deste repositório, em uma máquina virtual amd64 do GitHub, sem erros. O pico inclui o cache de arquivos do sistema, que é liberado quando falta memória. Com a máquina ocupada por outros programas, a latência sobe. Para repetir: `./scripts/verify.sh full --only load`.
 
 ## Fora de escopo
 
