@@ -75,8 +75,13 @@ mod tests {
     fn check_fails_when_nothing_listens() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        // As duas pontas abertas mantêm a porta ocupada. Sem elas, o servidor de
+        // outro teste poderia recebê-la e responder.
+        let _client = TcpStream::connect(address).unwrap();
+        let _accepted = listener.accept().unwrap();
         drop(listener);
-        assert!(check(address).is_err());
+        let error = check(address).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[test]

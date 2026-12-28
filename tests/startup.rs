@@ -177,6 +177,9 @@ async fn small_cache_needs_no_other_variable() {
 async fn healthcheck_follows_the_state_of_the_server() {
     let server = Server::builder(Content::new()).start().await;
     let address = server.address.to_string();
+    // Mantém a porta ocupada depois do fim do servidor. Sem isso, o de outro
+    // teste poderia recebê-la e responder no lugar dele.
+    let _held = TcpStream::connect(server.address).unwrap();
     let result = healthcheck(&[("WLM_LISTEN", &address)]);
     assert!(result.status.success(), "{result:?}");
 

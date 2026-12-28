@@ -6,8 +6,8 @@ mod common;
 
 use std::{
     io::{Read, Write, pipe},
-    net::{SocketAddr, TcpListener, TcpStream},
-    process::{Command, Stdio},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    process::{Child, Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -117,6 +117,45 @@ async fn connection_limit_comes_from_the_configuration() {
     assert_eq!(status(&mut connect(server.address)), "HTTP/1.1 503");
 }
 
+/// Endereço de loopback para um servidor que não pode informar a porta no log.
+/// No Linux, só deste processo de testes: é por ele que [`listening`] encontra a
+/// porta. O macOS só tem o 127.0.0.1.
+fn own_loopback() -> Ipv4Addr {
+    if cfg!(target_os = "linux") {
+        // Os identificadores de processo têm até 22 bits.
+        Ipv4Addr::from(0x7f80_0000 | std::process::id())
+    } else {
+        Ipv4Addr::LOCALHOST
+    }
+}
+
+/// Onde o processo escuta, segundo o sistema, ou `None` se ainda não escuta.
+/// `ip` é o de [`own_loopback`]. Escolher a porta antes de iniciar o servidor não
+/// serve: até ele escutar, outro processo pode tomá-la.
+fn listening(process: &Child, ip: Ipv4Addr) -> Option<SocketAddr> {
+    if cfg!(target_os = "linux") {
+        // O servidor esconde os próprios arquivos, e a tabela não diz de quem é
+        // cada linha: endereço local, remoto e estado, em que 0A é a escuta.
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        let own = format!("{:08X}", u32::from_ne_bytes(ip.octets()));
+        return table.lines().find_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let (address, port) = fields.next()?.split_once(':')?;
+            let port = u16::from_str_radix(port, 16).ok()?;
+            let found = address == own && fields.nth(1) == Some("0A");
+            found.then(|| (ip, port).into())
+        });
+    }
+    let result = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p"])
+        .arg(process.id().to_string())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(result.stdout).unwrap();
+    let address = text.lines().find_map(|line| line.strip_prefix('n'))?;
+    Some(address.parse().unwrap())
+}
+
 /// 001, encerramento, e 010 RF-20: com a saída cheia e sem leitor, o servidor
 /// atende e encerra.
 #[tokio::test]
@@ -130,14 +169,11 @@ async fn unread_log_blocks_neither_the_service_nor_the_exit() {
     rustix::io::ioctl_fionbio(&writer, false).unwrap();
 
     let content = Content::new();
-    // Sem ler o log, a porta precisa ser conhecida antes.
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = free.local_addr().unwrap();
-    drop(free);
+    let ip = own_loopback();
     let mut process = Command::new(BINARY)
         .env_clear()
         .env("WLM_ROOT", content.path())
-        .env("WLM_LISTEN", address.to_string())
+        .env("WLM_LISTEN", format!("{ip}:0"))
         .stdout(Stdio::from(writer))
         .spawn()
         .unwrap();
@@ -146,7 +182,7 @@ async fn unread_log_blocks_neither_the_service_nor_the_exit() {
     let mut healthy = false;
     while !healthy && started.elapsed() < Duration::from_secs(5) {
         sleep(Duration::from_millis(10));
-        healthy = is_healthy(address);
+        healthy = listening(&process, ip).is_some_and(is_healthy);
     }
 
     let stopping = Instant::now();
