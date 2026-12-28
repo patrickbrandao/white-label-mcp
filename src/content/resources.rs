@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    disk::{Content, Dir, DiskError, FoundFile, Stamp},
+    disk::{Content, DENIED, Dir, DiskError, FoundFile, Stamp},
     model::{List, ResourceInfo, Revision, SKILL_FILE},
     node::{Fields, Node},
     site::{Folder, items_signature, signature as summary},
@@ -150,6 +150,8 @@ pub fn mime_type<'a>(path: &str, meta: Option<&'a Meta>) -> Option<&'a str> {
 #[derive(Debug)]
 pub struct Resources {
     pub list: Arc<List<ResourceInfo>>,
+    /// Os que estão na lista só porque a versão anterior está em cache.
+    pub(super) held: Box<[Arc<ResourceUri>]>,
     skills: Revision,
     meta: u64,
     signature: u64,
@@ -163,6 +165,11 @@ impl Resources {
 
     pub fn signature(&self) -> u64 {
         self.signature
+    }
+
+    /// Resources no ar com uma versão que só existe em cache.
+    pub fn held(&self) -> &[Arc<ResourceUri>] {
+        &self.held
     }
 }
 
@@ -182,6 +189,7 @@ struct Paths {
 
 fn paths(folder: &Folder) -> Result<Paths, DiskError> {
     let mut paths = Paths::default();
+    let mut denied = Vec::new();
     let journal = folder.journal();
     let walked = folder.content(NAME).and_then(|dir| {
         let room = tree::Room {
@@ -191,7 +199,12 @@ fn paths(folder: &Folder) -> Result<Paths, DiskError> {
         tree::walk(
             &dir,
             room,
-            &mut |path, _| {
+            &mut |path, file| {
+                if file.is_denied() {
+                    journal.invalid(&format!("{NAME}/{path}"), None, DENIED);
+                    denied.push(path.to_owned());
+                    return;
+                }
                 folder.seen(NAME, &dir, path);
                 paths.found.push(path.to_owned());
             },
@@ -203,6 +216,7 @@ fn paths(folder: &Folder) -> Result<Paths, DiskError> {
         folder.listed(NAME, &dir);
         Ok(())
     });
+    paths.broken.extend(denied);
     match walked {
         Ok(()) | Err(DiskError::Missing) => Ok(paths),
         // Uma lista parcial faria o cliente descartar o que já conhece.
@@ -212,42 +226,58 @@ fn paths(folder: &Folder) -> Result<Paths, DiskError> {
 
 impl Paths {
     /// O que estava na lista anterior e agora está quebrado, ou em uma subpasta
-    /// que não pode ser lida, continua nela (005 RF-16).
-    fn keep(&mut self, previous: &Resources) {
+    /// que não pode ser lida, continua nela se ainda puder ser entregue (005 RF-15
+    /// e RF-16). Devolve o que foi mantido.
+    fn keep(
+        &mut self,
+        previous: &Resources,
+        is_served: impl Fn(&Arc<ResourceUri>) -> bool,
+    ) -> Box<[Arc<ResourceUri>]> {
         if self.broken.is_empty() {
-            return;
+            return Box::default();
         }
-        let is_broken = |path: &str| {
-            let ends = path.match_indices('/').map(|(end, _)| end);
-            let mut ancestors = ends.chain([path.len()]).map(|end| &path[..end]);
-            ancestors.any(|it| self.broken.contains(it))
-        };
         let uris = previous.list.items().iter();
-        let kept: Vec<_> = uris
-            .filter_map(|it| match ResourceUri::parse(&it.uri)? {
-                ResourceUri::Resource { path } if is_broken(&path) => Some(path.to_string()),
-                _ => None,
+        let (paths, held): (Vec<_>, Vec<_>) = uris
+            .filter_map(|it| {
+                let uri = ResourceUri::parse(&it.uri)?;
+                let path = match &uri {
+                    ResourceUri::Resource { path } if self.is_broken(path) => path.to_string(),
+                    _ => return None,
+                };
+                Some((path, Arc::new(uri)))
             })
-            .collect();
-        self.found.extend(kept);
+            .filter(|(_, uri)| is_served(uri))
+            .unzip();
+        self.found.extend(paths);
+        held.into()
+    }
+
+    /// O arquivo, ou uma pasta acima dele, não pode ser publicado?
+    fn is_broken(&self, path: &str) -> bool {
+        let ends = path.match_indices('/').map(|(end, _)| end);
+        let mut ancestors = ends.chain([path.len()]).map(|end| &path[..end]);
+        ancestors.any(|it| self.broken.contains(it))
     }
 }
 
+/// Monta a lista.
+///
+/// `is_served` diz se a versão em cache de um arquivo pode ser entregue. Se ele
+/// quebrou, é a que um pedido recebe, e ele continua na lista (005 RF-16). Sem
+/// ela, sai, porque não poderia ser lido (005 RF-15).
 pub fn load(
     folder: &Folder,
     previous: Option<&Resources>,
     skills: &Skills,
     meta: &Meta,
+    is_served: impl Fn(&Arc<ResourceUri>) -> bool,
 ) -> Result<Resources, DiskError> {
     let mut paths = paths(folder)?;
     let signature = summary(&paths);
-    if let Some(previous) = previous {
-        paths.keep(previous);
-    }
-    let paths = paths.found;
-    let mut infos = Vec::with_capacity(paths.len() + skills.list.items().len());
+    let held = previous.map_or_else(Box::default, |it| paths.keep(it, is_served));
+    let mut infos = Vec::with_capacity(paths.found.len() + skills.list.items().len());
     let mut unused: BTreeSet<&str> = meta.entries.keys().map(|path| &**path).collect();
-    for path in paths {
+    for path in std::mem::take(&mut paths.found) {
         let Some(uri) = ResourceUri::resource(&path) else {
             let reason = "the path is too long";
             folder.journal().invalid(&path, None, reason);
@@ -263,7 +293,8 @@ pub fn load(
             name: path.into(),
         }));
     }
-    for path in unused {
+    // O arquivo quebrado existe, e o erro dele já foi registrado.
+    for path in unused.into_iter().filter(|it| !paths.is_broken(it)) {
         let file = meta.file.as_deref().unwrap_or(NAME);
         let reason = format!("there is no resource {path:?}");
         let journal = folder.journal();
@@ -283,6 +314,7 @@ pub fn load(
     }
     Ok(Resources {
         list: Arc::new(List::new(infos)),
+        held,
         skills: skills.list.revision(),
         meta: meta.signature,
         signature,
@@ -647,7 +679,7 @@ mod tests {
         let open = folder.open();
         let skills = skills::load(&open, None, |_, _| None).unwrap();
         let meta = load_meta(&open, None).unwrap();
-        let resources = load(&open, None, &skills, &meta).unwrap();
+        let resources = load(&open, None, &skills, &meta, |_| false).unwrap();
         assert!(resources.used(&skills, &meta));
         resources
     }

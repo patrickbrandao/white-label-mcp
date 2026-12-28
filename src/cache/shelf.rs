@@ -254,11 +254,19 @@ impl State {
         }
     }
 
+    /// O arquivo está em cache, mesmo desatualizado? O que é grande demais não
+    /// conta: o conteúdo dele só existe no disco.
+    pub fn has_resource(&self, uri: &Arc<ResourceUri>) -> bool {
+        let value = self.peek(&Key::File(Arc::clone(uri)));
+        matches!(value, Some(Value::File(it)) if !matches!(it.body, FileBody::Large(_)))
+    }
+
     /// Com o `SKILL.md` do disco quebrado, a skill só fica no ar enquanto o texto
     /// anterior estiver em cache (007 RF-15). `key` entrou ou saiu: se o texto de
     /// alguma se perdeu, as listas são refeitas sem ela.
     fn check_held(&mut self, key: &Key) {
         self.check_held_prompts(key);
+        self.check_held_resources(key);
         let Some(Value::Skills(skills)) = self.peek(&Key::Skills) else {
             return;
         };
@@ -296,6 +304,23 @@ impl State {
         if has_lost {
             self.mark_stale(&Key::Prompts);
             self.relist(&[ListKind::Prompts]);
+        }
+    }
+
+    /// O mesmo para um arquivo de `resources/`.
+    fn check_held_resources(&mut self, key: &Key) {
+        let Some(Value::Resources(resources)) = self.peek(&Key::Resources) else {
+            return;
+        };
+        let held = resources.held();
+        let has_lost = match key {
+            Key::Resources => held.iter().any(|it| !self.has_resource(it)),
+            Key::File(uri) => held.contains(uri) && !self.has_resource(uri),
+            _ => false,
+        };
+        if has_lost {
+            self.mark_stale(&Key::Resources);
+            self.relist(&[ListKind::Resources]);
         }
     }
 

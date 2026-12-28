@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::disk::{Dir, DiskError, Found, Stamp, TOO_MANY};
+use super::disk::{Dir, DiskError, Found, FoundFile, TOO_MANY};
 
 /// Níveis de subpastas publicados.
 const DEPTH_MAX: usize = 32;
@@ -32,12 +32,12 @@ impl Room {
 }
 
 /// Percorre a pasta e as subpastas, em ordem de nome. `file` recebe o caminho
-/// relativo e a versão de cada arquivo; `problem`, o que não será publicado e o
+/// relativo e cada arquivo, fechado; `problem`, o que não será publicado e o
 /// motivo. Falha se houver mais itens do que cabe em `room`.
 pub fn walk(
     dir: &Dir,
     room: Room,
-    file: &mut dyn FnMut(&str, Stamp),
+    file: &mut dyn FnMut(&str, &FoundFile),
     problem: &mut dyn FnMut(&str, &'static str),
 ) -> Result<(), DiskError> {
     let mut walk = Walk {
@@ -53,7 +53,7 @@ struct Walk<'a> {
     room: Room,
     /// Pastas em visita, pelo caminho real: um link para uma delas é um ciclo.
     chain: Vec<PathBuf>,
-    file: &'a mut dyn FnMut(&str, Stamp),
+    file: &'a mut dyn FnMut(&str, &FoundFile),
     problem: &'a mut dyn FnMut(&str, &'static str),
 }
 
@@ -73,7 +73,7 @@ impl Walk<'_> {
             let found = dir.find(text);
             self.room.take(matches!(found, Ok(Found::Dir(_))))?;
             match found {
-                Ok(Found::File(found)) => (self.file)(&path, found.stamp),
+                Ok(Found::File(found)) => (self.file)(&path, &found),
                 // A própria pasta da varredura não é uma subpasta.
                 Ok(Found::Dir(_)) if depth > DEPTH_MAX => {
                     (self.problem)(&path, "too many nested folders");

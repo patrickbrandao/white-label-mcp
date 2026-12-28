@@ -93,12 +93,12 @@ fn files(folder: &Folder, dir: &Dir, name: &str) -> Result<Vec<(String, Stamp)>,
             files: FILES_MAX,
             folders: Some(FOLDERS_MAX),
         },
-        &mut |path, stamp| {
+        &mut |path, file| {
             // Aberto ou não, o `SKILL.md` só está correto depois de lido.
             if path != SKILL_FILE {
                 folder.seen(&label, dir, path);
             }
-            files.push((path.to_owned(), stamp));
+            files.push((path.to_owned(), file.stamp));
         },
         &mut |path, reason| journal.invalid(&format!("{label}/{path}"), None, reason),
     )?;

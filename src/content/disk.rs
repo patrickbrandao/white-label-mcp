@@ -205,6 +205,8 @@ pub struct FoundFile {
     parent: Dir,
     name: OsString,
     pub stamp: Stamp,
+    /// Dono, grupo e outros têm permissão de leitura.
+    is_public: bool,
     /// De onde ele foi procurado, se houve links no caminho: o destino pode ter
     /// mudado de lugar.
     origin: Option<(Dir, PathBuf)>,
@@ -411,6 +413,7 @@ impl Dir {
                 FileType::RegularFile => {
                     return Ok(Found::File(FoundFile {
                         stamp: Stamp::of_stat(place_of(&current.0.path.join(&name)), &stat),
+                        is_public: Mode::from_raw_mode(stat.st_mode).contains(READABLE),
                         parent: current,
                         name,
                         origin: None,
@@ -468,6 +471,8 @@ impl Dir {
 
 /// Motivo da recusa do que existe, mas o sistema não deixa ler.
 pub const DENIED: &str = "permission denied";
+/// Leitura para todos.
+const READABLE: Mode = Mode::RUSR.union(Mode::RGRP).union(Mode::ROTH);
 /// Motivo da recusa de um link quebrado.
 pub const NO_TARGET: &str = "the link target does not exist";
 /// Motivo da recusa de uma pasta com itens demais.
@@ -503,6 +508,12 @@ fn changed(errno: Errno) -> DiskError {
 }
 
 impl FoundFile {
+    /// Falta permissão para ler o arquivo? Só abre, sem ler, aquele cujo modo
+    /// deixa dúvida.
+    pub fn is_denied(&self) -> bool {
+        !self.is_public && matches!(self.open(), Err(DiskError::Refused(DENIED)))
+    }
+
     /// Abre o arquivo e confere, no descritor, se é comum. Se o destino de um
     /// link sumiu depois de achado, ele é procurado de novo.
     pub fn open(&self) -> Result<(File, Stamp), DiskError> {
@@ -691,6 +702,7 @@ mod tests {
             parent: dir.clone(),
             name: "fifo".into(),
             stamp: Stamp::new(0, 0, (0, 0), (0, 0)),
+            is_public: true,
             origin: None,
         };
         assert!(is_refused(file.open()));

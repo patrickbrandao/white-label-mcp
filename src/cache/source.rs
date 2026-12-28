@@ -315,11 +315,19 @@ impl Store {
         let skills = self.skills(name).await?;
         let meta = self.meta(name).await?;
         let used = (Arc::clone(&skills), Arc::clone(&meta));
+        let (store, server) = (Arc::clone(self), Arc::clone(name));
         let load = self.fetch(
             name,
             Key::Resources,
             |it: &Resources| it.used(&skills, &meta),
-            move |folder, previous| resources::load(folder, previous, &used.0, &used.1).map(Some),
+            move |folder, previous| {
+                let is_served = |uri: &Arc<ResourceUri>| {
+                    let shelf = store.shelf();
+                    let state = shelf.servers.get(&server);
+                    state.is_some_and(|it| it.has_resource(uri))
+                };
+                resources::load(folder, previous, &used.0, &used.1, is_served).map(Some)
+            },
         );
         let resources = load.await?.ok_or(LoadFailed)?;
         Ok(self.publish(name, ListKind::Resources, &resources.list))

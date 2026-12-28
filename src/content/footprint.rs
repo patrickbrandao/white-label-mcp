@@ -196,7 +196,7 @@ impl Footprint for Meta {
 
 impl Footprint for Resources {
     fn heap(&self) -> usize {
-        list(&self.list)
+        list(&self.list) + items(&self.held, |it| shared(&**it))
     }
 }
 
@@ -304,7 +304,9 @@ mod tests {
             (tools::load(&open, None).unwrap().heap(), 4),
             (meta.heap(), 1),
             (
-                resources::load(&open, None, &skills, &meta).unwrap().heap(),
+                resources::load(&open, None, &skills, &meta, |_| false)
+                    .unwrap()
+                    .heap(),
                 1,
             ),
             (file.heap(), 1),

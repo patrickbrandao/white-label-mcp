@@ -278,7 +278,9 @@ fn load(folder: &Folder, kind: Kind) -> Option<String> {
         Kind::Resources => {
             let meta = resources::load_meta(folder, None).expect("the folder can be read");
             let skills = skills::load(folder, None, |_, _| None).unwrap();
-            let list = resources::load(folder, None, &skills, &meta).unwrap().list;
+            let list = resources::load(folder, None, &skills, &meta, |_| false)
+                .unwrap()
+                .list;
             assert_eq!(list.items().len(), 2);
             for item in list.items() {
                 if let Some(mime) = &item.mime_type {

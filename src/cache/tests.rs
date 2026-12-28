@@ -1495,6 +1495,129 @@ async fn prompt_never_read_leaves_the_list_when_it_breaks() {
     assert_eq!(keys(&active.prompts().await.unwrap()), ["a"]);
 }
 
+/// 005 RF-15 e RF-16: um resource quebrado só fica na lista enquanto a versão
+/// anterior puder ser entregue. Vale para o arquivo, para a subpasta e para o que
+/// `resources.yaml` descreve.
+#[tokio::test(start_paused = true)]
+async fn resource_never_read_leaves_the_list_when_it_breaks() {
+    let rig = Rig::new(&[
+        ("resources/..v1/a", "one"),
+        ("resources/..v1/b", "x"),
+        ("resources/..v2/a", "one"),
+        ("resources/..v2/deep/b", "x"),
+        ("resources/c", "x"),
+        (
+            "resources.yaml",
+            "resources: {a: {title: A}, b: {title: B}}",
+        ),
+    ]);
+    rig.folder.link("..v1/a", "resources/a");
+    rig.folder.link("..v1/b", "resources/b");
+    rig.folder.link("..v2", "resources/sub");
+    let handle = rig.open().await;
+    let active = handle.enter();
+    let listed = async || {
+        let list = active.resources().await.unwrap();
+        let names = list.items().iter().map(|it| it.name.to_string());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(listed().await, ["a", "b", "c", "sub/a", "sub/deep/b"]);
+    for path in ["a", "sub/a"] {
+        text(&active, &uri(path)).await.unwrap();
+    }
+    let mut channel = handle.subscribe(Interest::lists());
+    pass(Duration::ZERO).await;
+    rig.folder.log();
+    let path = |name: &str| rig.folder.path().join("resources").join(name);
+    for name in ["..v1", "..v2"] {
+        std::fs::rename(path(name), path(&format!("{name}.old"))).unwrap();
+    }
+    assert!(!is_quiet(&mut channel).await);
+    for _ in 0..3 {
+        assert_eq!(listed().await, ["a", "c", "sub/a"]);
+        for path in ["a", "sub/a"] {
+            assert_eq!(text(&active, &uri(path)).await.unwrap(), "one");
+        }
+        for path in ["b", "sub/deep/b"] {
+            let error = text(&active, &uri(path)).await.unwrap_err();
+            assert_eq!(error, ItemError::NotFound);
+        }
+        pass(INTERVAL).await;
+    }
+    let list = active.resources().await.unwrap();
+    assert_eq!(list.items()[0].title.as_deref(), Some("A"));
+    assert!(is_quiet(&mut channel).await);
+    // O arquivo descrito existe: o erro dele já diz o que houve.
+    let log = problems(&rig);
+    assert!(!log.iter().any(|it| it.contains("there is no")), "{log:?}");
+
+    // A versão anterior saiu do cache.
+    for (name, rest) in [("sub/a", vec!["a", "c"]), ("a", vec!["c"])] {
+        let key = Key::File(Arc::new(uri(name)));
+        drop(rig.source.0.shelf().remove("", &key));
+        assert!(!is_quiet(&mut channel).await);
+        assert_eq!(listed().await, rest);
+    }
+    for name in ["..v1", "..v2"] {
+        std::fs::rename(path(&format!("{name}.old")), path(name)).unwrap();
+    }
+    assert!(!is_quiet(&mut channel).await);
+    assert_eq!(listed().await, ["a", "b", "c", "sub/a", "sub/deep/b"]);
+}
+
+/// O mesmo sem permissão de leitura, e para um arquivo grande, que nunca fica em
+/// cache.
+#[tokio::test(start_paused = true)]
+async fn unreadable_resource_leaves_the_list_unless_it_is_cached() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let rig = Rig::with(&[], &[SINGLE, ("WLM_CACHE_MAX_FILE", "1KiB")]);
+    rig.write("resources/a", "one");
+    rig.write("resources/b", "x");
+    rig.write("resources/large", "x".repeat(2000));
+    let handle = rig.open().await;
+    let active = handle.enter();
+    let names = ["a", "b", "large"];
+    let set_mode = |mode| {
+        for name in names {
+            let path = rig.folder.path().join("resources").join(name);
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let listed = async || {
+        let list = active.resources().await.unwrap();
+        let names = list.items().iter().map(|it| it.name.to_string());
+        names.collect::<Vec<_>>()
+    };
+    set_mode(0o600);
+    assert_eq!(listed().await, names);
+    for name in ["a", "large"] {
+        active.read(&uri(name)).await.unwrap();
+    }
+    let mut channel = handle.subscribe(Interest::lists());
+    pass(Duration::ZERO).await;
+    rig.folder.log();
+    set_mode(0o000);
+    if fs::read(rig.folder.path().join("resources/a")).is_ok() {
+        // O root lê tudo, e o teste não teria o que conferir.
+        return;
+    }
+    assert!(!is_quiet(&mut channel).await);
+    for _ in 0..3 {
+        assert_eq!(listed().await, ["a"]);
+        assert_eq!(text(&active, &uri("a")).await.unwrap(), "one");
+        pass(INTERVAL).await;
+    }
+    let mut log = problems(&rig);
+    log.sort();
+    let expected = names.map(|it| format!("content_invalid resources/{it}: permission denied"));
+    assert_eq!(log, expected);
+    set_mode(0o600);
+    assert!(!is_quiet(&mut channel).await);
+    assert_eq!(listed().await, names);
+    assert!(problems(&rig).is_empty());
+}
+
 /// 005 RF-15: um erro é registrado uma vez e, depois de uma correção, de novo.
 #[tokio::test(start_paused = true)]
 async fn error_that_comes_back_is_logged_again() {
