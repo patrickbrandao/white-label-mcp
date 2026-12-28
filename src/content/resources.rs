@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    disk::{Content, DENIED, Dir, DiskError, FoundFile, Stamp},
+    disk::{Content, DENIED, Dir, DiskError, FoundFile, Names, Stamp},
     model::{List, ResourceInfo, Revision, SKILL_FILE},
     node::{Fields, Node},
     site::{Folder, items_signature, signature as summary},
@@ -367,8 +367,14 @@ pub enum FileBody {
 
 /// Acha o arquivo de uma URI, sem sair de `resources/` nem de `skills/`. O
 /// caminho precisa ser idêntico ao do disco, que é o das listas.
-fn find(folder: &Folder, uri: &ResourceUri) -> Result<FoundFile, DiskError> {
-    find_by(folder, uri, |dir, path| dir.find_exact(path)?.file())
+fn find(
+    folder: &Folder,
+    uri: &ResourceUri,
+    known: Option<&mut Names>,
+) -> Result<FoundFile, DiskError> {
+    find_by(folder, uri, |dir, path| {
+        dir.find_exact_in(path, known)?.file()
+    })
 }
 
 /// [`find`] para continuar a leitura de um arquivo achado por ela: conferir o
@@ -393,7 +399,16 @@ fn find_by(
 
 /// Versão atual do arquivo. `None` se não puder ser lido.
 pub fn stamp(folder: &Folder, uri: &ResourceUri) -> Result<Option<Stamp>, DiskError> {
-    match find(folder, uri) {
+    stamp_in(folder, uri, None)
+}
+
+/// [`stamp`] em uma checagem de muitos arquivos.
+pub fn stamp_in(
+    folder: &Folder,
+    uri: &ResourceUri,
+    known: Option<&mut Names>,
+) -> Result<Option<Stamp>, DiskError> {
+    match find(folder, uri, known) {
         Ok(file) => Ok(Some(file.stamp)),
         Err(DiskError::Missing | DiskError::Refused(_)) => Ok(None),
         Err(error) => Err(error),
@@ -462,7 +477,7 @@ impl FileLoad {
 
     fn advance(&mut self, folder: &Folder) -> Result<Progress<File>, DiskError> {
         let Some(mut scan) = self.scan.take() else {
-            let found = find(folder, &self.uri)?;
+            let found = find(folder, &self.uri, None)?;
             return Ok(match found.read(folder.site.max_file)? {
                 Content::Whole(bytes, stamp) => {
                     let body = match String::from_utf8(bytes) {

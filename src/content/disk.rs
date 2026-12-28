@@ -9,7 +9,7 @@
 //! Tudo aqui bloqueia a thread. Quem chama usa as threads de disco.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
     hash::{DefaultHasher, Hash, Hasher},
@@ -37,6 +37,10 @@ const DEPTH_MAX: usize = 128;
 /// Tentativas quando algo muda durante a leitura.
 const TRIES: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(5);
+/// Nomes de pastas anteriores que um [`Names`] mantém: 512 KiB.
+const NAMES_MAX: usize = 64 * 1024;
+/// O que uma pasta ocupa em [`Names`] além dos nomes, em nomes.
+const FOLDER_NAMES: usize = 16;
 
 /// Por que um item do disco não pôde ser usado.
 #[derive(Debug)]
@@ -200,6 +204,108 @@ enum Match {
     Exact,
 }
 
+/// Nomes gravados nas pastas, para conferir muitos caminhos do cliente lendo cada
+/// pasta uma só vez. Dura uma checagem: guardado por mais tempo, aceitaria um nome
+/// que já mudou.
+///
+/// Só ficam os nomes que serão procurados, e deles só um resumo de 8 bytes: a RAM
+/// depende do que está em cache, e não do tamanho das pastas. O item já foi achado
+/// pelas regras do volume, e uma colisão só importaria entre duas grafias dele.
+#[derive(Default)]
+pub struct Names {
+    wanted: HashSet<u64>,
+    folders: HashMap<u64, Listing>,
+    /// Ocupação de `folders`, em nomes.
+    size: usize,
+    round: u32,
+}
+
+/// O que há em uma pasta, entre os nomes procurados.
+struct Listing {
+    /// Versão da pasta antes de ser lida.
+    stamp: Stamp,
+    /// Em ordem.
+    found: Vec<u64>,
+    /// Quando `stamp` foi conferido pela última vez.
+    round: u32,
+}
+
+impl Names {
+    /// `path` será procurado: um nome ou um caminho relativo.
+    pub fn want(&mut self, path: &str) {
+        let parts = path.split('/').map(|part| digest_of(part.as_bytes()));
+        self.wanted.extend(parts);
+    }
+
+    /// O que for conferido a partir daqui precisa ser posterior a este momento. Uma
+    /// pasta que não mudou não é lida de novo.
+    pub fn renew(&mut self) {
+        self.round += 1;
+    }
+
+    /// O nome está gravado assim em `dir`? `None` se ele não era esperado.
+    fn has(&mut self, dir: &Dir, name: &[u8]) -> Result<Option<bool>, DiskError> {
+        let name = digest_of(name);
+        if !self.wanted.contains(&name) {
+            return Ok(None);
+        }
+        let place = place_of(&dir.0.path);
+        if let Some(listing) = self.folders.get_mut(&place) {
+            let is_found = listing.found.binary_search(&name).is_ok();
+            if is_found && listing.round == self.round {
+                return Ok(Some(true));
+            }
+            // Um item que falta pode ter sido criado depois da leitura.
+            if listing.stamp == dir.stamp()? {
+                listing.round = self.round;
+                return Ok(Some(is_found));
+            }
+        }
+        let listing = self.list(dir)?;
+        let is_found = listing.found.binary_search(&name).is_ok();
+        self.keep(place, listing);
+        Ok(Some(is_found))
+    }
+
+    fn list(&self, dir: &Dir) -> Result<Listing, DiskError> {
+        let stamp = dir.stamp()?;
+        let mut found = Vec::new();
+        for entry in dir.entries()? {
+            let name = digest_of(entry?.file_name().to_bytes());
+            if self.wanted.contains(&name) {
+                found.push(name);
+            }
+        }
+        found.sort_unstable();
+        Ok(Listing {
+            stamp,
+            found,
+            round: self.round,
+        })
+    }
+
+    /// Os itens vêm em ordem de caminho: ao passar do limite, as pastas anteriores
+    /// dificilmente voltam a ser procuradas.
+    fn keep(&mut self, place: u64, listing: Listing) {
+        let size = |it: &Listing| it.found.len() + FOLDER_NAMES;
+        if let Some(old) = self.folders.remove(&place) {
+            self.size -= size(&old);
+        }
+        if self.size + size(&listing) > NAMES_MAX {
+            self.folders = HashMap::new();
+            self.size = 0;
+        }
+        self.size += size(&listing);
+        self.folders.insert(place, listing);
+    }
+}
+
+fn digest_of(name: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(name);
+    hasher.finish()
+}
+
 /// Arquivo comum encontrado, ainda fechado.
 pub struct FoundFile {
     parent: Dir,
@@ -280,21 +386,36 @@ impl Dir {
     /// Acha o que houver em `path`, relativo a esta pasta, seguindo links que
     /// não saiam do limite.
     pub fn find(&self, path: impl AsRef<Path>) -> Result<Found, DiskError> {
-        self.find_by(path.as_ref(), Match::System)
+        self.find_by(path.as_ref(), Match::System, None)
     }
 
     /// [`Self::find`] de um caminho vindo do cliente: cada nome precisa ser
     /// idêntico ao gravado no disco. O destino de um link, escrito pelo autor do
     /// conteúdo, segue as regras do volume.
     pub fn find_exact(&self, path: impl AsRef<Path>) -> Result<Found, DiskError> {
-        self.find_by(path.as_ref(), Match::Exact)
+        self.find_exact_in(path, None)
     }
 
-    fn find_by(&self, path: &Path, names: Match) -> Result<Found, DiskError> {
+    /// [`Self::find_exact`] em uma checagem de muitos itens, com os nomes que ela já
+    /// leu.
+    pub fn find_exact_in(
+        &self,
+        path: impl AsRef<Path>,
+        known: Option<&mut Names>,
+    ) -> Result<Found, DiskError> {
+        self.find_by(path.as_ref(), Match::Exact, known)
+    }
+
+    fn find_by(
+        &self,
+        path: &Path,
+        names: Match,
+        mut known: Option<&mut Names>,
+    ) -> Result<Found, DiskError> {
         let mut attempt = 1;
         loop {
             let mut links = 0;
-            match self.walk(path, names, &mut links) {
+            match self.walk(path, names, known.as_deref_mut(), &mut links) {
                 // Um ConfigMap do Kubernetes troca o link `..data` e apaga a
                 // pasta anterior: o destino pode sumir no meio do caminho.
                 Err(DiskError::Missing | DiskError::Refused(NO_TARGET))
@@ -331,8 +452,9 @@ impl Dir {
     ///
     /// Em um volume que diferencia maiúsculas, o caso comum em produção, custa uma
     /// chamada ao sistema: se o nome com as letras trocadas não existe, o achado é
-    /// o pedido. Só quando isso não decide a pasta é lida.
-    fn has_exact(&self, name: &OsStr) -> Result<bool, DiskError> {
+    /// o pedido. Só quando isso não decide a pasta é lida, ou vale o que `known` leu
+    /// dela.
+    fn has_exact(&self, name: &OsStr, known: Option<&mut Names>) -> Result<bool, DiskError> {
         let name = name.as_bytes();
         if name.is_ascii() && name.iter().any(u8::is_ascii_alphabetic) {
             let swapped: Vec<u8> = name
@@ -347,7 +469,12 @@ impl Dir {
                 return Ok(true);
             }
         }
-        for entry in fs::Dir::read_from(&self.0.fd)? {
+        if let Some(known) = known
+            && let Some(is_found) = known.has(self, name)?
+        {
+            return Ok(is_found);
+        }
+        for entry in self.entries()? {
             if entry?.file_name().to_bytes() == name {
                 return Ok(true);
             }
@@ -355,7 +482,20 @@ impl Dir {
         Ok(false)
     }
 
-    fn walk(&self, path: &Path, names: Match, links: &mut usize) -> Result<Found, DiskError> {
+    /// Itens da pasta, na ordem do volume.
+    fn entries(&self) -> Result<fs::Dir, DiskError> {
+        #[cfg(test)]
+        testing::LISTINGS.set(testing::LISTINGS.get() + 1);
+        Ok(fs::Dir::read_from(&self.0.fd)?)
+    }
+
+    fn walk(
+        &self,
+        path: &Path,
+        names: Match,
+        mut known: Option<&mut Names>,
+        links: &mut usize,
+    ) -> Result<Found, DiskError> {
         const OUTSIDE: DiskError = DiskError::Refused("the link leaves the allowed folder");
         // O próximo item fica no fim.
         let mut pending = Vec::new();
@@ -381,7 +521,10 @@ impl Dir {
             };
             let stat = fs::statat(&current.0.fd, &name, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|errno| explain(errno.into()))?;
-            if names == Match::Exact && !is_target && !current.has_exact(&name)? {
+            if names == Match::Exact
+                && !is_target
+                && !current.has_exact(&name, known.as_deref_mut())?
+            {
                 return Err(DiskError::Missing);
             }
             match FileType::from_raw_mode(stat.st_mode) {
@@ -453,7 +596,7 @@ impl Dir {
     /// se passarem de `max`, antes de guardar os demais.
     pub fn names(&self, max: usize) -> Result<Vec<OsString>, DiskError> {
         let mut names = Vec::new();
-        for entry in fs::Dir::read_from(&self.0.fd)? {
+        for entry in self.entries()? {
             let entry = entry?;
             let name = entry.file_name().to_bytes();
             if name.starts_with(b".") {
@@ -557,6 +700,23 @@ impl FoundFile {
             attempt += 1;
             thread::sleep(RETRY_DELAY);
         }
+    }
+}
+
+#[cfg(test)]
+pub mod testing {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Pastas lidas por esta thread.
+        pub static LISTINGS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Pastas lidas por `work`.
+    pub fn listings<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let before = LISTINGS.get();
+        let result = work();
+        (result, LISTINGS.get() - before)
     }
 }
 
@@ -792,6 +952,81 @@ mod tests {
             std::fs::create_dir(root.path().join("folder")).unwrap();
             assert!(dir.find_exact("folder").is_ok() && dir.find_exact("Folder").is_ok());
         }
+    }
+
+    /// Os nomes têm acento para que nenhum volume os decida sem ler a pasta.
+    #[test]
+    fn known_names_are_read_once_and_follow_changes() {
+        const SAME: &str = "p\u{e3}o/a\u{e7}\u{e3}o";
+        const OTHER: &str = "p\u{e3}o/A\u{c7}\u{c3}O";
+        let (root, dir) = tree(&[(SAME, "x"), ("p\u{e3}o/\u{e9}", "x")]);
+        let mut names = Names::default();
+        for path in [SAME, OTHER, "p\u{e3}o/\u{e9}", "p\u{e3}o/\u{f1}"] {
+            names.want(path);
+        }
+        let mut read = |path: &str, is_new_round: bool| {
+            if is_new_round {
+                names.renew();
+            }
+            let find = || dir.find_exact_in(path, Some(&mut names)).is_ok();
+            testing::listings(find)
+        };
+        // A pasta e a que está acima dela.
+        assert_eq!(read(SAME, false), (true, 2));
+        assert_eq!(read("p\u{e3}o/\u{e9}", false), (true, 0));
+        assert_eq!(read(OTHER, false), (false, 0));
+        assert_eq!(read(SAME, true), (true, 0));
+
+        // Criado depois da leitura.
+        let path = |name: &str| root.path().join(name);
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(path("p\u{e3}o/\u{f1}"), "x").unwrap();
+        assert_eq!(read("p\u{e3}o/\u{f1}", false), (true, 1));
+
+        // Trocada a grafia, a anterior não vale mais na rodada seguinte.
+        thread::sleep(Duration::from_millis(20));
+        std::fs::rename(path(SAME), path("p\u{e3}o/tmp")).unwrap();
+        std::fs::rename(path("p\u{e3}o/tmp"), path(OTHER)).unwrap();
+        let (is_found, count) = read(SAME, true);
+        assert!(!is_found);
+        // Onde a grafia importa, o volume já não acha a anterior, e só a nova leva a
+        // ler a pasta.
+        assert_eq!(read(OTHER, false), (true, 1 - count));
+
+        // Sem aviso prévio, o nome é conferido direto na pasta.
+        let mut none = Names::default();
+        assert!(dir.find_exact_in(OTHER, Some(&mut none)).is_ok());
+        assert!(dir.find_exact_in(SAME, Some(&mut none)).is_err());
+        assert!(none.folders.is_empty());
+    }
+
+    #[test]
+    fn known_names_have_a_limit() {
+        let (_root, dir) = tree(&[("\u{e9}", ""), ("other", ""), ("another", "")]);
+        let mut names = Names::default();
+        names.want("\u{e9}");
+        assert!(dir.find_exact_in("\u{e9}", Some(&mut names)).is_ok());
+        // Só o que se procura fica na RAM.
+        let listing = names.folders.values().next().unwrap();
+        assert_eq!((listing.found.len(), names.size), (1, 1 + FOLDER_NAMES));
+
+        let stamp = dir.stamp().unwrap();
+        let listing = |length| Listing {
+            stamp,
+            found: vec![0; length],
+            round: 0,
+        };
+        let mut most = 0;
+        for place in 0..100 {
+            names.keep(place, listing(NAMES_MAX / 10));
+            // A mesma pasta, lida de novo, conta uma vez.
+            names.keep(place, listing(NAMES_MAX / 10));
+            assert!(names.size <= NAMES_MAX);
+            let sizes = names.folders.values().map(|it| it.found.len());
+            assert_eq!(names.size, sizes.map(|it| it + FOLDER_NAMES).sum::<usize>());
+            most = most.max(names.folders.len());
+        }
+        assert!(most > 1);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    disk::{Content, DENIED, Dir, DiskError, Found, FoundFile, NO_TARGET, Stamp, Trace},
+    disk::{Content, DENIED, Dir, DiskError, Found, FoundFile, NO_TARGET, Names, Stamp, Trace},
     guard::Guards,
     model::Limits,
     node::{self, Format, Node},
@@ -408,15 +408,16 @@ impl Folder {
     }
 
     /// [`Self::item`] de um arquivo da pasta `folder` cujo nome vem do cliente e
-    /// precisa ser idêntico ao do disco.
+    /// precisa ser idêntico ao do disco. `known` é o de [`Dir::find_exact_in`].
     pub fn item_exact(
         &self,
         folder: &str,
         name: &str,
         format: Format,
+        known: Option<&mut Names>,
     ) -> Result<Option<Item>, DiskError> {
         let base = self.dir.find_dir(folder);
-        let found = base.and_then(|base| base.find_exact(name));
+        let found = base.and_then(|base| base.find_exact_in(name, known));
         self.item_by(&format!("{folder}/{name}"), format, found)
     }
 

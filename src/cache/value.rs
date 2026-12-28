@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::content::{
-    disk::{DiskError, Stamp},
+    disk::{DiskError, Names, Stamp},
     footprint::{Footprint, block, shared},
     model::Prompt,
     prompts::{self, Body, BodyVersion, Instructions, InstructionsVersion, Prompts},
@@ -250,6 +250,9 @@ impl ListKind {
 /// Confere o disco sem ler os arquivos. Cada pasta é percorrida uma só vez.
 pub struct Checker<'a> {
     folder: &'a Folder,
+    /// Nomes lidos nesta checagem. Fora do teto do cache, como os outros buffers de
+    /// leitura (005 RF-18), e com limite próprio.
+    names: Names,
     tools: Option<u64>,
     prompts: Option<u64>,
     resources: Option<u64>,
@@ -260,11 +263,37 @@ impl<'a> Checker<'a> {
     pub fn new(folder: &'a Folder) -> Self {
         Self {
             folder,
+            names: Names::default(),
             tools: None,
             prompts: None,
             resources: None,
             skills: None,
         }
+    }
+
+    /// Este resource será conferido.
+    pub fn expect_resource(&mut self, uri: &ResourceUri) {
+        let (ResourceUri::Resource { path } | ResourceUri::Skill { path, .. }) = uri;
+        self.names.want(path);
+    }
+
+    /// Este item em cache será conferido.
+    pub fn expect(&mut self, key: &Key) {
+        match key {
+            Key::File(uri) => self.expect_resource(uri),
+            Key::Prompt(name) => self.names.want(&prompts::file_name(name)),
+            _ => {}
+        }
+    }
+
+    /// O que vier a seguir não pode ser dado como atual por nomes lidos antes.
+    pub fn renew(&mut self) {
+        self.names.renew();
+    }
+
+    /// Versão atual de um resource.
+    pub fn stamp(&mut self, uri: &ResourceUri) -> Result<Option<Stamp>, DiskError> {
+        resources::stamp_in(self.folder, uri, Some(&mut self.names))
     }
 
     /// O que está em cache ainda é o que está no disco?
@@ -273,11 +302,11 @@ impl<'a> Checker<'a> {
         let value = match version {
             Version::File(stamp) => {
                 return Ok(match key {
-                    Key::File(uri) => resources::stamp(folder, uri)? == Some(*stamp),
+                    Key::File(uri) => self.stamp(uri)? == Some(*stamp),
                     _ => false,
                 });
             }
-            Version::Body(it) => return it.is_current(folder),
+            Version::Body(it) => return it.is_current_in(folder, Some(&mut self.names)),
             Version::Instructions(it) => return it.is_current(folder),
             Version::Whole(value) => value,
         };

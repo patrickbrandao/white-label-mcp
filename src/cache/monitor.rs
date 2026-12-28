@@ -28,7 +28,6 @@ use crate::{
         changes::{Interest, Subscription},
         disk::{DiskError, Stamp, Trace},
         grant::{Grant, Requirement},
-        resources,
         site::Folder,
         source::LoadFailed,
         uri::ResourceUri,
@@ -98,7 +97,7 @@ impl Drop for ForgetOnClose {
 }
 
 /// O que uma checagem confere.
-struct Plan {
+pub struct Plan {
     /// Os itens guardados depois disto não estão em `cached`.
     tick: u64,
     /// Itens em cache que ainda valem, com o identificador de cada um.
@@ -114,7 +113,7 @@ fn secret_dir(file: &Path) -> Option<PathBuf> {
 
 /// O que ela encontrou.
 #[derive(Default)]
-struct Findings {
+pub struct Findings {
     /// O de [`Plan`].
     tick: u64,
     /// Pastas a acompanhar além das percorridas.
@@ -126,6 +125,13 @@ struct Findings {
     again: bool,
     /// Algo não pôde ser conferido.
     failed: bool,
+}
+
+impl Findings {
+    #[cfg(test)]
+    pub fn stale_items(&self) -> usize {
+        self.stale.len()
+    }
 }
 
 impl Store {
@@ -158,14 +164,16 @@ impl Store {
         (self.refresh() == RefreshMode::Poll).then(|| Instant::now() + self.refresh_interval)
     }
 
-    /// Um item entrou no cache.
-    pub fn after_load(self: &Arc<Self>, shelf: &mut Shelf, name: &Name) {
+    /// Um item foi lido. Pode não ter ficado no cache, se não coube.
+    pub fn after_load(self: &Arc<Self>, shelf: &mut Shelf, name: &Name, key: &Key) {
         // Um item maior que o teto não cria o estado.
         let Some(state) = shelf.servers.get_mut(name) else {
             return;
         };
         self.ensure_monitor(state, name);
-        if self.refresh() == RefreshMode::Watch {
+        // Sem o item no cache, uma checagem não o veria, e a de um canal o leria de
+        // novo, sem fim.
+        if self.refresh() == RefreshMode::Watch && state.peek(key).is_some() {
             // Para passar a acompanhar as pastas do item novo.
             state.check_by(Instant::now() + WATCH_DELAY);
         }
@@ -341,7 +349,7 @@ impl Store {
         }
     }
 
-    fn plan(&self, name: &Name, id: u64) -> Option<Plan> {
+    pub fn plan(&self, name: &Name, id: u64) -> Option<Plan> {
         let mut shelf = self.shelf();
         let tick = shelf.tick();
         let state = shelf.same_state(name, id)?;
@@ -381,7 +389,15 @@ impl Store {
             Ok(None) => true,
             Err(LoadFailed) => false,
         };
-        if !is_settled && let Some(state) = self.shelf().same_state(name, id) {
+        let is_watching = self.refresh() == RefreshMode::Watch;
+        let mut shelf = self.shelf();
+        let Some(state) = shelf.same_state(name, id) else {
+            return;
+        };
+        // Se não coube no cache, a pasta do destino de um link ou do segredo não é
+        // acompanhada, e uma mudança nela não geraria aviso.
+        let is_unwatched = is_watching && state.peek(&Key::Server).is_none();
+        if !is_settled || is_unwatched {
             // Fora de `poll`, nada mais traria a checagem de volta.
             state.check_by(Instant::now() + self.refresh_interval);
         }
@@ -467,14 +483,20 @@ impl Plan {
     /// O que gera avisos vem antes: um item em cache só é dado como atual depois
     /// disso, e o aviso de uma mudança nunca sai com a versão antiga no ar. As
     /// listas ficam no meio porque `checker` guarda o que elas viram das pastas.
-    fn run(self, folder: &Folder) -> Findings {
+    pub fn run(self, folder: &Folder) -> Findings {
         let mut checker = Checker::new(folder);
         let mut findings = Findings {
             tick: self.tick,
             ..Findings::default()
         };
+        for uri in &self.followed {
+            checker.expect_resource(uri);
+        }
+        for (key, ..) in &self.cached {
+            checker.expect(key);
+        }
         for uri in self.followed {
-            match resources::stamp(folder, &uri) {
+            match checker.stamp(&uri) {
                 Ok(stamp) => findings.followed.push((uri, stamp)),
                 Err(_) => findings.failed = true,
             }
@@ -485,6 +507,7 @@ impl Plan {
                 Err(_) => findings.failed = true,
             }
         }
+        checker.renew();
         for (key, id, version) in self.cached {
             if let Version::Whole(Value::Opened(opened)) = &version {
                 let secret = opened.loaded.token_file.as_deref();

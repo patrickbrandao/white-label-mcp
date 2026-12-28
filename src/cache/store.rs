@@ -301,7 +301,7 @@ impl Store {
                     state.mark_stale(key);
                 }
                 is_crowded = delivered.is_err();
-                self.after_load(&mut shelf, name);
+                self.after_load(&mut shelf, name, key);
                 delivered.map(Some)
             }
             Ok((has_folder, Ok(None) | Err(DiskError::Missing))) => {

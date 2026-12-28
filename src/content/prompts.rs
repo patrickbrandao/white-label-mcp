@@ -3,7 +3,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    disk::{DiskError, Stamp},
+    disk::{DiskError, Names, Stamp},
     footprint::block,
     markdown,
     model::{List, Prompt, PromptArgument, PromptInfo, Template, is_item_name},
@@ -179,7 +179,7 @@ pub fn load_body(
     name: &str,
     previous: Option<&Body>,
 ) -> Result<Option<Body>, DiskError> {
-    let Some(item) = body_item(folder, name)? else {
+    let Some(item) = body_item(folder, name, None)? else {
         return Ok(None);
     };
     let prompt = match read(folder, name, &item)? {
@@ -210,16 +210,34 @@ pub struct BodyVersion {
 
 impl BodyVersion {
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
-        let item = body_item(folder, &self.info.name)?;
+        self.is_current_in(folder, None)
+    }
+
+    /// [`Self::is_current`] em uma checagem de muitos itens.
+    pub fn is_current_in(
+        &self,
+        folder: &Folder,
+        known: Option<&mut Names>,
+    ) -> Result<bool, DiskError> {
+        let item = body_item(folder, &self.info.name, known)?;
         Ok(items_signature(&item) == self.signature)
     }
 }
 
-fn body_item(folder: &Folder, name: &str) -> Result<Option<Item>, DiskError> {
+/// Nome do arquivo de um prompt.
+pub fn file_name(name: &str) -> String {
+    format!("{name}{SUFFIX}")
+}
+
+fn body_item(
+    folder: &Folder,
+    name: &str,
+    known: Option<&mut Names>,
+) -> Result<Option<Item>, DiskError> {
     if !is_item_name(name) {
         return Ok(None);
     }
-    folder.item_exact(FOLDER, &format!("{name}{SUFFIX}"), Format::Yaml)
+    folder.item_exact(FOLDER, &file_name(name), Format::Yaml, known)
 }
 
 /// Lê e valida um arquivo. O erro interno, já no log, traz a versão dele.

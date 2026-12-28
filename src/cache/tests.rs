@@ -19,6 +19,7 @@ use super::{
 };
 use crate::content::{
     changes::{Change, Interest, Subscription},
+    disk::testing::listings,
     grant::Grant,
     model::{List, Listed, SKILL_FILE},
     site::testing::{TestFolder, config},
@@ -370,6 +371,62 @@ async fn item_names_must_be_the_ones_on_the_disk() {
     let before = rig.operations();
     read_everything(&active).await;
     assert_eq!(rig.operations(), before);
+}
+
+/// Pastas lidas por uma checagem com `files` itens em cache de cada tipo. O acento
+/// obriga a ler a pasta em qualquer volume; os prompts só aceitam ASCII.
+async fn check_folders(files: usize) -> usize {
+    let mut names = Vec::new();
+    for number in 0..files {
+        names.push(format!("resources/a\u{e7}\u{e3}o{number}.md"));
+        names.push(format!("resources/m\u{ea}s/a\u{e7}\u{e3}o{number}.md"));
+        names.push(format!("prompts/ask{number}.md"));
+        names.push(format!("skills/review/a\u{e7}\u{e3}o{number}.md"));
+    }
+    let skill = skill_text("Reviews");
+    let mut content = vec![("skills/review/SKILL.md", &*skill)];
+    content.extend(names.iter().map(|name| (&**name, "x")));
+    let rig = Rig::new(&content);
+    let handle = rig.open().await;
+    let active = handle.enter();
+    read_everything(&active).await;
+    let followed = |number| uri(&format!("a\u{e7}\u{e3}o{number}.md"));
+    for number in 0..files {
+        let path = format!("a\u{e7}\u{e3}o{number}.md");
+        active.read(&skill_uri(&path)).await.unwrap();
+    }
+    let interest = Interest {
+        uris: (0..files).map(followed).collect(),
+        ..Interest::lists()
+    };
+    let _channel = handle.subscribe(interest).await;
+
+    let store = &rig.source.0;
+    let id = store.shelf().servers[""].id;
+    let check = || {
+        let plan = store.plan(&"".into(), id).unwrap();
+        let folder = rig.folder.open();
+        listings(|| plan.run(&folder))
+    };
+    let (findings, count) = check();
+    assert_eq!(findings.stale_items(), 0);
+
+    // Trocada só a grafia, o item em cache não vale mais, mesmo onde o volume o
+    // acharia pelo nome antigo.
+    let path = |name: &str| rig.folder.path().join("resources").join(name);
+    std::fs::rename(path("a\u{e7}\u{e3}o0.md"), path("tmp")).unwrap();
+    std::fs::rename(path("tmp"), path("A\u{c7}\u{c3}O0.md")).unwrap();
+    // O arquivo, a lista de resources e nada mais.
+    assert_eq!(check().0.stale_items(), 2);
+    count
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_reads_each_folder_a_fixed_number_of_times() {
+    let few = check_folders(3).await;
+    assert_eq!(check_folders(40).await, few);
+    // As listas leem uma vez cada pasta, e os nomes, outra.
+    assert!(few <= 16, "{few}");
 }
 
 /// Um arquivo grande não fica em cache, e a versão é conferida a cada pedido.
@@ -2227,14 +2284,11 @@ mod watch {
         let watcher = rig.source.0.watcher.clone().unwrap();
         until("folders are watched", async || watcher.count() > 0).await;
         let mut last = rig.operations();
-        loop {
+        until("the checks are over", async || {
             sleep(Duration::from_millis(500)).await;
-            let now = rig.operations();
-            if now == last {
-                break;
-            }
-            last = now;
-        }
+            rig.operations() == std::mem::replace(&mut last, rig.operations())
+        })
+        .await;
         assert!(!watcher.has_failed(), "inotify is not available here");
     }
 
@@ -2330,6 +2384,57 @@ mod watch {
             rig.open().await.token().unwrap().expose() == "two"
         })
         .await;
+    }
+
+    /// Um arquivo de servidor que não cabe no cache é relido a cada checagem de um
+    /// canal, e isso não pode provocar outra.
+    #[tokio::test]
+    async fn server_file_over_the_limit_does_not_repeat_the_check() {
+        let long = |token: &str| format!("{token}\ntitle: {}", "x".repeat(900));
+        for limit in ["1KiB", "2KiB"] {
+            let variables = [SINGLE, ("WLM_CACHE_MAX_BYTES", limit)];
+            let rig = rig(&[("server.yaml", &long(OLD))], &variables);
+            let handle = rig.open().await;
+            let _active = handle.enter();
+            let mut old = channel(&handle, "old").await;
+            settle(&rig).await;
+            assert_eq!(rig.source.stats().items, 0, "{limit}");
+            let before = rig.operations();
+            sleep(Duration::from_secs(2)).await;
+            assert_eq!(rig.operations(), before, "{limit}");
+
+            rig.write("server.yaml", long(NEW));
+            let end = async { while old.next().await.is_some() {} };
+            assert!(timeout(LIMIT, end).await.is_ok(), "{limit}");
+        }
+    }
+
+    /// O mesmo, com o token em uma pasta que só seria acompanhada com o arquivo do
+    /// servidor em cache: a troca é notada em um intervalo.
+    #[tokio::test]
+    async fn secret_of_a_server_file_over_the_limit_is_checked_by_interval() {
+        let secret = tempfile::TempDir::new().unwrap();
+        let path = secret.path().join("token");
+        std::fs::write(&path, "old").unwrap();
+        let server = format!("token: {{file: {}}}", path.display());
+        let variables = [
+            SINGLE,
+            ("WLM_CACHE_MAX_BYTES", "1KiB"),
+            ("WLM_REFRESH_INTERVAL", "1s"),
+        ];
+        let rig = rig(&[("server.yaml", &server)], &variables);
+        let handle = rig.open().await;
+        let _active = handle.enter();
+        let mut old = channel(&handle, "old").await;
+        sleep(Duration::from_secs(1)).await;
+        let before = rig.operations();
+        sleep(Duration::from_secs(3)).await;
+        // Por intervalo, a checagem e a leitura do arquivo.
+        let count = rig.operations() - before;
+        assert!((2..=8).contains(&count), "{count}");
+        std::fs::write(&path, "new").unwrap();
+        let end = async { while old.next().await.is_some() {} };
+        assert!(timeout(LIMIT, end).await.is_ok());
     }
 
     /// 005 RF-09: o arquivo do segredo pode ser lido, mas a pasta não pode ser
