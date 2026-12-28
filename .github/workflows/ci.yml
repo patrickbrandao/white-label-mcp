@@ -39,11 +39,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # O histórico inteiro, com origin/main, para conferir se o commit é do main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
-      - name: Conferir com o Cargo.toml
+      - name: Conferir versão, CHANGELOG.md e origem do commit
         run: ./scripts/release.sh check "$GITHUB_REF_NAME"
 
   tests:
@@ -54,6 +56,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Leva segundos e não acessa nenhum registro.
+      - name: Testar as proteções da publicação
+        run: ./scripts/test-release.sh
 
       # O rustup do runner lê versão e componentes de rust-toolchain.toml.
       - name: Instalar o Rust

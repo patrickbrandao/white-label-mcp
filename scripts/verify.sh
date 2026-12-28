@@ -101,11 +101,20 @@ esac
 
 SKIPPED=""  # motivo, quando a etapa não tem o que fazer
 DETAIL=""   # complemento do resultado da etapa no resumo
-skip() { SKIPPED=$1; }
 
 fail() {
   echo "ERRO: $*" >&2
   return 1
+}
+
+# Só o `quick` pode pular uma etapa. O `full` libera versões, e nele uma etapa que
+# não rodou reprova.
+skip() {
+  if [ "$LEVEL" = full ]; then
+    fail "etapa sem o que fazer: $1"
+    return
+  fi
+  SKIPPED=$1
 }
 
 # need <comando> <como instalar>
@@ -531,18 +540,7 @@ step_coverage() {
     }' "$report"
 }
 
-# run_enabled <pasta>: roda <pasta>/run.sh quando <pasta>/ENABLED existir.
-run_enabled() {
-  if [ ! -e "$1/ENABLED" ]; then
-    skip "$1/ENABLED ainda não existe"
-  elif [ ! -f "$1/run.sh" ]; then
-    fail "$1/ENABLED existe, mas falta $1/run.sh"
-  else
-    bash "$1/run.sh"
-  fi
-}
-
-step_conformance() { run_enabled tests/conformance; }
+step_conformance() { bash tests/conformance/run.sh; }
 
 step_dependencies() {
   need cargo-deny "brew install cargo-deny ou cargo install --locked cargo-deny" || return
@@ -552,17 +550,11 @@ step_dependencies() {
 IMAGE_ARCHS=()  # plataformas escolhidas
 
 step_images() {
-  if [ ! -f Dockerfile ]; then
-    skip "Dockerfile ainda não existe"
-  elif [ ! -f scripts/test-image.sh ]; then
-    fail "Dockerfile existe, mas falta scripts/test-image.sh"
-  else
-    need docker "https://docs.docker.com/get-started/get-docker/" &&
-      bash scripts/test-image.sh "${IMAGE_ARCHS[@]}"
-  fi
+  need docker "https://docs.docker.com/get-started/get-docker/" &&
+    bash scripts/test-image.sh "${IMAGE_ARCHS[@]}"
 }
 
-step_load() { run_enabled tests/load; }
+step_load() { bash tests/load/run.sh; }
 
 # --- Execução ----------------------------------------------------------------
 
@@ -627,13 +619,7 @@ step_name() {
   esac
 }
 
-start_step() {
-  local status
-  "step_$1"
-  status=$?
-  printf '%s' "$SKIPPED" >"$WORK/$1.skipped"
-  return "$status"
-}
+start_step() { "step_$1"; }
 
 finish_step() {
   SKIPPED=""
@@ -641,7 +627,6 @@ finish_step() {
   if [ -n "$2" ]; then
     printf '\n==> %s\n' "$(step_name "$1")"
     cat "$WORK/$1.log"
-    [ ! -f "$WORK/$1.skipped" ] || SKIPPED=$(cat "$WORK/$1.skipped")
   fi
   finish "$(step_name "$1")" "$2" "$3"
   [ "$2" = 0 ]

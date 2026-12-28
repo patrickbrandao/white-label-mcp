@@ -4,16 +4,32 @@
 #
 # Compatível com o bash 3.2 do macOS.
 
-# As variáveis existem só para ensaiar com um registro local.
-GHCR=${WLM_TEST_GHCR:-ghcr.io/patrickbrandao/white-label-mcp}
-# shellcheck disable=SC2034 # usada por quem carrega este arquivo
-HUB=${WLM_TEST_HUB:-docker.io/tmsoftbrasil/white-label-mcp}
-[ -z "${WLM_TEST_GHCR:-}${WLM_TEST_HUB:-}" ] || echo "ENSAIO: $GHCR e $HUB" >&2
-
 fail() {
   echo "ERRO: $*" >&2
   exit 1
 }
+
+# --- Destino ------------------------------------------------------------------
+
+GHCR=ghcr.io/patrickbrandao/white-label-mcp
+HUB=docker.io/tmsoftbrasil/white-label-mcp
+# shellcheck disable=SC2034 # usada por quem carrega este arquivo
+REHEARSAL=""
+
+# WLM_TEST_GHCR e WLM_TEST_HUB trocam os dois registros por locais, para ensaiar.
+# Só uma delas, um valor vazio ou um endereço de fora deixaria parte do ensaio
+# nos registros reais.
+if [ -n "${WLM_TEST_GHCR+x}${WLM_TEST_HUB+x}" ]; then
+  for target in "${WLM_TEST_GHCR:-}" "${WLM_TEST_HUB:-}"; do
+    [[ $target =~ ^(localhost|127\.0\.0\.1|\[::1\]):[0-9]+/[a-z0-9._/-]+$ ]] ||
+      fail "ensaio: WLM_TEST_GHCR e WLM_TEST_HUB precisam das duas, com registro local e porta, como localhost:5000/ghcr; recebido \"$target\""
+  done
+  GHCR=$WLM_TEST_GHCR
+  HUB=$WLM_TEST_HUB
+  # shellcheck disable=SC2034 # idem
+  REHEARSAL=yes
+  echo "ENSAIO: $GHCR e $HUB" >&2
+fi
 
 # --- Versões e tags -----------------------------------------------------------
 
@@ -65,23 +81,25 @@ retry() {
   return 1
 }
 
-# Imprime o JSON da imagem, ou nada se a tag não existir. Só a resposta "não
-# encontrada" conta como inexistente: uma falha de rede ou de acesso não pode
-# liberar a escrita por cima de uma versão.
+# Imprime o JSON da imagem, ou nada se a tag não existir. Só a resposta de que a
+# própria referência não foi encontrada conta como inexistente. Uma falha de rede
+# ou de acesso, ou a falta de uma parte da imagem ("failed to copy: ... not
+# found: not found"), não pode liberar a escrita por cima de uma versão.
 inspect_or_absent() {
-  local answer
+  local answer json
   if answer=$(docker buildx imagetools inspect "$1" --format '{{json .}}' 2>&1); then
     # Avisos do buildx podem vir antes do JSON.
-    sed -n '/^{/,$p' <<< "$answer"
+    json=$(sed -n '/^{/,$p' <<< "$answer")
+    if [ -n "$json" ]; then
+      echo "$json"
+      return
+    fi
+    answer="resposta sem o JSON da imagem: $answer"
+  elif [ "${answer##*$'\n'}" = "ERROR: $1: not found" ]; then
     return
   fi
-  case "$answer" in
-    *": not found") ;;
-    *)
-      echo "$answer" >&2
-      return 1
-      ;;
-  esac
+  echo "$answer" >&2
+  return 1
 }
 
 # image <referência>: o JSON da imagem ou nada. Encerra se o registro falhar;

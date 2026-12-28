@@ -2,13 +2,16 @@
 # Publicação de uma versão no GHCR (specs/009-imagens-e-distribuicao.md, RF-03).
 #
 # Uso: scripts/release.sh version           versão do Cargo.toml
-#      scripts/release.sh check <vX.Y.Z>    a tag do Git confere com o projeto?
+#      scripts/release.sh check <vX.Y.Z>    o commit atual pode receber a tag?
 #      scripts/release.sh tags <X.Y.Z>      tags das imagens da versão
 #      scripts/release.sh notes <X.Y.Z>     texto da versão no CHANGELOG.md
 #      scripts/release.sh publish <vX.Y.Z> <pasta>
 #
+# check    Exige a mesma versão no Cargo.toml e no Cargo.lock, a seção dela no
+#          CHANGELOG.md, com data e texto, e um commit que já esteja em origin/main.
 # publish  Usa as imagens que scripts/test-image.sh aprovou e guardou na pasta.
-#          Nada é construído de novo. Só o CI o chama, em uma tag de versão.
+#          Nada é construído de novo. Só roda no CI, em uma tag de versão, ou em um
+#          ensaio com registro local (ver scripts/release-common.sh).
 #
 # X.Y.Z e X.Y.Z-full nunca são sobrescritas. Se já existirem com o mesmo commit,
 # são de uma publicação interrompida: ficam como estão, e o que falta é
@@ -66,8 +69,26 @@ notes() {
     /^## / || /^\[[^]]+\]: / { found = 0 }
     found && (started || NF) { started = 1; print }
   ' CHANGELOG.md)
-  [ -n "$text" ] || fail "o CHANGELOG.md não tem texto na seção \"## [$1]\""
+  # Só subtítulos não contam como texto.
+  grep -qv -e '^#' -e '^[[:space:]]*$' <<< "$text" ||
+    fail "o CHANGELOG.md não tem texto na seção \"## [$1]\""
   echo "$text"
+}
+
+# require_dated_section <X.Y.Z>
+require_dated_section() {
+  local heading day='[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+  heading=$(grep -F "## [$1]" CHANGELOG.md) || fail "o CHANGELOG.md não tem a seção \"## [$1] - AAAA-MM-DD\""
+  # O título é conferido por inteiro; duas seções da mesma versão não passam.
+  [[ ${heading#"## [$1]"} =~ ^\ -\ $day$ ]] ||
+    fail "no CHANGELOG.md, a seção precisa ser uma só, \"## [$1] - AAAA-MM-DD\"; encontrado: $heading"
+  notes "$1" > /dev/null
+}
+
+# Sem origin/main ou sem histórico, como em um checkout raso, também falha.
+require_main() {
+  git merge-base --is-ancestor HEAD origin/main ||
+    fail "o commit $(git rev-parse --short HEAD) não está em origin/main; a tag de versão sai só do main"
 }
 
 # --- Publicação ---------------------------------------------------------------
@@ -179,6 +200,8 @@ case "$#:${1:-}" in
   1:version) cargo_version ;;
   2:check)
     VERSION=$(version_of "$2")
+    require_dated_section "$VERSION"
+    require_main
     echo "versão $VERSION"
     ;;
   2:tags)
@@ -190,6 +213,8 @@ case "$#:${1:-}" in
     notes "$2"
     ;;
   3:publish)
+    [ -n "$REHEARSAL" ] || [ "${GITHUB_ACTIONS:-}" = true ] ||
+      fail "publicar no GHCR é tarefa do CI; para ensaiar, defina WLM_TEST_GHCR e WLM_TEST_HUB com um registro local"
     VERSION=$(version_of "$2")
     REVISION=$(git rev-parse HEAD)
     IMAGES=$3

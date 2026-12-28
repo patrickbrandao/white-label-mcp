@@ -30,6 +30,12 @@ for variant in minimal full; do
       echo "ERRO: o Grype não conseguiu ler $1/$variant-$arch.tar" >&2
       exit 1
     }
+    # Uma saída vazia, cortada ou de outra coisa também não é uma imagem limpa.
+    jq -es 'length == 1 and (.[0] | .source.type == "image" and (.matches | type == "array"))' \
+      "$WORK/scan.json" > /dev/null || {
+      echo "ERRO: resultado ilegível do Grype para $1/$variant-$arch.tar" >&2
+      exit 1
+    }
     jq -r --arg image "$variant, linux/$arch" '
       def severity($name): [.matches[] | select(.vulnerability.severity == $name)];
       (severity("Critical") + severity("High")
@@ -42,9 +48,14 @@ for variant in minimal full; do
     critical=$((critical + $(jq '[.matches[] | select(.vulnerability.severity == "Critical")] | length' "$WORK/scan.json")))
   done
 done
+images=$(grep -c '^| [a-z]*, linux/' "$WORK/summary.md") || true
 
 cat "$WORK/summary.md"
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || cat "$WORK/summary.md" >> "$GITHUB_STEP_SUMMARY"
+if [ "$images" -ne 4 ]; then
+  echo "ERRO: $images imagens examinadas; eram esperadas 4" >&2
+  exit 1
+fi
 if [ "$critical" -gt 0 ]; then
   echo "ERRO: há falhas críticas com correção disponível: $critical" >&2
   exit 1
