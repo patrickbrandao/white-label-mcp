@@ -3,6 +3,9 @@
 Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versões [SemVer](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
+### Segurança
+- O nome na URL precisa ser idêntico ao da pasta. Em volumes que não diferenciam maiúsculas, como os do Docker Desktop no macOS, outra grafia do nome abria um servidor protegido por alguns segundos quando o `server.yaml` sumia. Afeta a 0.1.1.
+- Um token digitado no lugar errado em `server.json` ou `server.yaml` não aparece mais no log.
 
 ## [0.1.1] - 2026-12-27
 Primeira versão com imagens publicadas, para uso inicial.
