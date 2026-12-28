@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{
-    disk::{Content, DENIED, Dir, DiskError, Found, FoundFile, Stamp, TOO_MANY, Trace},
+    disk::{Content, DENIED, Dir, DiskError, Found, FoundFile, NO_TARGET, Stamp, Trace},
     guard::Guards,
     model::Limits,
     node::{self, Format, Node},
@@ -28,6 +28,10 @@ const RESERVED_NAMES: [&str; 5] = ["mcp", "sse", "messages", "healthz", "metrics
 /// Itens de um servidor MCP que decidem o modo (003 RF-07).
 const MODE_FILES: [&str; 3] = ["INSTRUCTIONS.md", "tools.json", "tools.yaml"];
 const MODE_DIRS: [&str; 4] = ["tools", "skills", "prompts", "resources"];
+/// Arquivos centrais de um servidor MCP, em JSON ou YAML.
+const CENTRAL: [&str; 3] = ["server", "tools", "resources"];
+/// Extensões que só valem em minúsculas (003 RF-02).
+const EXTENSIONS: [&str; 3] = ["json", "yaml", "yml"];
 /// Menor teto de itens por pasta, para caches muito pequenos.
 const ITEMS_MIN: usize = 1024;
 
@@ -107,7 +111,10 @@ impl Site {
         let root = Dir::open(&self.root, trace).map_err(DiskError::Failed)?;
         let dir = if self.multi {
             let found = root.find_dir(name);
-            if matches!(found, Err(DiskError::Missing)) {
+            if matches!(
+                found,
+                Err(DiskError::Missing | DiskError::Refused(NO_TARGET))
+            ) {
                 self.guards.folder_missing(name);
             }
             found?
@@ -141,6 +148,11 @@ impl Site {
         for name in root.names(self.max_items)? {
             match root.find(&name) {
                 Ok(Found::Dir(_)) | Err(DiskError::Failed(_) | DiskError::Refused(DENIED)) => {}
+                // Não se sabe se seria a pasta de um servidor.
+                Err(DiskError::Refused(NO_TARGET)) => {
+                    journal.invalid(&name.to_string_lossy(), None, NO_TARGET);
+                    continue;
+                }
                 _ => continue,
             }
             match name.to_str() {
@@ -183,11 +195,29 @@ fn detect_mode(root: &Dir) -> (bool, &'static str) {
     }
 }
 
+/// Só os nomes decidem: um link quebrado é um item inválido, e não um ausente
+/// (003 RF-04).
 fn has_server_items(dir: &Dir) -> bool {
-    MODE_FILES
-        .iter()
-        .any(|name| matches!(dir.find(name), Ok(Found::File(_))))
-        || MODE_DIRS.iter().any(|name| dir.find_dir(name).is_ok())
+    MODE_FILES.iter().any(|name| {
+        matches!(
+            dir.find(name),
+            Ok(Found::File(_)) | Err(DiskError::Refused(NO_TARGET))
+        )
+    }) || MODE_DIRS.iter().any(|name| {
+        matches!(
+            dir.find_dir(name),
+            Ok(_) | Err(DiskError::Refused(NO_TARGET))
+        )
+    })
+}
+
+/// O nome tem uma das extensões aceitas, mas com maiúsculas?
+fn has_uppercase_extension(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        EXTENSIONS
+            .iter()
+            .any(|it| extension.eq_ignore_ascii_case(it) && extension != *it)
+    })
 }
 
 /// Pasta aberta de um servidor MCP, durante uma operação.
@@ -247,7 +277,35 @@ impl Folder {
     /// Subpasta de conteúdo cujos caminhos vêm do cliente (`resources` e
     /// `skills`). Nada fora dela é alcançado por meio dela, nem por links.
     pub fn content(&self, name: &str) -> Result<Dir, DiskError> {
-        Ok(self.dir.confined().find_dir(name)?.confined())
+        let found = self.dir.confined().find_dir(name);
+        found
+            .map(|dir| dir.confined())
+            .map_err(|error| self.closed(name, error))
+    }
+
+    /// A falha ao abrir ou listar uma pasta de itens. Se ela existe, vale o que
+    /// está em cache, e não uma lista vazia ou incompleta: o cliente descartaria
+    /// o que já conhece (005 RF-16 e RF-18).
+    fn closed(&self, folder: &str, error: DiskError) -> DiskError {
+        match error {
+            DiskError::Refused(reason) => {
+                self.journal().invalid(folder, None, reason);
+                DiskError::Closed
+            }
+            error => self.failed(folder, error),
+        }
+    }
+
+    /// A falha ao procurar um item em `dir`, a pasta `folder` já aberta. Se é a
+    /// própria pasta que não dá acesso a eles, o item não tem culpa.
+    pub fn explain(&self, folder: &str, dir: &Dir, error: DiskError) -> DiskError {
+        match error {
+            DiskError::Refused(DENIED) => match dir.check() {
+                Err(error) => self.closed(folder, error),
+                Ok(()) => DiskError::Refused(DENIED),
+            },
+            error => error,
+        }
     }
 
     /// Acha um arquivo de definição. `None` se não existir.
@@ -255,7 +313,16 @@ impl Folder {
         let stamp = match self.dir.find_file(file) {
             Ok(found) => Ok(found.stamp),
             Err(DiskError::Missing) => return Ok(None),
-            Err(DiskError::Refused(reason)) => Err(reason),
+            Err(DiskError::Refused(reason)) => {
+                if let Some((folder, _)) = file.rsplit_once('/') {
+                    // Só depois de uma recusa, para não custar nada no caso comum.
+                    match self.dir.find_dir(folder).and_then(|dir| dir.check()) {
+                        Ok(()) | Err(DiskError::Missing) => {}
+                        Err(error) => return Err(self.closed(folder, error)),
+                    }
+                }
+                Err(reason)
+            }
             Err(error) => return Err(self.failed(file, error)),
         };
         let file = file.to_owned();
@@ -289,6 +356,38 @@ impl Folder {
         Ok(())
     }
 
+    /// Avisa dos arquivos centrais ignorados por terem a extensão em maiúsculas.
+    /// Lista a pasta só quando ela muda: no caso comum, é uma chamada ao sistema.
+    pub fn warn_ignored(&self) {
+        let journal = self.journal();
+        let Ok(stamp) = self.dir.stamp() else { return };
+        if !journal.is_new_folder(&self.name, stamp) {
+            return;
+        }
+        let Ok(names) = self.dir.names(self.site.max_items) else {
+            return;
+        };
+        for name in names.iter().filter_map(|name| name.to_str()) {
+            let is_central = |(stem, _)| CENTRAL.contains(&stem);
+            if !has_uppercase_extension(name) || !name.rsplit_once('.').is_some_and(is_central) {
+                continue;
+            }
+            // Em um volume que não diferencia maiúsculas, como os do macOS e do
+            // Windows, o arquivo é achado pelo nome certo, e está em uso.
+            let expected = name.to_ascii_lowercase();
+            let is_used =
+                !names.iter().any(|it| *it == *expected) && self.dir.find(&expected).is_ok();
+            if !is_used {
+                self.warn_uppercase(name);
+            }
+        }
+    }
+
+    fn warn_uppercase(&self, file: &str) {
+        let reason = "the extension must be in lowercase";
+        self.journal().warn("extension_ignored", file, None, reason);
+    }
+
     /// Acha as definições de uma pasta, um item por nome, em ordem.
     pub fn definitions(&self, folder: &str) -> Result<Vec<(String, Item)>, DiskError> {
         let mut stems: Vec<String> = Vec::new();
@@ -298,6 +397,8 @@ impl Folder {
                 .find_map(|suffix| name.strip_suffix(suffix));
             if let Some(stem) = stem {
                 stems.push(stem.to_owned());
+            } else if has_uppercase_extension(&name) {
+                self.warn_uppercase(&format!("{folder}/{name}"));
             }
         }
         stems.sort_unstable();
@@ -311,8 +412,8 @@ impl Folder {
         Ok(items)
     }
 
-    /// Nomes em uma pasta de definições. Vazio se ela não existir; falha se
-    /// passar de [`Site::max_items`].
+    /// Nomes em uma pasta de definições. Vazio se ela não existir; falha se não
+    /// puder ser lida ou se passar de [`Site::max_items`].
     pub fn file_names(&self, folder: &str) -> Result<Vec<String>, DiskError> {
         let names = self
             .dir
@@ -320,16 +421,8 @@ impl Folder {
             .and_then(|dir| dir.names(self.site.max_items));
         let names = match names {
             Ok(names) => names,
-            Err(DiskError::Failed(error)) => {
-                return Err(self.failed(folder, DiskError::Failed(error)));
-            }
-            // Uma lista vazia ou incompleta faria o cliente descartar o que já
-            // conhece (005 RF-18).
-            Err(error @ DiskError::Refused(TOO_MANY)) => return Err(self.failed(folder, error)),
-            Err(error) => {
-                self.journal().disk(folder, None, &error);
-                return Ok(Vec::new());
-            }
+            Err(DiskError::Missing) => return Ok(Vec::new()),
+            Err(error) => return Err(self.closed(folder, error)),
         };
         let texts = names.into_iter().filter_map(|name| {
             let text = name.to_str().map(str::to_owned);
@@ -373,6 +466,12 @@ impl Folder {
                 "the file is larger than WLM_CACHE_MAX_FILE".to_owned(),
             ),
             Err(DiskError::Refused(reason)) => invalid(None, reason.to_owned()),
+            // Apagado ou em troca depois de achado: vale a versão anterior até a
+            // próxima leitura, que verá qual dos dois é o caso.
+            Err(DiskError::Missing) => {
+                let error = io::Error::new(io::ErrorKind::NotFound, "the file is being replaced");
+                Err(self.failed(&item.file, DiskError::Failed(error)))
+            }
             Err(error) => Err(self.failed(&item.file, error)),
         }
     }
@@ -537,6 +636,28 @@ mod tests {
         // Nem ocultos, nem nomes inválidos, nem arquivo no lugar de pasta.
         assert!(!mode(&[(".acme/tools.json", ""), ("mcp/tools.json", "")]));
         assert!(!mode(&[("acme/tools", "")]));
+    }
+
+    /// 003 RF-04 e RF-07: um link quebrado conta pelo nome, como o arquivo que ele
+    /// seria. `server.yaml` não decide o modo, quebrado ou não.
+    #[test]
+    fn broken_links_count_for_the_mode() {
+        let detect = |links: &[&str], files: &[(&str, &str)]| {
+            let folder = TestFolder::new(files);
+            for link in links {
+                folder.link("none", link);
+            }
+            let site = Site::new(&config(folder.path(), &[])).unwrap();
+            site.multi
+        };
+        let acme = [("acme/tools/x", "")];
+        assert!(detect(&["server.yaml"], &acme));
+        assert!(!detect(&["server.yaml"], &[]));
+        for name in ["tools.json", "INSTRUCTIONS.md", "prompts"] {
+            assert!(!detect(&[name], &acme), "{name}");
+            assert!(detect(&[&format!("acme/{name}")], &[]), "{name}");
+        }
+        assert!(!detect(&["acme"], &[]));
     }
 
     #[test]

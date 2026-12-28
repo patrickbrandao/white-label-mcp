@@ -26,6 +26,8 @@ mcp_tests! {
         missing_secret_makes_the_server_unavailable,
         invalid_token_declaration_makes_the_server_unavailable,
         removed_file_does_not_open_a_server_never_used,
+        broken_link_does_not_open_the_server,
+        lost_link_target_does_not_open_the_server,
     ]
     once: [
         tokens_belong_to_one_server,
@@ -314,6 +316,82 @@ async fn removed_file_does_not_open_a_server_never_used(mode: Mode) {
     let server = mode.builder(content("name: acme\n")).start().await;
     server.content().remove("server.yaml");
     assert_eq!(status(&server.mcp()).await, 200);
+}
+
+const NO_TARGET: &str = "the link target does not exist";
+
+/// Erros de link quebrado em `file`.
+fn broken_links(logs: &[Value], file: &str) -> usize {
+    let is_broken = |event: &&Value| {
+        event["level"] == "error" && event["file"] == file && event["reason"] == NO_TARGET
+    };
+    logs.iter().filter(is_broken).count()
+}
+
+/// 003 RF-04: um link sem destino é um arquivo inválido, e não um ausente.
+async fn broken_link_does_not_open_the_server(mode: Mode) {
+    for (file, neighbor) in [
+        ("server.yaml", None),
+        ("server.json", None),
+        ("server.json", Some("server.yaml")),
+    ] {
+        let mut content = content("").link(file, "..data/server.yaml");
+        if let Some(neighbor) = neighbor {
+            content = content.file(neighbor, "name: open\n");
+        }
+        let server = mode.fast(content).start().await;
+        let endpoint = server.mcp();
+        for endpoint in [&endpoint, &endpoint.token(LOCAL), &endpoint] {
+            assert_eq!(status(endpoint).await, 503, "{file}, {neighbor:?}");
+        }
+        // JSON também é YAML.
+        let text = format!(r#"{{"token": {{"value": "{LOCAL}"}}}}"#);
+        server.content().write("..data/server.yaml", text);
+        eventually("a correção não apareceu", async || {
+            match status(&endpoint).await {
+                401 => Some(()),
+                found => {
+                    assert_eq!(found, 503, "{file}, {neighbor:?}");
+                    None
+                }
+            }
+        })
+        .await;
+        assert_eq!(status(&endpoint.token(LOCAL)).await, 200);
+        let logs = server.stop().await.logs;
+        assert_eq!(broken_links(&logs, file), 1, "{logs:#?}");
+    }
+}
+
+/// 005 RF-16: com o servidor em uso, vale a versão anterior.
+async fn lost_link_target_does_not_open_the_server(mode: Mode) {
+    let content = content("")
+        .file("..data/server.yaml", format!("token:\n  value: {LOCAL}\n"))
+        .link("server.yaml", "..data/server.yaml");
+    let server = mode.fast(content).start().await;
+    let endpoint = server.mcp();
+    let is_protected = async || {
+        assert_eq!(status(&endpoint).await, 401);
+        assert_eq!(status(&endpoint.token(LOCAL)).await, 200);
+    };
+    is_protected().await;
+    server.content().remove("..data/server.yaml");
+    eventually("o erro não foi registrado", async || {
+        is_protected().await;
+        (broken_links(&server.logs(), "server.yaml") > 0).then_some(())
+    })
+    .await;
+    is_protected().await;
+    server
+        .content()
+        .write("..data/server.yaml", format!("token:\n  value: {WRONG}\n"));
+    eventually("o token novo não vale", async || {
+        assert_eq!(status(&endpoint).await, 401);
+        (status(&endpoint.token(WRONG)).await == 200).then_some(())
+    })
+    .await;
+    let logs = server.stop().await.logs;
+    assert_eq!(broken_links(&logs, "server.yaml"), 1, "{logs:#?}");
 }
 
 /// O mesmo para uma pasta criada com o processo no ar, lida para uma tool de

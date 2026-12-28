@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc, thread, time::Duration};
 use tokio::time::Instant;
 
 use super::{
-    disk::{DiskError, Stamp},
+    disk::{DiskError, NO_TARGET, Stamp},
     guard::Known,
     model::{Identity, Limits},
     node::{Fields, Node},
@@ -68,6 +68,7 @@ struct Declaration {
 pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskError> {
     let guards = &folder.site.guards;
     forget_removed(folder);
+    folder.warn_ignored();
     let (item, is_settled) = settled(folder)?;
     let file = item.as_ref().map_or(FILE, |it| &it.file);
     let format = item.as_ref().map(|it| it.format);
@@ -152,6 +153,7 @@ impl Loaded {
     }
 
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
+        folder.warn_ignored();
         let item = folder.definition(FILE)?;
         let signature = file_signature(item.as_ref(), self.token_file.as_deref());
         Ok(signature == self.signature)
@@ -178,23 +180,27 @@ fn settled(folder: &Folder) -> Result<(Option<Item>, bool), DiskError> {
     settle(folder, may_be_back)
 }
 
-/// Acha o arquivo e espera um pouco se ele acabou de mudar ou, com
-/// `may_be_back`, se ele falta. `false` se ele não parou de mudar: o que foi
-/// achado não basta para abrir o acesso.
-fn settle(folder: &Folder, may_be_back: bool) -> Result<(Option<Item>, bool), DiskError> {
+/// Acha o arquivo e espera um pouco se ele acabou de mudar, se o destino do link
+/// falta ou, com `may_be_back`, se ele falta. `false` se ele não parou de mudar: o
+/// que foi achado não basta para abrir o acesso.
+fn settle(folder: &Folder, mut may_be_back: bool) -> Result<(Option<Item>, bool), DiskError> {
     let mut item = folder.definition(FILE)?;
-    let mut absences = if may_be_back { 1 } else { SETTLE_LOOKS };
+    let mut absences = 1;
     for _ in 0..SETTLE_TRIES {
-        let is_waiting = match &item {
-            Some(item) => item.version().is_some_and(|it| it.is_newer_than(SETTLE)),
-            None => absences < SETTLE_LOOKS,
+        let is_absent = item.as_ref().is_none_or(|it| it.stamp == Err(NO_TARGET));
+        may_be_back |= item.is_some();
+        let is_waiting = if is_absent {
+            may_be_back && absences < SETTLE_LOOKS
+        } else {
+            let version = item.as_ref().and_then(Item::version);
+            version.is_some_and(|it| it.is_newer_than(SETTLE))
         };
         if !is_waiting {
             return Ok((item, true));
         }
         thread::sleep(SETTLE / SETTLE_LOOKS);
         item = folder.definition(FILE)?;
-        absences = if item.is_none() { absences + 1 } else { 0 };
+        absences = if is_absent { absences + 1 } else { 1 };
     }
     Ok((item, false))
 }
@@ -342,6 +348,8 @@ pub fn load_secrets(folder: &Folder) -> Option<Secrets> {
     let guards = &folder.site.guards;
     forget_removed(folder);
     let all_visited = for_each_server(folder, |server| {
+        // O arquivo ignorado pode ter um token, e ninguém saberia até o acesso.
+        server.warn_ignored();
         // Um arquivo ainda em escrita pode não ter chegado ao token.
         let (item, is_settled) = settle(server, server.stamp()?.is_newer_than(SETTLE))?;
         is_complete &= is_settled;
@@ -719,6 +727,61 @@ mod tests {
         advance(ABSENCE).await;
         let open = load(&folder.open(), Some(&third)).unwrap();
         assert!(open.is_final() && open.server.unwrap().token.is_none());
+    }
+
+    /// 003 RF-04: um link quebrado não abre o servidor, nem depois do prazo de um
+    /// arquivo ausente.
+    #[tokio::test(start_paused = true)]
+    async fn broken_link_never_opens_the_server() {
+        let folder = TestFolder::new(&[]);
+        folder.link("..data/server.yaml", "server.yaml");
+        for _ in 0..2 {
+            assert!(load(&folder.open(), None).unwrap().server.is_none());
+            assert!(load_secrets(&folder.open()).is_none());
+            advance(2 * ABSENCE).await;
+        }
+        let expected = ["content_invalid server.yaml: the link target does not exist"];
+        assert_eq!(folder.log(), expected);
+        folder.write("..data/server.yaml", TOKEN);
+        let first = load(&folder.open(), None).unwrap();
+        assert_eq!(token(&first), Some("s3cret"));
+
+        // O destino some com o servidor em uso.
+        remove(&folder, "..data/server.yaml");
+        assert!(!first.is_current(&folder.open()).unwrap());
+        let second = load(&folder.open(), Some(&first)).unwrap();
+        assert_eq!(token(&second), Some("s3cret"));
+        assert!(second.is_current(&folder.open()).unwrap());
+        advance(2 * ABSENCE).await;
+        let third = load(&folder.open(), Some(&second)).unwrap();
+        assert_eq!(token(&third), Some("s3cret"));
+
+        // Um JSON quebrado também não deixa valer o YAML aberto ao lado.
+        remove(&folder, "server.yaml");
+        folder.write("server.yaml", "name: open");
+        folder.link("none", "server.json");
+        assert!(load(&folder.open(), None).unwrap().server.is_none());
+    }
+
+    /// O Git apaga e recria o destino: quem chega no meio espera por ele, sem erro
+    /// no log.
+    #[test]
+    fn link_target_being_recreated_is_waited_for() {
+        // Em uma máquina ocupada, quem escreve pode demorar mais que a espera.
+        let is_noticed = |_| {
+            let folder = TestFolder::new(&[]);
+            folder.link("..data/server.yaml", "server.yaml");
+            let path = folder.path().to_owned();
+            let writer = thread::spawn(move || {
+                thread::sleep(SETTLE / 5);
+                write(&path, "..data/server.yaml", TOKEN);
+            });
+            let loaded = load(&folder.open(), None).unwrap();
+            writer.join().unwrap();
+            let log = folder.log();
+            token(&loaded) == Some("s3cret") && !log.iter().any(|it| it.contains("link"))
+        };
+        assert!((0..10).any(is_noticed));
     }
 
     /// O arquivo que protegia sumiu, e o outro formato não pede token.

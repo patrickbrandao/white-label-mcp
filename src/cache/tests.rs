@@ -71,6 +71,11 @@ impl Rig {
         }
     }
 
+    /// Apaga o link, e não o destino.
+    fn remove_link(&self, path: &str) {
+        std::fs::remove_file(self.folder.path().join(path)).unwrap();
+    }
+
     fn operations(&self) -> u64 {
         self.source.stats().disk_operations
     }
@@ -926,6 +931,254 @@ async fn broken_files_keep_the_previous_version_with_one_error_each() {
         log.iter().all(|it| it.starts_with("access_open")),
         "{log:?}"
     );
+}
+
+/// Publica `sample` como um volume do Kubernetes: cada arquivo é um link para
+/// `..data`, que é um link para a pasta da versão.
+fn linked_sample(variables: &[(&str, &str)]) -> Rig {
+    let rig = Rig::with(&[], variables);
+    for (index, (path, text)) in sample().into_iter().enumerate() {
+        // Um link não sai de `resources/` nem da pasta da skill.
+        let inner = ["resources/", "skills/review/"]
+            .into_iter()
+            .find(|base| path.starts_with(base))
+            .unwrap_or_default();
+        rig.write(&format!("{inner}..v1/{index}"), text);
+        let up = "../".repeat(path[inner.len()..].matches('/').count());
+        rig.folder.link(format!("{up}..data/{index}"), path);
+    }
+    for base in ["", "resources/", "skills/review/"] {
+        rig.folder.link("..v1", &format!("{base}..data"));
+    }
+    rig
+}
+
+/// Registrado desde a última chamada, sem o aviso de acesso aberto, que se repete
+/// quando o nome do servidor fica conhecido.
+fn problems(rig: &Rig) -> Vec<String> {
+    let mut log = rig.folder.log();
+    log.retain(|it| !it.starts_with("access_open"));
+    log
+}
+
+const DATA: [&str; 3] = ["..data", "resources/..data", "skills/review/..data"];
+
+/// 003 RF-04 e 005 RF-16: o destino dos links some com o servidor em uso.
+#[tokio::test(start_paused = true)]
+async fn lost_link_targets_keep_the_previous_version_with_one_error_each() {
+    let rig = linked_sample(&[SINGLE]);
+    let handle = rig.open().await;
+    let active = handle.enter();
+    read_everything(&active).await;
+    let resources = active.resources().await.unwrap();
+    assert_eq!(resources.items().len(), 3);
+    let mut channel = handle.subscribe(Interest::lists());
+    assert!(is_quiet(&mut channel).await);
+    rig.folder.log();
+    for data in DATA {
+        rig.remove_link(data);
+    }
+    for _ in 0..3 {
+        pass(INTERVAL).await;
+        assert_eq!(rig.open().await.label(), "sample");
+        read_everything(&active).await;
+        assert!(active.tool("hello").await.is_ok());
+        assert_eq!(active.prompt("ask").await.unwrap().body().as_str(), "Ask");
+        assert!(active.instructions().await.unwrap().is_some());
+        assert_eq!(active.resources().await.unwrap().items().len(), 3);
+        assert_eq!(text(&active, &uri("a.md")).await.unwrap(), "A");
+    }
+    // Um por item, com `extra.md`, que saiu da skill.
+    let log = rig.folder.log();
+    assert_eq!(log.len(), sample().len(), "{log:?}");
+    let is_broken = |it: &String| it.ends_with("the link target does not exist");
+    assert!(log.iter().all(is_broken), "{log:?}");
+    assert!(is_quiet(&mut channel).await);
+
+    for data in DATA {
+        rig.folder.link("..v1", data);
+    }
+    pass(INTERVAL).await;
+    read_everything(&active).await;
+    assert!(text(&active, &skill_uri("extra.md")).await.is_ok());
+    assert!(problems(&rig).is_empty());
+
+    // O link apagado, ao contrário do quebrado, tira o item do ar.
+    rig.remove_link("resources/a.md");
+    pass(INTERVAL).await;
+    assert_eq!(active.resources().await.unwrap().items().len(), 2);
+    let error = text(&active, &uri("a.md")).await.unwrap_err();
+    assert_eq!(error, ItemError::NotFound);
+}
+
+/// Sem versão anterior, nada é publicado, e o log diz por quê.
+#[tokio::test(start_paused = true)]
+async fn broken_links_are_invalid_items_and_not_missing_ones() {
+    let rig = linked_sample(&[SINGLE]);
+    for data in DATA {
+        rig.remove_link(data);
+    }
+    // Um JSON quebrado não deixa valer o YAML ao lado.
+    rig.write("tools/both.yaml", "command: [echo]");
+    rig.folder.link("none", "tools/both.json");
+    let error = rig.source.open(None).await.err();
+    assert_eq!(error, Some(OpenError::Unavailable));
+    let log = rig.folder.log();
+    assert_eq!(
+        log,
+        ["content_invalid server.yaml: the link target does not exist"]
+    );
+    rig.remove_link("server.yaml");
+    rig.write("server.yaml", "token: {value: abc}");
+    pass(INTERVAL).await;
+    let active = rig.enter().await;
+    read_everything(&active).await;
+    assert!(active.tools().await.unwrap().items().is_empty());
+    assert!(active.prompts().await.unwrap().items().is_empty());
+    assert!(active.resources().await.unwrap().items().is_empty());
+    assert!(active.instructions().await.unwrap().is_none());
+    let error = active.prompt("ask").await.unwrap_err();
+    assert_eq!(error, ItemError::NotFound);
+    let log = rig.folder.log().join("\n");
+    for file in [
+        "INSTRUCTIONS.md",
+        "tools/hello.yaml",
+        "tools/both.json",
+        "prompts/ask.md",
+        "resources/a.md",
+        "resources.yaml",
+        "skills/review/SKILL.md",
+        "skills/review/extra.md",
+    ] {
+        let line = format!("content_invalid {file}: the link target does not exist");
+        assert_eq!(log.matches(&line).count(), 1, "{file}: {log}");
+    }
+}
+
+/// A pasta de um servidor também pode ser um link quebrado.
+#[tokio::test(start_paused = true)]
+async fn broken_link_to_a_server_folder_makes_it_unavailable() {
+    let rig = Rig::with(&[("..v1/prompts/a.md", "x")], &[MULTI]);
+    rig.folder.link("..v1", "one");
+    rig.folder.link("none", "two");
+    let one = rig.source.open(Some("one")).await.unwrap().enter();
+    assert_eq!(keys(&one.prompts().await.unwrap()), ["a"]);
+    let error = rig.source.open(Some("two")).await.err();
+    assert_eq!(error, Some(OpenError::Unavailable));
+    rig.folder.log();
+    let path = |name: &str| rig.folder.path().join(name);
+    std::fs::rename(path("..v1"), path("..v2")).unwrap();
+    for _ in 0..3 {
+        pass(INTERVAL).await;
+        assert!(rig.source.open(Some("one")).await.is_ok());
+        assert_eq!(keys(&one.prompts().await.unwrap()), ["a"]);
+    }
+    assert_eq!(rig.folder.log().len(), 1);
+}
+
+/// 005 RF-16: uma pasta de itens que não pode ser lida não esvazia a lista.
+#[tokio::test(start_paused = true)]
+async fn unreadable_folder_keeps_the_previous_list_with_one_error() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // Sem permissão alguma, e só com a de listar os nomes.
+    for closed in [0o000, 0o600] {
+        let rig = Rig::new(&sample());
+        let folders = ["tools", "prompts", "resources", "skills"];
+        let set_mode = |mode| {
+            for folder in folders {
+                let path = rig.folder.path().join(folder);
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let handle = rig.open().await;
+        let active = handle.enter();
+        read_everything(&active).await;
+        text(&active, &skill_uri("extra.md")).await.unwrap();
+        let mut channel = handle.subscribe(Interest::lists());
+        assert!(is_quiet(&mut channel).await);
+        rig.folder.log();
+        set_mode(closed);
+        if fs::metadata(rig.folder.path().join("tools/hello.yaml")).is_ok() {
+            // O root lê tudo, e o teste não teria o que conferir.
+            set_mode(0o755);
+            return;
+        }
+        for _ in 0..3 {
+            pass(INTERVAL).await;
+            read_everything(&active).await;
+            assert!(active.tool("hello").await.is_ok());
+            assert_eq!(keys(&active.prompts().await.unwrap()), ["ask"]);
+            assert_eq!(active.resources().await.unwrap().items().len(), 3);
+            assert_eq!(active.skill("review").await.unwrap().files.len(), 2);
+            for uri in [uri("a.md"), skill_uri("extra.md")] {
+                assert!(text(&active, &uri).await.is_ok());
+            }
+        }
+        let quiet = is_quiet(&mut channel).await;
+        let mut log = rig.folder.log();
+        // Sem versão anterior, é uma falha, e não uma lista vazia.
+        drop((channel, active, handle));
+        pass(IDLE).await;
+        let active = rig.enter().await;
+        let result = active.prompts().await;
+        set_mode(0o755);
+        log.sort();
+        let expected = ["prompts", "resources", "skills", "tools"]
+            .map(|it| format!("content_invalid {it}: permission denied"));
+        assert_eq!(log, expected);
+        assert!(quiet);
+        assert_eq!(result.unwrap_err(), LoadFailed);
+        assert!(problems(&rig).is_empty());
+
+        pass(INTERVAL).await;
+        read_everything(&active).await;
+        assert!(active.tool("hello").await.is_ok());
+    }
+}
+
+/// 003 RF-02.
+#[tokio::test(start_paused = true)]
+async fn uppercase_extension_is_ignored_with_one_warning() {
+    let tool = "command: [echo]";
+    let rig = Rig::new(&[
+        ("INSTRUCTIONS.md", "x"),
+        ("tools/a.YAML", tool),
+        ("tools/b.JSON", "{}"),
+        ("tools/c.Yml", tool),
+        ("tools/d.yaml", tool),
+        ("tools/notes.TXT", ""),
+        ("resources/x.JSON", "{}"),
+    ]);
+    let is_insensitive = rig.folder.path().join("instructions.MD").exists();
+    let active = rig.enter().await;
+    rig.folder.log();
+    let warnings = async || {
+        for _ in 0..3 {
+            pass(INTERVAL).await;
+            rig.open().await;
+            read_everything(&active).await;
+        }
+        let mut log = rig.folder.log();
+        log.retain(|it| it.starts_with("extension_ignored"));
+        log
+    };
+    let line = |file| format!("extension_ignored {file}: the extension must be in lowercase");
+    let expected = ["tools/a.YAML", "tools/b.JSON", "tools/c.Yml"].map(line);
+    assert_eq!(warnings().await, expected);
+    assert_eq!(keys(&active.tools().await.unwrap()), ["d"]);
+
+    // Os arquivos centrais, inclusive com o servidor já em uso.
+    rig.write("server.YAML", "token: {value: abc}");
+    rig.write("tools.JSON", "{}");
+    let found = warnings().await;
+    if is_insensitive {
+        // São os mesmos arquivos de nome em minúsculas, e estão em uso.
+        assert!(found.is_empty(), "{found:?}");
+    } else {
+        assert_eq!(found, ["server.YAML", "tools.JSON"].map(line));
+        assert!(rig.open().await.token().is_none());
+    }
 }
 
 /// 005 RF-16: quem está no ar está na lista, mesmo que ela só seja pedida depois

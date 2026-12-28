@@ -287,12 +287,14 @@ async fn json_wins_even_when_broken(mode: Mode) {
         .file("tools/broken.json", "{")
         .file("tools/broken.yaml", tool)
         // RF-02.
-        .file("tools/short.yml", tool);
+        .file("tools/short.yml", tool)
+        .file("tools/upper.YAML", tool)
+        .file("tools/upper2.JSON", "{}");
     let server = mode.fast(content).start().await;
     let tools = server.mcp().list("tools").await;
     assert_eq!(values(&tools, "name"), ["both"]);
     assert_eq!(tools[0]["description"], "J");
-    for file in ["both", "broken", "short.yml"] {
+    for file in ["both", "broken", "short.yml", "upper.YAML", "upper2.JSON"] {
         let warns = |event: &Value| event["level"] == "warn" && event.to_string().contains(file);
         server.wait_log(file, warns).await;
     }

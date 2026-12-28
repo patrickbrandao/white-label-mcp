@@ -15,6 +15,7 @@ mcp_tests! {
         root_items_choose_the_single_mode,
         folders_with_items_choose_the_multi_mode,
         anything_else_is_the_single_mode,
+        broken_links_count_by_their_names,
         configured_mode_wins,
         invalid_folder_names_are_ignored,
         folders_are_created_and_removed_without_a_restart,
@@ -99,6 +100,19 @@ async fn anything_else_is_the_single_mode() {
     ] {
         assert_mode(Server::builder(content), "single", "docs").await;
     }
+}
+
+/// RF-04 e RF-07: o link quebrado conta como o arquivo que ele seria.
+async fn broken_links_count_by_their_names() {
+    let demo = || Content::new().file("demo/prompts/hello.md", PROMPT);
+    let content = demo().link("server.yaml", "absent");
+    assert_mode(Server::builder(content), "multi", "demo").await;
+    let content = demo().link("tools.json", "absent");
+    assert_mode(Server::builder(content), "single", "demo").await;
+
+    let content = Content::new().link("server.yaml", "absent");
+    let server = Server::builder(content).start().await;
+    assert_eq!(status(&server.folder("")).await, 503);
 }
 
 /// RF-05 e RF-06.

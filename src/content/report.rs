@@ -108,10 +108,17 @@ impl<'a> Journal<'a> {
         }
     }
 
-    /// Registra o que a falha exigir. Devolve se ela é passageira.
+    /// Esta versão da pasta `name`, de um servidor MCP, ainda não foi listada?
+    pub fn is_new_folder(&self, name: &str, stamp: Stamp) -> bool {
+        // Sem o campo `server`, que no modo único muda na primeira leitura.
+        self.reports.is_new(("folder", name, stamp))
+    }
+
+    /// Registra o que a falha exigir. Devolve se vale o que está em cache.
     pub fn disk(&self, file: &str, stamp: Option<Stamp>, error: &DiskError) -> bool {
         match error {
             DiskError::Missing => false,
+            DiskError::Closed => true,
             DiskError::Refused(reason) => {
                 self.invalid(file, stamp, reason);
                 false

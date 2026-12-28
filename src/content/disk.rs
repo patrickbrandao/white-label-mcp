@@ -44,6 +44,9 @@ pub enum DiskError {
     Missing,
     /// Existe, mas não deve ou não pode ser lido. Só muda se alguém mexer nele.
     Refused(&'static str),
+    /// A pasta de itens existe, mas não pode ser lida: nada se sabe do que há
+    /// nela, e vale o que está em cache (005 RF-16). O motivo já está no log.
+    Closed,
     /// Falha passageira.
     Failed(io::Error),
 }
@@ -175,6 +178,9 @@ pub struct FoundFile {
     parent: Dir,
     name: OsString,
     pub stamp: Stamp,
+    /// De onde ele foi procurado, se houve links no caminho: o destino pode ter
+    /// mudado de lugar.
+    origin: Option<(Dir, PathBuf)>,
 }
 
 /// Conteúdo lido de um arquivo.
@@ -226,16 +232,31 @@ impl Dir {
     /// Acha o que houver em `path`, relativo a esta pasta, seguindo links que
     /// não saiam do limite.
     pub fn find(&self, path: impl AsRef<Path>) -> Result<Found, DiskError> {
+        let path = path.as_ref();
         let mut attempt = 1;
         loop {
             let mut links = 0;
-            match self.walk(path.as_ref(), &mut links) {
+            match self.walk(path, &mut links) {
                 // Um ConfigMap do Kubernetes troca o link `..data` e apaga a
                 // pasta anterior: o destino pode sumir no meio do caminho.
-                Err(DiskError::Missing) if links > 0 && attempt < TRIES => attempt += 1,
+                Err(DiskError::Missing | DiskError::Refused(NO_TARGET))
+                    if links > 0 && attempt < TRIES =>
+                {
+                    attempt += 1;
+                }
+                Ok(Found::File(mut file)) => {
+                    file.origin = (links > 0).then(|| (self.clone(), path.to_owned()));
+                    return Ok(Found::File(file));
+                }
                 result => return result,
             }
         }
+    }
+
+    /// Falha se os itens da pasta, já aberta, não puderem ser alcançados.
+    pub fn check(&self) -> Result<(), DiskError> {
+        fs::statat(&self.0.fd, ".", AtFlags::empty())?;
+        Ok(())
     }
 
     pub fn find_dir(&self, path: impl AsRef<Path>) -> Result<Self, DiskError> {
@@ -258,19 +279,35 @@ impl Dir {
         let mut pending = Vec::new();
         push_parts(&mut pending, path);
         let mut current = self.clone();
+        // Itens que restam depois do link mais externo. Enquanto houver mais que
+        // isso, os da vez vêm do destino dele, e não de `path`.
+        let mut rest = usize::MAX;
+        // O que falta no destino de um link não é um item ausente (003 RF-04).
+        let missing = |is_target| match is_target {
+            true => DiskError::Refused(NO_TARGET),
+            false => DiskError::Missing,
+        };
         while let Some(name) = pending.pop() {
             if name == ".." {
                 current = current.0.parent.clone().ok_or(OUTSIDE)?;
                 continue;
             }
-            let stat = fs::statat(&current.0.fd, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let is_target = pending.len() >= rest;
+            let explain = |error| match error {
+                DiskError::Missing => missing(is_target),
+                error => error,
+            };
+            let stat = fs::statat(&current.0.fd, &name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|errno| explain(errno.into()))?;
             match FileType::from_raw_mode(stat.st_mode) {
                 FileType::Symlink => {
                     *links += 1;
                     if *links > LINKS_MAX {
                         return Err(DiskError::Refused("too many links"));
                     }
-                    let target = fs::readlinkat(&current.0.fd, &name, Vec::new())?;
+                    rest = rest.min(pending.len());
+                    let target = fs::readlinkat(&current.0.fd, &name, Vec::new())
+                        .map_err(|errno| explain(errno.into()))?;
                     let target = Path::new(OsStr::from_bytes(target.as_bytes()));
                     if target.is_absolute() {
                         while let Some(parent) = current.0.parent.clone() {
@@ -287,13 +324,15 @@ impl Dir {
                         push_parts(&mut pending, target);
                     }
                 }
-                FileType::Directory => current = current.child(&name)?,
-                _ if !pending.is_empty() => return Err(DiskError::Missing),
+                FileType::Directory => current = current.child(&name).map_err(explain)?,
+                // Um arquivo no lugar de uma pasta: falta o item seguinte.
+                _ if !pending.is_empty() => return Err(missing(pending.len() > rest)),
                 FileType::RegularFile => {
                     return Ok(Found::File(FoundFile {
                         stamp: Stamp::of_stat(place_of(&current.0.path.join(&name)), &stat),
                         parent: current,
                         name,
+                        origin: None,
                     }));
                 }
                 _ => return Err(DiskError::Refused("not a regular file")),
@@ -348,6 +387,8 @@ impl Dir {
 
 /// Motivo da recusa do que existe, mas o sistema não deixa ler.
 pub const DENIED: &str = "permission denied";
+/// Motivo da recusa de um link quebrado.
+pub const NO_TARGET: &str = "the link target does not exist";
 /// Motivo da recusa de uma pasta com itens demais.
 pub const TOO_MANY: &str = "too many files";
 
@@ -381,8 +422,16 @@ fn changed(errno: Errno) -> DiskError {
 }
 
 impl FoundFile {
-    /// Abre o arquivo e confere, no descritor, se é comum.
+    /// Abre o arquivo e confere, no descritor, se é comum. Se o destino de um
+    /// link sumiu depois de achado, ele é procurado de novo.
     pub fn open(&self) -> Result<(File, Stamp), DiskError> {
+        match (self.open_here(), &self.origin) {
+            (Err(DiskError::Missing), Some((dir, path))) => dir.find_file(path)?.open_here(),
+            (result, _) => result,
+        }
+    }
+
+    fn open_here(&self) -> Result<(File, Stamp), DiskError> {
         let fd = fs::openat(&self.parent.0.fd, &self.name, FILE_FLAGS, Mode::empty());
         let file = File::from(fd.map_err(changed)?);
         let metadata = file.metadata()?;
@@ -464,6 +513,8 @@ mod tests {
         link(Path::new("../../../../../../../../etc/passwd"), "climb");
         link(Path::new("loop"), "loop");
         link(Path::new("nothing"), "dangling");
+        link(Path::new("dangling"), "chain");
+        link(Path::new("a/file/x"), "through");
 
         assert_eq!(text(&dir, "relative").unwrap(), "x");
         assert_eq!(text(&dir, "a/up").unwrap(), "y");
@@ -472,7 +523,14 @@ mod tests {
         for path in ["out", "outdir/secret", "climb", "loop", "../x"] {
             assert!(is_refused(text(&dir, path)), "{path}");
         }
-        for path in ["dangling", "none", "a/file/x"] {
+        // O link existe, e o destino não: não é o mesmo que um item ausente.
+        for path in ["dangling", "chain", "through", "dangling/x"] {
+            assert!(
+                matches!(text(&dir, path), Err(DiskError::Refused(NO_TARGET))),
+                "{path}"
+            );
+        }
+        for path in ["none", "a/file/x", "folder/none", "relative/x"] {
             assert!(
                 matches!(text(&dir, path), Err(DiskError::Missing)),
                 "{path}"
@@ -482,6 +540,29 @@ mod tests {
         let confined = dir.find_dir("a").unwrap().confined();
         assert_eq!(text(&confined, "file").unwrap(), "x");
         assert!(is_refused(text(&confined, "up")));
+    }
+
+    /// Uma troca de ConfigMap entre achar e abrir: vale a versão nova.
+    #[test]
+    fn target_that_moves_after_it_is_found_is_followed() {
+        let (root, dir) = tree(&[("..v1/file", "one"), ("..v2/file", "two")]);
+        let path = |name: &str| root.path().join(name);
+        symlink("..v1", path("..data")).unwrap();
+        symlink("..data/file", path("file")).unwrap();
+        let found = dir.find_file("file").unwrap();
+        symlink("..v2", path("..data_tmp")).unwrap();
+        std::fs::rename(path("..data_tmp"), path("..data")).unwrap();
+        std::fs::remove_dir_all(path("..v1")).unwrap();
+        let Content::Whole(bytes, stamp) = found.read(1024).unwrap() else {
+            panic!("too large");
+        };
+        assert_eq!(bytes, b"two");
+        assert_eq!(stamp, dir.find_file("file").unwrap().stamp);
+
+        // Sem destino novo, é um link quebrado, e não um arquivo ausente.
+        std::fs::remove_dir_all(path("..v2")).unwrap();
+        let lost = found.read(1024);
+        assert!(matches!(lost, Err(DiskError::Refused(NO_TARGET))));
     }
 
     #[test]
@@ -529,6 +610,7 @@ mod tests {
             parent: dir.clone(),
             name: "fifo".into(),
             stamp: Stamp::new(0, 0, (0, 0), (0, 0)),
+            origin: None,
         };
         assert!(is_refused(file.open()));
     }

@@ -277,8 +277,9 @@ mod tests {
         let skills = skills::load(&open, None, |_, _| None).unwrap();
         let meta = resources::load_meta(&open, None).unwrap();
         let uri = ResourceUri::resource("a").unwrap();
-        let resources::Progress::Done(Some(file)) =
-            resources::FileLoad::new(Arc::new(uri)).step(&open).unwrap()
+        let resources::Progress::Done(Some(file)) = resources::FileLoad::new(Arc::new(uri))
+            .step(&open, None)
+            .unwrap()
         else {
             panic!("the file must be ready");
         };
@@ -302,7 +303,10 @@ mod tests {
             // Descrição, argumento, valor padrão e o esquema, com o padrão.
             (tools::load(&open, None).unwrap().heap(), 4),
             (meta.heap(), 1),
-            (resources::load(&open, &skills, &meta).unwrap().heap(), 1),
+            (
+                resources::load(&open, None, &skills, &meta).unwrap().heap(),
+                1,
+            ),
             (file.heap(), 1),
             (skills.heap(), 1),
             (digests.heap(), 1),

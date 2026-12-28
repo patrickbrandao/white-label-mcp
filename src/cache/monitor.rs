@@ -276,9 +276,12 @@ impl Store {
                     drop(garbage);
                 }
             }
-            // Falha passageira, já registrada: o que há em cache continua, e a
-            // checagem se repete.
-            Ok(Err(_)) | Err(_) => {
+            // O que há em cache continua, e a checagem se repete.
+            result => {
+                if let Ok(Err(error)) = result {
+                    let label = self.label(name);
+                    self.site.journal(&label).disk("", None, &error);
+                }
                 let mut shelf = self.shelf();
                 if let Some(state) = shelf.same_state(name, id) {
                     state.check_by(Instant::now() + self.refresh_interval);

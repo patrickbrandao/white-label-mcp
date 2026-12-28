@@ -318,7 +318,7 @@ impl Store {
             name,
             Key::Resources,
             |it: &Resources| it.used(&skills, &meta),
-            move |folder, _| resources::load(folder, &used.0, &used.1).map(Some),
+            move |folder, previous| resources::load(folder, previous, &used.0, &used.1).map(Some),
         );
         let resources = load.await?.ok_or(LoadFailed)?;
         Ok(self.publish(name, ListKind::Resources, &resources.list))
@@ -432,7 +432,7 @@ impl Store {
                     Some(it) if main == Some(it.stamp) && it.retry_at.is_none() => {
                         Ok(Progress::Done(Some(it.clone())))
                     }
-                    _ => file.step(folder),
+                    _ => file.step(folder, previous),
                 },
             );
             let file = load.await?;

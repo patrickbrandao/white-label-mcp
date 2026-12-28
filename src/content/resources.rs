@@ -14,7 +14,7 @@ use super::{
     model::{List, ResourceInfo, Revision, SKILL_FILE},
     node::{Fields, Node},
     site::{Folder, items_signature, signature as summary},
-    skills::Skills,
+    skills::{Skills, skill_dir},
     source::{Encoding, PART_MAX},
     tree,
     uri::ResourceUri,
@@ -169,15 +169,26 @@ pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
     Ok(summary(paths(folder)?))
 }
 
-fn paths(folder: &Folder) -> Result<Vec<String>, DiskError> {
-    let mut paths = Vec::new();
+/// Caminhos em `resources/`.
+#[derive(Default, Hash)]
+struct Paths {
+    found: Vec<String>,
+    /// O que existe, mas não pode ser publicado.
+    broken: BTreeSet<String>,
+}
+
+fn paths(folder: &Folder) -> Result<Paths, DiskError> {
+    let mut paths = Paths::default();
     let journal = folder.journal();
     let walked = folder.content(NAME).and_then(|dir| {
         tree::walk(
             &dir,
             folder.site.max_items,
-            &mut |path, _| paths.push(path.to_owned()),
-            &mut |path, reason| journal.invalid(&format!("{NAME}/{path}"), None, reason),
+            &mut |path, _| paths.found.push(path.to_owned()),
+            &mut |path, reason| {
+                journal.invalid(&format!("{NAME}/{path}"), None, reason);
+                paths.broken.insert(path.to_owned());
+            },
         )
     });
     match walked {
@@ -187,9 +198,41 @@ fn paths(folder: &Folder) -> Result<Vec<String>, DiskError> {
     }
 }
 
-pub fn load(folder: &Folder, skills: &Skills, meta: &Meta) -> Result<Resources, DiskError> {
-    let paths = paths(folder)?;
+impl Paths {
+    /// O que estava na lista anterior e agora está quebrado, ou em uma subpasta
+    /// que não pode ser lida, continua nela (005 RF-16).
+    fn keep(&mut self, previous: &Resources) {
+        if self.broken.is_empty() {
+            return;
+        }
+        let is_broken = |path: &str| {
+            let ends = path.match_indices('/').map(|(end, _)| end);
+            let mut ancestors = ends.chain([path.len()]).map(|end| &path[..end]);
+            ancestors.any(|it| self.broken.contains(it))
+        };
+        let uris = previous.list.items().iter();
+        let kept: Vec<_> = uris
+            .filter_map(|it| match ResourceUri::parse(&it.uri)? {
+                ResourceUri::Resource { path } if is_broken(&path) => Some(path.to_string()),
+                _ => None,
+            })
+            .collect();
+        self.found.extend(kept);
+    }
+}
+
+pub fn load(
+    folder: &Folder,
+    previous: Option<&Resources>,
+    skills: &Skills,
+    meta: &Meta,
+) -> Result<Resources, DiskError> {
+    let mut paths = paths(folder)?;
     let signature = summary(&paths);
+    if let Some(previous) = previous {
+        paths.keep(previous);
+    }
+    let paths = paths.found;
     let mut infos = Vec::with_capacity(paths.len() + skills.list.items().len());
     let mut unused: BTreeSet<&str> = meta.entries.keys().map(|path| &**path).collect();
     for path in paths {
@@ -281,12 +324,12 @@ pub enum FileBody {
 /// Acha o arquivo de uma URI, sem sair de `resources/` nem de `skills/`.
 fn find(folder: &Folder, uri: &ResourceUri) -> Result<FoundFile, DiskError> {
     match uri {
-        ResourceUri::Resource { path } => folder.content(NAME)?.find_file(&**path),
-        ResourceUri::Skill { name, path } => {
-            let skill = folder.content(SKILLS)?.find_dir(&**name)?;
-            // Nem outra skill, que pode ser inválida, é alcançada por links.
-            skill.confined().find_file(&**path)
+        ResourceUri::Resource { path } => {
+            let base = folder.content(NAME)?;
+            let file = base.find_file(&**path);
+            file.map_err(|error| folder.explain(NAME, &base, error))
         }
+        ResourceUri::Skill { name, path } => skill_dir(folder, name)?.find_file(&**path),
     }
 }
 
@@ -294,8 +337,8 @@ fn find(folder: &Folder, uri: &ResourceUri) -> Result<FoundFile, DiskError> {
 pub fn stamp(folder: &Folder, uri: &ResourceUri) -> Result<Option<Stamp>, DiskError> {
     match find(folder, uri) {
         Ok(file) => Ok(Some(file.stamp)),
-        Err(DiskError::Failed(error)) => Err(DiskError::Failed(error)),
-        Err(_) => Ok(None),
+        Err(DiskError::Missing | DiskError::Refused(_)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -337,13 +380,25 @@ impl FileLoad {
     }
 
     /// Trabalha por cerca de [`STEP_TIME`]. Depois de um erro, não chame de novo.
-    pub fn step(&mut self, folder: &Folder) -> Result<Progress<File>, DiskError> {
+    ///
+    /// Um arquivo de `resources/` que existe, mas não pode mais ser lido, mantém
+    /// a versão `previous` (005 RF-16). O de uma skill, não: o digest dele já saiu
+    /// da skill (007 RF-14).
+    pub fn step(
+        &mut self,
+        folder: &Folder,
+        previous: Option<&File>,
+    ) -> Result<Progress<File>, DiskError> {
         self.advance(folder).or_else(|error| {
             if folder.journal().disk(&file_label(&self.uri), None, &error) {
-                Err(error)
-            } else {
-                Ok(Progress::Done(None))
+                return Err(error);
             }
+            let is_kept = |it: &&File| {
+                matches!(error, DiskError::Refused(_))
+                    && matches!(*self.uri, ResourceUri::Resource { .. })
+                    && !matches!(it.body, FileBody::Large(_))
+            };
+            Ok(Progress::Done(previous.filter(is_kept).cloned()))
         })
     }
 
@@ -555,7 +610,7 @@ mod tests {
     fn load_file(folder: &Folder, uri: &ResourceUri) -> Result<Option<File>, DiskError> {
         let mut load = FileLoad::new(Arc::new(uri.clone()));
         loop {
-            if let Progress::Done(file) = load.step(folder)? {
+            if let Progress::Done(file) = load.step(folder, None)? {
                 return Ok(file);
             }
         }
@@ -565,7 +620,7 @@ mod tests {
         let open = folder.open();
         let skills = skills::load(&open, None, |_, _| None).unwrap();
         let meta = load_meta(&open, None).unwrap();
-        let resources = load(&open, &skills, &meta).unwrap();
+        let resources = load(&open, None, &skills, &meta).unwrap();
         assert!(resources.used(&skills, &meta));
         resources
     }
@@ -733,10 +788,13 @@ mod tests {
         let folder = TestFolder::with(&[], &variables);
         folder.write("resources/a", vec![b'x'; 2000]);
         let mut load = FileLoad::new(Arc::new(uri("a")));
-        assert!(matches!(load.step(&folder.open()), Ok(Progress::More)));
+        assert!(matches!(
+            load.step(&folder.open(), None),
+            Ok(Progress::More)
+        ));
         folder.write("resources/a", [vec![b'x'; 2000], vec![0xff]].concat());
         let file = loop {
-            if let Progress::Done(file) = load.step(&folder.open()).unwrap() {
+            if let Progress::Done(file) = load.step(&folder.open(), None).unwrap() {
                 break file.unwrap();
             }
         };

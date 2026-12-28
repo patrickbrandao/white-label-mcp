@@ -34,6 +34,60 @@ mod tests {
         }
     }
 
+    /// Caminhos completos de todos os `use`, um por linha: `use a::{b, c::d as e};`
+    /// dá `a::b` e `a::c::d`.
+    fn imports(code: &str) -> String {
+        let mut paths = String::new();
+        let mut rest = code;
+        while let Some(start) = rest.find("use ") {
+            let is_word = !rest[..start].ends_with(|it: char| it.is_alphanumeric() || it == '_');
+            rest = &rest[start + 4..];
+            if is_word {
+                let tree = &rest[..rest.find(';').unwrap_or(rest.len())];
+                let lines = tree.lines().map(|it| it.split("//").next().unwrap().trim());
+                expand("", &lines.collect::<Vec<_>>().join(" "), &mut paths);
+            }
+        }
+        paths
+    }
+
+    fn expand(prefix: &str, tree: &str, paths: &mut String) {
+        let tree = tree.trim();
+        let Some((head, group)) = tree.split_once('{') else {
+            let path = tree.split(" as ").next().unwrap().trim();
+            let path = format!("{prefix}{path}");
+            paths.push_str(path.strip_suffix("::self").unwrap_or(&path));
+            paths.push('\n');
+            return;
+        };
+        let prefix = format!("{prefix}{}", head.trim());
+        let group = group.trim_end().strip_suffix('}').unwrap_or(group);
+        let mut depth = 0;
+        let items = group.split(|it| {
+            match it {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            it == ',' && depth == 0
+        });
+        for item in items.filter(|it| !it.trim().is_empty()) {
+            expand(&prefix, item, paths);
+        }
+    }
+
+    /// O que um código usa de `forbidden`. A raiz inteira, com outro nome ou com
+    /// `*`, daria acesso a todos os módulos sem citá-los.
+    fn violations<'a>(code: &str, forbidden: &[&'a str]) -> Vec<&'a str> {
+        let imports = imports(code);
+        let is_used = |item: &&str| code.contains(*item) || imports.contains(*item);
+        let mut found: Vec<_> = forbidden.iter().copied().filter(is_used).collect();
+        if imports.lines().any(|it| it == "crate" || it == "crate::*") {
+            found.push("crate");
+        }
+        found
+    }
+
     fn assert_absent(module: &str, forbidden: &[&str]) {
         let mut code = String::new();
         read_module(
@@ -42,11 +96,43 @@ mod tests {
                 .join(module),
             &mut code,
         );
-        for item in forbidden {
-            assert!(
-                !code.contains(item),
-                "`{module}` não pode depender de `{item}` (specs/001-arquitetura.md)"
-            );
+        let found = violations(&code, forbidden);
+        assert!(
+            found.is_empty(),
+            "`{module}` não pode depender de {found:?} (specs/001-arquitetura.md)"
+        );
+    }
+
+    #[test]
+    fn grouped_and_renamed_imports_are_detected() {
+        let forbidden = ["crate::transport", "crate::cache", "std::fs"];
+        for (code, expected) in [
+            ("use crate::transport::Server;", "crate::transport"),
+            ("let it = crate::transport::new();", "crate::transport"),
+            (
+                "use crate::{config as _c, transport as _t};",
+                "crate::transport",
+            ),
+            (
+                "pub(crate) use crate::{\n    config::{Config, Mode}, // x\n    \
+                 cache::{self, store::{Store}},\n};",
+                "crate::cache",
+            ),
+            ("use {crate::cache, std::path::Path};", "crate::cache"),
+            ("    use std::{fs::{self, File}, path::Path};", "std::fs"),
+            ("use crate as root;", "crate"),
+            ("use crate::{self as root};", "crate"),
+            ("use crate::*;", "crate"),
+        ] {
+            assert_eq!(violations(code, &forbidden), [expected], "{code}");
+        }
+        for code in [
+            "use crate::{config::{Config, Mode}, content::cache};",
+            "use super::{cache, transport};",
+            "use std::{path::Path, io};",
+            "// because of it\nlet reuse = 1; let x = crate::config::Mode::Auto;",
+        ] {
+            assert!(violations(code, &forbidden).is_empty(), "{code}");
         }
     }
 
@@ -60,6 +146,8 @@ mod tests {
                 "crate::transport",
                 "crate::access",
                 "crate::cache",
+                "crate::tools",
+                "crate::observability",
                 "std::fs",
                 "std::path",
                 "tokio::fs",

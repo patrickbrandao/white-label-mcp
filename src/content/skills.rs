@@ -71,6 +71,15 @@ impl Seen {
     }
 }
 
+/// Pasta de uma skill. Nem outra skill, que pode ser inválida, é alcançada por
+/// links a partir dela.
+pub fn skill_dir(folder: &Folder, name: &str) -> Result<Dir, DiskError> {
+    let base = folder.content(FOLDER)?;
+    let dir = base.find_dir(name);
+    dir.map(|dir| dir.confined())
+        .map_err(|error| folder.explain(FOLDER, &base, error))
+}
+
 /// Arquivos publicados de uma skill, em ordem de caminho.
 fn files(folder: &Folder, dir: &Dir, name: &str) -> Result<Vec<(String, Stamp)>, DiskError> {
     let mut files = Vec::new();
@@ -93,10 +102,9 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
     let base = match folder.content(FOLDER) {
         Ok(base) => base,
         Err(error) => {
-            return if folder.journal().disk(FOLDER, None, &error) {
-                Err(error)
-            } else {
-                Ok(skills)
+            return match error {
+                DiskError::Missing => Ok(skills),
+                error => Err(error),
             };
         }
     };
@@ -105,6 +113,7 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
         let dir = match base.find_dir(&name) {
             Ok(dir) => dir.confined(),
             Err(error) => {
+                let error = folder.explain(FOLDER, &base, error);
                 if folder.journal().disk(&label, None, &error) {
                     return Err(error);
                 }
@@ -217,9 +226,7 @@ fn read(
         format: Format::Yaml,
         stamp,
     };
-    let found = folder
-        .content(FOLDER)
-        .and_then(|base| base.find_dir(name)?.confined().find_file(SKILL_FILE));
+    let found = skill_dir(folder, name).and_then(|dir| dir.find_file(SKILL_FILE));
     let read = folder.read_found(&item, found)?;
     let info = read.and_then(|(text, stamp)| match parse(name, &text) {
         Ok(info) => Ok((Arc::new(info), stamp)),
@@ -325,10 +332,7 @@ pub fn load_digests(
     let (Some(info), Some(valid)) = (skills.list.get(name), skills.valid_stamp(name)) else {
         return Ok(DigestsResult::Gone);
     };
-    let found = folder
-        .content(FOLDER)
-        .and_then(|base| Ok(base.find_dir(name)?.confined()))
-        .and_then(|dir| Ok((files(folder, &dir, name)?, dir)));
+    let found = skill_dir(folder, name).and_then(|dir| Ok((files(folder, &dir, name)?, dir)));
     let (mut seen, dir) = match found {
         Ok(found) => found,
         Err(DiskError::Missing | DiskError::Refused(_)) => return Ok(DigestsResult::Gone),
@@ -454,14 +458,10 @@ impl Digests {
 
     pub fn is_current(&self, folder: &Folder) -> Result<bool, DiskError> {
         let name = &self.skill.info.name;
-        let files = folder
-            .content(FOLDER)
-            .and_then(|base| base.find_dir(&**name))
-            .and_then(|dir| files(folder, &dir.confined(), name));
-        match files {
+        match skill_dir(folder, name).and_then(|dir| files(folder, &dir, name)) {
             Ok(files) => Ok(summary(files) == self.signature),
-            Err(DiskError::Failed(error)) => Err(DiskError::Failed(error)),
-            Err(_) => Ok(false),
+            Err(DiskError::Missing | DiskError::Refused(_)) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
