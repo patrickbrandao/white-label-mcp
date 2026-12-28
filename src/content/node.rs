@@ -19,7 +19,7 @@ use serde_json::{Map, Number, Value};
 
 /// Níveis de listas e mapas.
 const DEPTH_MAX: usize = 64;
-/// Itens da árvore, contados depois de resolver as âncoras.
+/// Chaves e valores da árvore, contados depois de resolver as âncoras.
 const NODES_MAX: usize = 100_000;
 /// Eventos do analisador YAML, inclusive os repetidos por âncoras.
 const EVENTS_MAX: usize = 4 * NODES_MAX;
@@ -105,7 +105,9 @@ fn yaml_options() -> serde_saphyr::Options {
         budget: serde_saphyr::budget! {
             max_depth: DEPTH_MAX,
             flow_nesting_limit: DEPTH_MAX,
-            max_nodes: NODES_MAX,
+            // Conta o que não chega à árvore, como a chave `<<`: quem limita os
+            // itens, do mesmo modo que em JSON, é `Limits`.
+            max_nodes: EVENTS_MAX,
             max_events: EVENTS_MAX,
             max_anchors: 1_000,
             max_aliases: 10_000,
@@ -153,6 +155,13 @@ impl Limits {
         E::custom(problem)
     }
 
+    fn take_item<E: de::Error>(&self) -> Result<(), E> {
+        let left = self.nodes.get().checked_sub(1);
+        self.nodes
+            .set(left.ok_or_else(|| self.fail(TOO_MANY_ITEMS))?);
+        Ok(())
+    }
+
     fn take_text<E: de::Error>(&self, length: usize) -> Result<(), E> {
         let left = self.text.get().checked_sub(length);
         self.text.set(left.ok_or_else(|| self.fail(TOO_MUCH_TEXT))?);
@@ -189,10 +198,7 @@ impl<'de> DeserializeSeed<'de> for Seed<'_> {
     type Value = Node;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
-        let left = self.0.nodes.get().checked_sub(1);
-        self.0
-            .nodes
-            .set(left.ok_or_else(|| self.0.fail(TOO_MANY_ITEMS))?);
+        self.0.take_item()?;
         deserializer.deserialize_any(self)
     }
 }
@@ -259,6 +265,7 @@ impl<'de> Visitor<'de> for Seed<'_> {
         self.inner()?;
         let mut fields: Vec<(String, Node)> = Vec::new();
         while let Some(name) = access.next_key::<String>()? {
+            self.0.take_item()?;
             self.0.take_text(name.len())?;
             let inner = self.field(&name)?;
             fields.push((name, access.next_value_seed(inner)?));
@@ -528,6 +535,52 @@ mod tests {
         assert!(place.starts_with("line 3,"), "{place}");
         let place = find(Format::Json, text, &["s3cret"]);
         assert!(place.starts_with("line 4,"), "{place}");
+    }
+
+    /// 003 RF-18: cada chave e cada valor contam, nos dois formatos.
+    #[test]
+    fn both_formats_count_the_same_items() {
+        // Itens ao todo, com a própria lista.
+        let list = |items: usize| format!("[{}1]", "1,".repeat(items - 2));
+        let map = |fields: usize| {
+            let fields: Vec<_> = (0..fields).map(|it| format!("\"{it}\": 1")).collect();
+            format!("{{{}}}", fields.join(", "))
+        };
+        // Um mapa tem um item, mais dois por campo.
+        let half = NODES_MAX / 2;
+        for (text, is_accepted) in [
+            (list(NODES_MAX), true),
+            (list(NODES_MAX + 1), false),
+            (map(half - 1), true),
+            (map(half), false),
+            (format!("{{\"a\": {}}}", map(half - 2)), true),
+            (format!("[1, {}]", map(half - 1)), false),
+        ] {
+            for format in [Format::Json, Format::Yaml] {
+                let result = parse(format, &text);
+                assert_eq!(result.is_ok(), is_accepted, "{format:?} {text:.20}");
+                if let Err(reason) = result {
+                    assert!(reason.starts_with(TOO_MANY_ITEMS), "{format:?}: {reason}");
+                }
+            }
+        }
+    }
+
+    /// 003 RF-18.
+    #[test]
+    fn both_formats_accept_64_levels() {
+        let list = |levels: usize| "[".repeat(levels) + &"]".repeat(levels);
+        let map = |levels: usize| "{\"a\": ".repeat(levels) + "1" + &"}".repeat(levels);
+        let block = |levels: usize| "- ".repeat(levels) + "1";
+        for (levels, is_accepted) in [(64, true), (65, false)] {
+            for text in [list(levels), map(levels)] {
+                for format in [Format::Json, Format::Yaml] {
+                    let result = parse(format, &text);
+                    assert_eq!(result.is_ok(), is_accepted, "{format:?} {levels} {text:.5}");
+                }
+            }
+            assert_eq!(yaml(&block(levels)).is_ok(), is_accepted, "{levels}");
+        }
     }
 
     #[test]

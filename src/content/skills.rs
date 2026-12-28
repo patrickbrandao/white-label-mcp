@@ -17,6 +17,8 @@ use super::{
 const FOLDER: &str = "skills";
 /// Limites da extensão oficial (007 RF-15).
 const FILES_MAX: usize = 512;
+/// Subpastas, que a extensão não limita.
+const FOLDERS_MAX: usize = 512;
 const BYTES_MAX: u64 = 16 * 1024 * 1024;
 const DESCRIPTION_MAX: usize = 1024;
 /// Tentativas de calcular o digest de um arquivo em mudança.
@@ -84,11 +86,21 @@ pub fn skill_dir(folder: &Folder, name: &str) -> Result<Dir, DiskError> {
 fn files(folder: &Folder, dir: &Dir, name: &str) -> Result<Vec<(String, Stamp)>, DiskError> {
     let mut files = Vec::new();
     let journal = folder.journal();
+    let label = format!("{FOLDER}/{name}");
     tree::walk(
         dir,
-        FILES_MAX,
-        &mut |path, stamp| files.push((path.to_owned(), stamp)),
-        &mut |path, reason| journal.invalid(&format!("{FOLDER}/{name}/{path}"), None, reason),
+        tree::Room {
+            files: FILES_MAX,
+            folders: Some(FOLDERS_MAX),
+        },
+        &mut |path, stamp| {
+            // Aberto ou não, o `SKILL.md` só está correto depois de lido.
+            if path != SKILL_FILE {
+                folder.seen(&label, dir, path);
+            }
+            files.push((path.to_owned(), stamp));
+        },
+        &mut |path, reason| journal.invalid(&format!("{label}/{path}"), None, reason),
     )?;
     if files.iter().map(|(_, stamp)| stamp.size).sum::<u64>() > BYTES_MAX {
         return Err(DiskError::Refused("the skill is larger than 16 MiB"));
@@ -138,7 +150,9 @@ fn scan(folder: &Folder) -> Result<Vec<(String, Seen)>, DiskError> {
                 }
                 Ok(summary(files))
             }
-            Err(DiskError::Refused(TOO_MANY)) => Err("the skill has more than 512 files"),
+            Err(DiskError::Refused(TOO_MANY)) => {
+                Err("the skill has more than 512 files or 512 folders")
+            }
             Err(DiskError::Refused(reason)) => Err(reason),
             Err(DiskError::Missing) => continue,
             Err(error) => return Err(folder.failed(&label, error)),
@@ -223,15 +237,18 @@ fn read(
         }
         Err(reason) => Err(reason),
     };
+    let file = format!("{label}/{SKILL_FILE}");
     if let Some(old) = old
         && let (Some(valid), Some(info)) = (old.valid, &old.info)
         && stamp == Ok(valid)
     {
-        // Só os outros arquivos mudaram.
+        // Só os outros arquivos mudaram, ou o `SKILL.md` voltou a ser o que era.
+        journal.valid(&label);
+        journal.valid(&file);
         return Ok(Some((Arc::clone(info), valid)));
     }
     let item = Item {
-        file: format!("{label}/{SKILL_FILE}"),
+        file,
         format: Format::Yaml,
         stamp,
     };
@@ -241,6 +258,10 @@ fn read(
         Ok(info) => Ok((Arc::new(info), stamp)),
         Err(reason) => Err((Some(stamp), reason)),
     });
+    if info.is_ok() {
+        journal.valid(&label);
+        journal.valid(&item.file);
+    }
     Ok(info
         .map_err(|(stamp, reason)| journal.invalid(&item.file, stamp, &reason))
         .ok())
@@ -595,6 +616,27 @@ mod tests {
         large.set_len(BYTES_MAX).unwrap();
         assert!(load_all(&folder, None).list.items().is_empty());
         assert!(folder.log()[0].contains("16 MiB"));
+    }
+
+    /// 007 RF-15: as subpastas têm o próprio teto.
+    #[test]
+    fn folders_do_not_count_as_files() {
+        let folder = TestFolder::new(&[(MAIN, &main("x"))]);
+        let path = |name: &str| folder.path().join("skills/review").join(name);
+        for index in 0..FILES_MAX - 1 {
+            let place = path(&format!("d{index}"));
+            std::fs::create_dir(&place).unwrap();
+            std::fs::write(place.join("file"), "").unwrap();
+        }
+        let skills = load_all(&folder, None);
+        assert_eq!(skills.list.items().len(), 1, "{:?}", folder.log());
+        assert_eq!(paths(&digests(&folder, &skills, None)).len(), FILES_MAX);
+        std::fs::create_dir_all(path("d0/last")).unwrap();
+        assert_eq!(load_all(&folder, None).list.items().len(), 1);
+        std::fs::create_dir(path("d1/one-more")).unwrap();
+        assert!(load_all(&folder, None).list.items().is_empty());
+        let log = folder.log();
+        assert!(log[0].contains("512 folders"), "{log:?}");
     }
 
     #[test]

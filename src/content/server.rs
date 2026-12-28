@@ -135,6 +135,9 @@ pub fn load(folder: &Folder, previous: Option<&Loaded>) -> Result<Loaded, DiskEr
             skill_tools: declaration.skill_tools,
         })),
     };
+    if server.is_some() {
+        folder.journal().valid(file);
+    }
     if server.is_some() && matches!(declaration.secret, Some(Secret::Value(_))) {
         let reason = "token.value keeps the token in the content folder; prefer file or env";
         folder.journal().warn("token_in_file", file, stamp, reason);

@@ -2,7 +2,7 @@
 //! pasta de cada um.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Path, PathBuf},
@@ -30,6 +30,10 @@ const MODE_FILES: [&str; 3] = ["INSTRUCTIONS.md", "tools.json", "tools.yaml"];
 const MODE_DIRS: [&str; 4] = ["tools", "skills", "prompts", "resources"];
 /// Arquivos centrais de um servidor MCP, em JSON ou YAML.
 const CENTRAL: [&str; 3] = ["server", "tools", "resources"];
+/// Arquivos que definem o acesso de um servidor MCP.
+const SERVER_FILES: [&str; 2] = ["server.json", "server.yaml"];
+/// Motivo para ignorar uma pasta (003 RF-10).
+const INVALID_NAME: &str = "the folder name is invalid or reserved";
 /// Extensões que só valem em minúsculas (003 RF-02).
 const EXTENSIONS: [&str; 3] = ["json", "yaml", "yml"];
 /// Menor teto de itens por pasta, para caches muito pequenos.
@@ -39,6 +43,8 @@ const ITEMS_MIN: usize = 1024;
 pub struct Site {
     /// Pasta montada, com os links simbólicos resolvidos.
     pub root: PathBuf,
+    /// A mesma pelo caminho de `WLM_ROOT`: é o que o autor dos links conhece.
+    alias: PathBuf,
     pub multi: bool,
     pub max_file: u64,
     /// Itens de uma lista. Acima disso ela não caberia no cache.
@@ -65,11 +71,12 @@ impl Site {
             )
         };
         let root = config.root.canonicalize().map_err(context)?;
-        let dir = Dir::open(&root, None).map_err(context)?;
-        let (multi, reason) = match config.mode {
-            Mode::Single => (false, "WLM_MODE"),
-            Mode::Multi => (true, "WLM_MODE"),
-            Mode::Auto => detect_mode(&dir),
+        let alias = std::path::absolute(&config.root).map_err(context)?;
+        let dir = Dir::open_as(&root, &alias, None).map_err(context)?;
+        let (multi, reason, ignored) = match config.mode {
+            Mode::Single => (false, "WLM_MODE", Vec::new()),
+            Mode::Multi => (true, "WLM_MODE", Vec::new()),
+            Mode::Auto => detect_mode(&dir)?,
         };
         log::info("mode")
             .field("mode", if multi { "multi" } else { "single" })
@@ -77,6 +84,7 @@ impl Site {
             .emit();
         let site = Self {
             root,
+            alias,
             multi,
             max_file: config.cache_max_file,
             max_items: usize::try_from(config.cache_max_bytes / 512)
@@ -95,6 +103,9 @@ impl Site {
         if multi {
             // Só para os avisos: as pastas são procuradas quando pedidas.
             let _ = site.server_names(&dir);
+        }
+        for name in ignored {
+            site.warn_ignored_folder(&name);
         }
         Ok(site)
     }
@@ -125,7 +136,7 @@ impl Site {
         find: impl FnOnce(&Dir) -> Result<Found, DiskError>,
     ) -> Result<Folder, DiskError> {
         // Sem a pasta montada, nada se sabe dos servidores: não é uma remoção.
-        let root = Dir::open(&self.root, trace).map_err(DiskError::Failed)?;
+        let root = Dir::open_as(&self.root, &self.alias, trace).map_err(DiskError::Failed)?;
         let dir = if self.multi {
             let found = find(&root).and_then(Found::dir);
             if matches!(
@@ -134,7 +145,11 @@ impl Site {
             ) {
                 self.guards.folder_missing(name);
             }
-            found?
+            let dir = found?;
+            if !name.is_empty() {
+                self.journal(label).valid("");
+            }
+            dir
         } else {
             root.clone()
         };
@@ -148,7 +163,15 @@ impl Site {
     }
 
     pub fn journal<'a>(&'a self, label: &'a str) -> Journal<'a> {
-        Journal::new(&self.reports, label)
+        // No modo único, o nome no log muda quando o arquivo do servidor é lido.
+        let server = if self.multi { label } else { "" };
+        Journal::new(&self.reports, server, label)
+    }
+
+    fn warn_ignored_folder(&self, name: &OsStr) {
+        let name = name.to_string_lossy();
+        self.journal("")
+            .warn("server_ignored", &name, None, INVALID_NAME);
     }
 
     /// Campo `server` do log antes de o arquivo do servidor ser lido.
@@ -157,14 +180,25 @@ impl Site {
     }
 
     /// Nomes das pastas que são servidores MCP, no modo vários. Avisa das que
-    /// têm nome inválido (003 RF-10). Uma pasta que não pôde ser aberta também
+    /// têm nome inválido e dos arquivos de servidor na raiz, que não valem para
+    /// ninguém (003 RF-10 e RF-19). Uma pasta que não pôde ser aberta também
     /// vem: quem a usar decide o que fazer com a falha.
     pub fn server_names(&self, root: &Dir) -> Result<Vec<String>, DiskError> {
-        let journal = Journal::new(&self.reports, "");
+        let journal = self.journal("");
         let mut servers = Vec::new();
         for name in root.names(self.max_items)? {
-            match root.find(&name) {
-                Ok(Found::Dir(_)) | Err(DiskError::Failed(_) | DiskError::Refused(DENIED)) => {}
+            let found = root.find(&name);
+            if !matches!(found, Ok(Found::Dir(_)))
+                && let Some(file) = name.to_str().filter(|it| is_server_file(it))
+            {
+                let stamp = found.and_then(Found::file).ok().map(|it| it.stamp);
+                let reason = "in the multi mode, only the files of each server folder are used";
+                journal.warn("root_file_ignored", file, stamp, reason);
+                continue;
+            }
+            match found {
+                Ok(Found::Dir(_)) => journal.valid(&name.to_string_lossy()),
+                Err(DiskError::Failed(_) | DiskError::Refused(DENIED)) => {}
                 // Não se sabe se seria a pasta de um servidor.
                 Err(DiskError::Refused(NO_TARGET)) => {
                     journal.invalid(&name.to_string_lossy(), None, NO_TARGET);
@@ -174,12 +208,7 @@ impl Site {
             }
             match name.to_str() {
                 Some(name) if is_server_name(name) => servers.push(name.to_owned()),
-                _ => journal.warn(
-                    "server_ignored",
-                    &name.to_string_lossy(),
-                    None,
-                    "the folder name is invalid or reserved",
-                ),
+                _ => self.warn_ignored_folder(&name),
             }
         }
         Ok(servers)
@@ -196,20 +225,46 @@ pub fn is_server_name(text: &str) -> bool {
         && !RESERVED_NAMES.contains(&text)
 }
 
-fn detect_mode(root: &Dir) -> (bool, &'static str) {
+/// Arquivo que, em um servidor MCP, teria efeito ou aviso.
+fn is_server_file(name: &str) -> bool {
+    let is_central = |(stem, extension): (&str, &str)| {
+        CENTRAL.contains(&stem)
+            && EXTENSIONS
+                .iter()
+                .any(|it| extension.eq_ignore_ascii_case(it))
+    };
+    name == "INSTRUCTIONS.md" || name.rsplit_once('.').is_some_and(is_central)
+}
+
+/// O modo, o motivo e as pastas com conteúdo que ficam de fora só por causa do
+/// nome. Falha se não dá para saber qual é o servidor MCP (003 RF-19).
+fn detect_mode(root: &Dir) -> io::Result<(bool, &'static str, Vec<OsString>)> {
     if has_server_items(root) {
-        return (false, "the root folder has server files");
+        return Ok((false, "the root folder has server files", Vec::new()));
     }
     let names = root.names(usize::MAX).unwrap_or_default();
-    let has_server = names
-        .iter()
-        .filter(|name| name.to_str().is_some_and(is_server_name))
-        .any(|name| root.find_dir(name).is_ok_and(|dir| has_server_items(&dir)));
-    if has_server {
-        (true, "a subfolder has server files")
-    } else {
-        (false, "no folder has server files")
+    let (valid, invalid): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .partition(|name| name.to_str().is_some_and(is_server_name));
+    let is_server = |name: &OsString| root.find_dir(name).is_ok_and(|dir| has_server_items(&dir));
+    let Some(server) = valid.into_iter().find(is_server) else {
+        let ignored = invalid.into_iter().filter(is_server).collect();
+        return Ok((false, "no folder has server files", ignored));
+    };
+    // Mesmo quebrado, ele pode ter sido escrito para proteger o acesso.
+    let exists = |file: &&str| {
+        let found = root.find(file).and_then(Found::file);
+        !matches!(found, Err(DiskError::Missing))
+    };
+    if let Some(file) = SERVER_FILES.into_iter().find(exists) {
+        let server = server.to_string_lossy();
+        let error = format!(
+            "WLM_MODE: the root folder has {file} and the subfolder {server} has server files; \
+             set WLM_MODE to single, to use only the root, or to multi, to use only the subfolders"
+        );
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
     }
+    Ok((true, "a subfolder has server files", Vec::new()))
 }
 
 /// Só os nomes decidem: um link quebrado é um item inválido, e não um ausente
@@ -313,6 +368,28 @@ impl Folder {
         }
     }
 
+    /// A pasta `folder` foi listada. Se um erro dela foi corrigido, volta a ser
+    /// registrado quando se repetir.
+    pub fn listed(&self, folder: &str, dir: &Dir) {
+        let journal = self.journal();
+        if journal.is_faulty(folder) && dir.check().is_ok() {
+            journal.valid(folder);
+        }
+    }
+
+    /// O mesmo para um arquivo visto em uma varredura de `dir`, a pasta `folder`,
+    /// que não o abre.
+    pub fn seen(&self, folder: &str, dir: &Dir, path: &str) {
+        let journal = self.journal();
+        if !journal.has_faults() {
+            return;
+        }
+        let file = format!("{folder}/{path}");
+        if journal.is_faulty(&file) && dir.find_file(path).and_then(|it| it.open()).is_ok() {
+            journal.valid(&file);
+        }
+    }
+
     /// A falha ao procurar um item em `dir`, a pasta `folder` já aberta. Se é a
     /// própria pasta que não dá acesso a eles, o item não tem culpa.
     pub fn explain(&self, folder: &str, dir: &Dir, error: DiskError) -> DiskError {
@@ -351,7 +428,10 @@ impl Folder {
     ) -> Result<Option<Item>, DiskError> {
         let stamp = match found.and_then(Found::file) {
             Ok(found) => Ok(found.stamp),
-            Err(DiskError::Missing) => return Ok(None),
+            Err(DiskError::Missing) => {
+                self.journal().valid(file);
+                return Ok(None);
+            }
             Err(DiskError::Refused(reason)) => {
                 if let Some((folder, _)) = file.rsplit_once('/') {
                     // Só depois de uma recusa, para não custar nada no caso comum.
@@ -454,11 +534,12 @@ impl Folder {
     /// Nomes em uma pasta de definições. Vazio se ela não existir; falha se não
     /// puder ser lida ou se passar de [`Site::max_items`].
     pub fn file_names(&self, folder: &str) -> Result<Vec<String>, DiskError> {
-        let names = self
-            .dir
-            .find_dir(folder)
-            .and_then(|dir| dir.names(self.site.max_items));
-        let names = match names {
+        let listed = self.dir.find_dir(folder).and_then(|dir| {
+            let names = dir.names(self.site.max_items)?;
+            self.listed(folder, &dir);
+            Ok(names)
+        });
+        let names = match listed {
             Ok(names) => names,
             Err(DiskError::Missing) => return Ok(Vec::new()),
             Err(error) => return Err(self.closed(folder, error)),
@@ -668,7 +749,6 @@ mod tests {
         for item in ["acme/INSTRUCTIONS.md", "acme/tools.json", "acme/prompts/x"] {
             assert!(mode(&[(item, "")]), "{item}");
         }
-        assert!(mode(&[("server.yaml", ""), ("acme/tools/x", "")]));
         // Ramo 3.
         assert!(!mode(&[]));
         assert!(!mode(&[("acme/readme.txt", ""), ("notes", "")]));
@@ -677,8 +757,150 @@ mod tests {
         assert!(!mode(&[("acme/tools", "")]));
     }
 
+    /// 003 RF-19: adivinhar poderia abrir as subpastas, que o token da raiz não
+    /// protege. Um link quebrado é um arquivo inválido, e não um ausente.
+    #[test]
+    fn ambiguous_root_prevents_the_startup() {
+        let site = |folder: &TestFolder, variables| {
+            Site::new(&config(folder.path(), variables)).map(|it| it.multi)
+        };
+        let acme = ("acme/tools/x", "");
+        for (file, is_link) in [
+            ("server.yaml", false),
+            ("server.json", false),
+            ("server.yaml", true),
+        ] {
+            let folder = TestFolder::new(&[acme]);
+            if is_link {
+                folder.link("none", file);
+            } else {
+                folder.write(file, "");
+            }
+            let error = site(&folder, &[]).unwrap_err().to_string();
+            for expected in ["WLM_MODE", file, "acme"] {
+                assert!(error.contains(expected), "{expected}: {error}");
+            }
+            assert!(site(&folder, &[("WLM_MODE", "multi")]).unwrap());
+            assert!(!site(&folder, &[("WLM_MODE", "single")]).unwrap());
+            // Com conteúdo na raiz, ela é um servidor, e as subpastas não abrem.
+            folder.write("tools.yaml", "");
+            assert!(!site(&folder, &[]).unwrap());
+        }
+        // Sem uma pasta de servidor, não há dúvida.
+        assert!(!mode(&[
+            ("server.yaml", ""),
+            ("acme/x", ""),
+            ("mcp/tools/x", "")
+        ]));
+    }
+
+    #[test]
+    fn files_ignored_in_the_root_are_cited_once() {
+        let files = [
+            ("server.yaml", ""),
+            ("server.yml", ""),
+            ("tools.json", ""),
+            ("resources.YAML", ""),
+            ("INSTRUCTIONS.md", ""),
+            ("README.md", ""),
+            ("server.txt", ""),
+            ("acme/server.yaml", ""),
+        ];
+        let folder = TestFolder::with(&files, &[("WLM_MODE", "multi")]);
+        let mut log = folder.log();
+        log.sort_unstable();
+        let expected = [
+            "INSTRUCTIONS.md",
+            "resources.YAML",
+            "server.yaml",
+            "server.yml",
+            "tools.json",
+        ];
+        assert_eq!(log.len(), expected.len(), "{log:?}");
+        for (line, file) in log.iter().zip(expected) {
+            assert!(
+                line.starts_with(&format!("root_file_ignored {file}: ")),
+                "{line}"
+            );
+        }
+        let root = Dir::open(folder.path(), None).unwrap();
+        folder.site.server_names(&root).unwrap();
+        assert!(folder.log().is_empty());
+    }
+
+    #[test]
+    fn folders_with_only_invalid_names_are_cited() {
+        let bad = [("a b/tools/x", ""), ("mcp/prompts/x", ""), ("notes/x", "")];
+        let folder = TestFolder::with(&bad, &[]);
+        assert!(!folder.site.multi);
+        let log = folder.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].starts_with("server_ignored a b: "));
+        assert!(log[1].starts_with("server_ignored mcp: "));
+        // Um servidor na raiz ou o modo escolhido explicam as subpastas.
+        for (files, variables) in [
+            (vec![bad[0], ("tools/x", "")], vec![]),
+            (vec![bad[0]], vec![("WLM_MODE", "single")]),
+        ] {
+            assert!(TestFolder::with(&files, &variables).log().is_empty());
+        }
+    }
+
+    /// 003 RF-04: o autor escreve o caminho que conhece, e não o real.
+    #[test]
+    fn links_may_use_the_path_of_the_configuration() {
+        let outside = TestFolder::new(&[("secret", "s")]);
+        let real = TestFolder::new(&[
+            ("tools/a", "x"),
+            ("acme/resources/a", "x"),
+            ("acme/resources/deep/b", "x"),
+            ("acme/prompts/p", "x"),
+        ]);
+        let place = tempfile::TempDir::new().unwrap();
+        let root = place.path().join("content");
+        std::os::unix::fs::symlink(real.path(), &root).unwrap();
+        real.link(root.join("tools/a"), "acme/file");
+        real.link(root.join("acme/resources/a"), "acme/resources/inside");
+        real.link(root.join("acme/resources/deep/b"), "acme/resources/deep/c");
+        real.link(root.join("acme/prompts/p"), "acme/resources/sibling");
+        real.link(root.join("../secret"), "acme/up");
+        real.link(outside.path().join("secret"), "acme/out");
+        let site = Arc::new(Site::new(&config(&root, &[("WLM_MODE", "multi")])).unwrap());
+        let folder = site.open("acme", &"acme".into(), None).ok().unwrap();
+        assert!(folder.dir.find_file("file").is_ok());
+        for name in ["up", "out"] {
+            assert!(folder.dir.find_file(name).is_err(), "{name}");
+        }
+        let resources = folder.content("resources").unwrap();
+        assert!(resources.find_file("inside").is_ok());
+        assert!(resources.find_file("deep/c").is_ok());
+        let deep = resources.find_dir("deep").unwrap().confined();
+        assert!(deep.find_file("c").is_ok());
+        // `resources/` continua sendo o limite.
+        assert!(matches!(
+            resources.find_file("sibling"),
+            Err(DiskError::Refused(_))
+        ));
+    }
+
+    /// No modo único, o campo `server` do log muda na primeira leitura.
+    #[test]
+    fn warnings_do_not_repeat_when_the_label_changes() {
+        let folder = TestFolder::new(&[
+            ("server.json", "{}"),
+            ("server.yaml", ""),
+            ("server.yml", ""),
+        ]);
+        for label in ["white-label-mcp", "acme"] {
+            let open = folder.site.open("", &label.into(), None).ok().unwrap();
+            open.definition("server").unwrap();
+        }
+        let log = folder.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+    }
+
     /// 003 RF-04 e RF-07: um link quebrado conta pelo nome, como o arquivo que ele
-    /// seria. `server.yaml` não decide o modo, quebrado ou não.
+    /// seria.
     #[test]
     fn broken_links_count_for_the_mode() {
         let detect = |links: &[&str], files: &[(&str, &str)]| {
@@ -690,7 +912,6 @@ mod tests {
             site.multi
         };
         let acme = [("acme/tools/x", "")];
-        assert!(detect(&["server.yaml"], &acme));
         assert!(!detect(&["server.yaml"], &[]));
         for name in ["tools.json", "INSTRUCTIONS.md", "prompts"] {
             assert!(!detect(&[name], &acme), "{name}");

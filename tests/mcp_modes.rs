@@ -17,6 +17,8 @@ mcp_tests! {
         folders_with_items_choose_the_multi_mode,
         anything_else_is_the_single_mode,
         broken_links_count_by_their_names,
+        ambiguous_root_prevents_the_startup,
+        folders_with_invalid_names_are_cited,
         configured_mode_wins,
         invalid_folder_names_are_ignored,
         folder_name_must_be_exact,
@@ -80,10 +82,8 @@ async fn folders_with_items_choose_the_multi_mode() {
         "prompts/hello.md",
         "resources/note.txt",
     ] {
-        // `server.yaml` na raiz não decide o modo.
         let content = Content::new()
             .file(&format!("demo/{item}"), "")
-            .file("server.yaml", "name: root\n")
             .file("README.md", "Not a server.");
         assert_mode(Server::builder(content), "multi", "demo").await;
     }
@@ -107,14 +107,49 @@ async fn anything_else_is_the_single_mode() {
 /// RF-04 e RF-07: o link quebrado conta como o arquivo que ele seria.
 async fn broken_links_count_by_their_names() {
     let demo = || Content::new().file("demo/prompts/hello.md", PROMPT);
-    let content = demo().link("server.yaml", "absent");
-    assert_mode(Server::builder(content), "multi", "demo").await;
     let content = demo().link("tools.json", "absent");
     assert_mode(Server::builder(content), "single", "demo").await;
 
     let content = Content::new().link("server.yaml", "absent");
     let server = Server::builder(content).start().await;
     assert_eq!(status(&server.folder("")).await, 503);
+}
+
+/// RF-19 e decisão 0017: o token da raiz não protegeria as subpastas.
+async fn ambiguous_root_prevents_the_startup() {
+    let demo = || Content::new().file("demo/prompts/hello.md", PROMPT);
+    for content in [
+        demo().file("server.yaml", "token:\n  value: server-token-2\n"),
+        demo().file("server.json", "{}"),
+        demo().link("server.yaml", "absent"),
+    ] {
+        let exit = Server::builder(content).run_to_exit().await;
+        assert_eq!(exit.status.code(), Some(1), "{exit:#?}");
+        let error = exit.event("startup_failed")["error"].as_str().unwrap();
+        assert!(error.contains("WLM_MODE"), "{error}");
+    }
+
+    let root = "token:\n  value: server-token-2\n";
+    let builder = Server::builder(demo().file("server.yaml", root));
+    let server = assert_mode(builder.env("WLM_MODE", "multi"), "multi", "demo").await;
+    let warning = server.wait_event("root_file_ignored").await;
+    assert_eq!(
+        (&warning["level"], &warning["file"]),
+        (&json!("warn"), &json!("server.yaml"))
+    );
+
+    let builder = Server::builder(demo().file("server.yaml", root));
+    let server = builder.env("WLM_MODE", "single").start().await;
+    assert_eq!(status(&server.folder("")).await, 401);
+    assert_eq!(status(&server.folder("demo")).await, 404);
+}
+
+/// RF-19.
+async fn folders_with_invalid_names_are_cited() {
+    let content = Content::new().file("my server/prompts/hello.md", PROMPT);
+    let server = assert_mode(Server::builder(content), "single", "demo").await;
+    let warning = server.wait_event("server_ignored").await;
+    assert_eq!(warning["file"], "my server");
 }
 
 /// RF-05 e RF-06.

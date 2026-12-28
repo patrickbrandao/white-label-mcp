@@ -177,6 +177,9 @@ fn load_piece(
             (stamp, kept.to_vec())
         }
         Ok((parsed, stamp)) => {
+            if parsed.iter().all(|(_, result)| result.is_ok()) {
+                journal.valid(&item.file);
+            }
             let mut tools = Vec::with_capacity(parsed.len());
             for (name, result) in parsed {
                 match result {
@@ -214,24 +217,38 @@ fn central(node: Node) -> Result<Parsed, String> {
         return Err("the file must have a list in tools".to_owned());
     };
     fields.finish()?;
-    let mut names = BTreeSet::new();
+    let repeated = repeated_names(&items);
     let mut parsed = Vec::new();
     for (index, node) in items.into_iter().enumerate() {
         let mut name = None;
         let result = Fields::new(node, format!("tools[{index}]")).and_then(|mut fields| {
             let text = fields.text("name")?;
             let text = text.ok_or_else(|| fields.error("name is required"))?;
-            name = Some(text.clone());
-            if !names.insert(text.clone()) {
-                // A primeira vale; esta não pode ressuscitar a versão anterior.
-                name = None;
+            if repeated.contains(&text) {
+                // Sem o nome, a versão anterior não volta no lugar delas.
                 return Err(fields.error(format_args!("the name {text:?} is repeated")));
             }
+            name = Some(text.clone());
             tool(fields, &text)
         });
         parsed.push((name, result));
     }
     Ok(parsed)
+}
+
+/// Nomes que mais de uma tool do arquivo central tem. Valer uma delas seria uma
+/// escolha escondida, e todas saem do ar (006 RF-01).
+fn repeated_names(items: &[Node]) -> BTreeSet<String> {
+    let name = |node: &Node| match node {
+        Node::Map(fields) => fields.iter().find_map(|(field, value)| match value {
+            Node::Text(name) if field == "name" => Some(name.clone()),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let mut seen = BTreeSet::new();
+    let names = items.iter().filter_map(name);
+    names.filter(|name| !seen.insert(name.clone())).collect()
 }
 
 /// Lê os campos comuns aos dois tipos de arquivo, já sem o nome.
@@ -567,14 +584,15 @@ timeout: 45s
             ("tools/script.sh", "echo"),
         ]);
         let tools = load_all(&folder, None);
-        assert_eq!(names(&tools), ["a", "b", "d"]);
-        assert_eq!(command_of(&tools, "a"), "central");
+        // As duas `a` saem: valer uma delas seria uma escolha escondida (RF-01).
+        assert_eq!(names(&tools), ["b", "d"]);
         assert_eq!(command_of(&tools, "b"), "single");
         let log = folder.log().join("\n");
         for expected in [
+            "tools[0]: the name \"a\" is repeated",
             "tools[2]",
             "tools[3]: name is required",
-            "tools[4]",
+            "tools[4]: the name \"a\" is repeated",
             "tool_overridden",
         ] {
             assert!(log.contains(expected), "{expected}: {log}");
@@ -582,7 +600,7 @@ timeout: 45s
 
         // O arquivo de `tools/` vale mesmo inválido.
         folder.write("tools/b.json", "{");
-        assert_eq!(names(&load_all(&folder, None)), ["a", "d"]);
+        assert_eq!(names(&load_all(&folder, None)), ["d"]);
         for text in ["", "[]", "tools: {}", "tools: []\nother: 1"] {
             let folder = TestFolder::new(&[("tools.yaml", text)]);
             assert!(names(&load_all(&folder, None)).is_empty());
@@ -636,6 +654,55 @@ timeout: 45s
         std::fs::remove_file(folder.path().join("tools/c.yaml")).unwrap();
         assert!(load_all(&folder, Some(&fourth)).list.get("c").is_none());
         assert_eq!(names(&load_all(&folder, None)), ["d"]);
+    }
+
+    /// 006 RF-01: nem a versão anterior volta, nem uma declaração inválida deixa
+    /// valer a outra. O arquivo de `tools/` continua acima do central.
+    #[test]
+    fn repeated_names_leave_together() {
+        let central = |more: &str| format!("tools:\n- {{name: a, command: [one]}}\n{more}");
+        let folder = TestFolder::new(&[("tools.yaml", &central("- {name: b, command: [x]}\n"))]);
+        let first = load_all(&folder, None);
+        assert_eq!(names(&first), ["a", "b"]);
+        for second in ["{name: a, command: [two]}", "{name: a, command: 1}"] {
+            folder.write("tools.yaml", central(&format!("- {second}\n")));
+            assert!(
+                names(&load_all(&folder, Some(&first))).is_empty(),
+                "{second}"
+            );
+            let log = folder.log();
+            assert_eq!(log.len(), 2, "{log:?}");
+            assert!(
+                log.iter()
+                    .all(|it| it.contains("the name \"a\" is repeated"))
+            );
+        }
+        folder.write("tools/a.yaml", "command: [single]");
+        let tools = load_all(&folder, Some(&first));
+        assert_eq!(command_of(&tools, "a"), "single");
+    }
+
+    /// 007 RF-18.
+    #[test]
+    fn invalid_tool_gives_its_name_back_to_the_automatic_one() {
+        let folder = TestFolder::new(&[
+            ("tools/read_skill.yaml", "command: 1"),
+            ("tools.yaml", "tools: [{name: list_skills}]"),
+        ]);
+        let open = folder.open();
+        let tools = load(&open, None).unwrap();
+        let list = tools.with_skills(open.journal());
+        let automatic: Vec<_> = list.items().iter().map(|it| it.action()).collect();
+        assert!(matches!(
+            automatic[..],
+            [Action::ListSkills, Action::ReadSkill]
+        ));
+        let log = folder.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        for file in ["tools/read_skill.yaml", "tools.yaml"] {
+            let start = format!("content_invalid {file}: ");
+            assert!(log.iter().any(|it| it.starts_with(&start)), "{log:?}");
+        }
     }
 
     #[test]

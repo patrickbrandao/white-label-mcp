@@ -31,8 +31,9 @@ use rustix::{
 
 /// Links seguidos em um caminho, como no Linux.
 const LINKS_MAX: usize = 40;
-/// Níveis de pastas. Cada um mantém um descritor aberto durante a operação.
-const DEPTH_MAX: usize = 32;
+/// Níveis de pastas. Cada um mantém um descritor aberto durante a operação. Passa
+/// do que é listado: o que está abaixo ainda pode ser lido (007 RF-06).
+const DEPTH_MAX: usize = 128;
 /// Tentativas quando algo muda durante a leitura.
 const TRIES: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(5);
@@ -219,11 +220,16 @@ pub enum Content {
 impl Dir {
     /// Abre a pasta que limita tudo o que for aberto a partir dela.
     pub fn open(path: &Path, trace: Option<Trace>) -> io::Result<Self> {
+        Self::open_as(path, path, trace)
+    }
+
+    /// [`Self::open`] de uma pasta que os links absolutos também citam por `alias`.
+    pub fn open_as(path: &Path, alias: &Path, trace: Option<Trace>) -> io::Result<Self> {
         let real = path.canonicalize()?;
         let fd = fs::open(&real, DIR_FLAGS, Mode::empty())?;
         let dir = Self(Arc::new(OpenDir {
             fd: Arc::new(fd),
-            alias: (real != path && path.is_absolute()).then(|| path.into()),
+            alias: (real != alias && alias.is_absolute()).then(|| alias.into()),
             path: real,
             parent: None,
             depth: 0,
@@ -245,14 +251,28 @@ impl Dir {
 
     /// A mesma pasta como limite: nada acima dela é alcançado, nem por links.
     pub fn confined(&self) -> Self {
+        let limit = self.limit();
+        let alias = limit.0.alias.as_ref().and_then(|alias| {
+            let inside = self.0.path.strip_prefix(&limit.0.path).ok()?;
+            Some(alias.join(inside).into())
+        });
         Self(Arc::new(OpenDir {
             fd: Arc::clone(&self.0.fd),
             path: self.0.path.clone(),
             parent: None,
             depth: 0,
-            alias: None,
+            alias,
             trace: self.0.trace.clone(),
         }))
+    }
+
+    /// A pasta que limita esta.
+    fn limit(&self) -> &Self {
+        let mut dir = self;
+        while let Some(parent) = &dir.0.parent {
+            dir = parent;
+        }
+        dir
     }
 
     /// Acha o que houver em `path`, relativo a esta pasta, seguindo links que
@@ -373,9 +393,7 @@ impl Dir {
                         .map_err(|errno| explain(errno.into()))?;
                     let target = Path::new(OsStr::from_bytes(target.as_bytes()));
                     if target.is_absolute() {
-                        while let Some(parent) = current.0.parent.clone() {
-                            current = parent;
-                        }
+                        current = current.limit().clone();
                         let alias = current.0.alias.as_deref();
                         let inside = [Some(current.path()), alias]
                             .into_iter()

@@ -30,7 +30,10 @@ pub fn load_instructions(
     let text = match &item {
         None => None,
         Some(item) => match folder.read_text(item)? {
-            Ok((text, _)) => Some(text.into()),
+            Ok((text, _)) => {
+                folder.journal().valid(&item.file);
+                Some(text.into())
+            }
             Err((stamp, reason)) => {
                 folder.journal().invalid(&item.file, stamp, &reason);
                 previous.and_then(|it| it.text.clone())
@@ -74,6 +77,8 @@ pub(super) struct Piece {
     name: Box<str>,
     stamp: Option<Stamp>,
     info: Option<Arc<PromptInfo>>,
+    /// `info` é de uma versão anterior, porque o arquivo do disco está quebrado.
+    is_held: bool,
 }
 
 impl Piece {
@@ -107,8 +112,9 @@ pub fn signature(folder: &Folder) -> Result<u64, DiskError> {
 
 /// Lê o que mudou desde `previous`. O corpo é validado e descartado.
 ///
-/// `served` devolve o prompt que está no ar por ter sido pedido antes da lista:
-/// se o arquivo dele quebrou, ele também continua nela (005 RF-16).
+/// `served` devolve o prompt em cache, com o corpo. Se o arquivo quebrou, é a
+/// versão que um pedido recebe, e ele continua na lista (005 RF-16). Sem ela, o
+/// prompt sai, porque não poderia ser entregue (005 RF-15).
 pub fn load(
     folder: &Folder,
     previous: Option<&Prompts>,
@@ -123,16 +129,21 @@ pub fn load(
     let mut pieces = Vec::with_capacity(items.len());
     for (name, item) in &items {
         let old = known.get(name.as_str()).copied();
-        let kept = old.and_then(|it| it.info.clone());
-        let (stamp, info) = match old {
-            Some(old) if old.stamp.is_some() && old.stamp == item.version() => (old.stamp, kept),
-            _ => match read(folder, name, item)? {
+        let old = old.filter(|it| it.stamp.is_some() && it.stamp == item.version());
+        let (stamp, valid) = match old {
+            Some(old) => (old.stamp, old.info.clone().filter(|_| !old.is_held)),
+            None => match read(folder, name, item)? {
                 Ok((prompt, stamp)) => (Some(stamp), Some(Arc::clone(prompt.info()))),
-                Err(stamp) => (stamp, kept.or_else(|| served(name))),
+                Err(stamp) => (stamp, None),
             },
         };
-        let name = name.as_str().into();
-        pieces.push(Piece { name, stamp, info });
+        let is_held = valid.is_none();
+        pieces.push(Piece {
+            name: name.as_str().into(),
+            stamp,
+            info: valid.or_else(|| served(name)),
+            is_held,
+        });
     }
     let infos = pieces.iter().filter_map(|piece| piece.info.clone());
     Ok(Prompts {
@@ -145,6 +156,13 @@ pub fn load(
 impl Prompts {
     pub fn signature(&self) -> u64 {
         self.signature
+    }
+
+    /// Prompts no ar com uma versão que só existe em cache.
+    pub fn held(&self) -> impl Iterator<Item = &str> {
+        let pieces = self.pieces.iter();
+        let held = pieces.filter(|piece| piece.is_held && piece.info.is_some());
+        held.map(|piece| &*piece.name)
     }
 }
 
@@ -215,6 +233,9 @@ fn read(
         Ok(prompt) => Ok((prompt, stamp)),
         Err(reason) => Err((Some(stamp), reason)),
     });
+    if prompt.is_ok() {
+        folder.journal().valid(&item.file);
+    }
     Ok(prompt.map_err(|(stamp, reason)| {
         folder.journal().invalid(&item.file, stamp, &reason);
         stamp
@@ -337,9 +358,15 @@ mod tests {
         assert!(!first_body.version().is_current(&folder.open()).unwrap());
         assert_ne!(signature(&folder.open()).unwrap(), first.signature());
 
-        let second = load(&folder.open(), Some(&first), |_| None).unwrap();
-        let third = load(&folder.open(), Some(&second), |_| None).unwrap();
+        let served = |name: &str| (name == "a").then(|| Arc::clone(first_body.prompt.info()));
+        let second = load(&folder.open(), Some(&first), served).unwrap();
+        assert_eq!(second.held().collect::<Vec<_>>(), ["a"]);
+        let third = load(&folder.open(), Some(&second), served).unwrap();
         assert_eq!(names(&third), ["a", "b"]);
+        // Sem a versão anterior, nada poderia ser entregue.
+        let fourth = load(&folder.open(), Some(&third), |_| None).unwrap();
+        assert_eq!(names(&fourth), ["b"]);
+        assert_eq!(fourth.held().count(), 0);
         let second_body = body(&folder, "a", Some(&first_body)).unwrap();
         assert_eq!(second_body.prompt.body().as_str(), "one");
         assert_eq!(folder.log().len(), 1);

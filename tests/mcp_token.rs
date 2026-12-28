@@ -29,6 +29,7 @@ mcp_tests! {
         removed_file_does_not_open_a_server_never_used,
         broken_link_does_not_open_the_server,
         lost_link_target_does_not_open_the_server,
+        empty_server_file_does_not_open_the_server,
     ]
     once: [
         tokens_belong_to_one_server,
@@ -71,6 +72,19 @@ async fn assert_access(builder: Builder, expected: [u16; 4]) {
     let logs = format!("{:?}", server.stop().await);
     for token in [GLOBAL, LOCAL, WRONG] {
         assert!(!logs.contains(token), "{logs}");
+    }
+}
+
+/// 003 RF-20: quem criou o arquivo pode ter deixado o token para depois.
+async fn empty_server_file_does_not_open_the_server(mode: Mode) {
+    for (file, text) in [
+        ("server.yaml", ""),
+        ("server.yaml", "# depois\n"),
+        ("server.json", ""),
+    ] {
+        let server = mode.builder(content("").file(file, text)).start().await;
+        assert_eq!(status(&server.mcp()).await, 503, "{file} {text:?}");
+        assert_eq!(server.wait_event("content_invalid").await["file"], file);
     }
 }
 

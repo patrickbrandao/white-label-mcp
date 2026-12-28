@@ -62,6 +62,9 @@ pub fn load_meta(folder: &Folder, previous: Option<&Meta>) -> Result<Meta, DiskE
         match parsed {
             Ok((parsed, read)) => {
                 stamp = Some(read);
+                if parsed.iter().all(|(_, result)| result.is_ok()) {
+                    journal.valid(&item.file);
+                }
                 for (path, result) in parsed {
                     let kept = || old.and_then(|it| it.entries.get(&path)).cloned();
                     let description = result
@@ -181,15 +184,24 @@ fn paths(folder: &Folder) -> Result<Paths, DiskError> {
     let mut paths = Paths::default();
     let journal = folder.journal();
     let walked = folder.content(NAME).and_then(|dir| {
+        let room = tree::Room {
+            files: folder.site.max_items,
+            folders: None,
+        };
         tree::walk(
             &dir,
-            folder.site.max_items,
-            &mut |path, _| paths.found.push(path.to_owned()),
+            room,
+            &mut |path, _| {
+                folder.seen(NAME, &dir, path);
+                paths.found.push(path.to_owned());
+            },
             &mut |path, reason| {
                 journal.invalid(&format!("{NAME}/{path}"), None, reason);
                 paths.broken.insert(path.to_owned());
             },
-        )
+        )?;
+        folder.listed(NAME, &dir);
+        Ok(())
     });
     match walked {
         Ok(()) | Err(DiskError::Missing) => Ok(paths),
@@ -638,6 +650,21 @@ mod tests {
         let resources = load(&open, None, &skills, &meta).unwrap();
         assert!(resources.used(&skills, &meta));
         resources
+    }
+
+    /// 007 RF-06.
+    #[test]
+    fn file_below_32_folders_is_read_but_not_listed() {
+        let path = |folders: usize| format!("{}f", "d/".repeat(folders));
+        let files = [32, 33, 60].map(|it| format!("resources/{}", path(it)));
+        let folder = TestFolder::new(&files.each_ref().map(|it| (it.as_str(), "x")));
+        let list = load_all(&folder).list;
+        let names: Vec<_> = list.items().iter().map(|it| &*it.name).collect();
+        assert_eq!(names, [path(32)]);
+        for folders in [32, 33, 60] {
+            let file = load_file(&folder.open(), &uri(&path(folders)));
+            assert!(file.is_ok_and(|it| it.is_some()), "{folders}");
+        }
     }
 
     #[test]

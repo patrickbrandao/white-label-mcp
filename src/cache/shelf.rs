@@ -258,6 +258,7 @@ impl State {
     /// anterior estiver em cache (007 RF-15). `key` entrou ou saiu: se o texto de
     /// alguma se perdeu, as listas são refeitas sem ela.
     fn check_held(&mut self, key: &Key) {
+        self.check_held_prompts(key);
         let Some(Value::Skills(skills)) = self.peek(&Key::Skills) else {
             return;
         };
@@ -277,16 +278,40 @@ impl State {
             return;
         }
         self.mark_stale(&Key::Skills);
-        if self.hub.has_subscribers() {
-            // Nada mudou no disco, e a checagem não perceberia.
-            for kind in [ListKind::Tools, ListKind::Resources] {
-                let known = &mut self.known[kind as usize];
-                if known.revision.is_some() {
-                    known.signature = None;
-                }
-            }
-            self.check_by(Instant::now());
+        self.relist(&[ListKind::Tools, ListKind::Resources]);
+    }
+
+    /// O mesmo para um prompt de arquivo quebrado, que está na lista só enquanto
+    /// puder ser entregue (005 RF-15).
+    fn check_held_prompts(&mut self, key: &Key) {
+        let Some(Value::Prompts(prompts)) = self.peek(&Key::Prompts) else {
+            return;
+        };
+        let is_lost = |name: &str| self.peek(&Key::Prompt(name.into())).is_none();
+        let has_lost = match key {
+            Key::Prompts => prompts.held().any(is_lost),
+            Key::Prompt(name) => is_lost(name) && prompts.held().any(|it| *it == **name),
+            _ => false,
+        };
+        if has_lost {
+            self.mark_stale(&Key::Prompts);
+            self.relist(&[ListKind::Prompts]);
         }
+    }
+
+    /// Monta as listas de novo, se houver canal: nada mudou no disco, e a checagem
+    /// não perceberia.
+    fn relist(&mut self, kinds: &[ListKind]) {
+        if !self.hub.has_subscribers() {
+            return;
+        }
+        for kind in kinds {
+            let known = &mut self.known[*kind as usize];
+            if known.revision.is_some() {
+                known.signature = None;
+            }
+        }
+        self.check_by(Instant::now());
     }
 
     /// O digest de um arquivo de skill e o conteúdo em cache precisam ser da

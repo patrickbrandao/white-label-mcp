@@ -7,17 +7,41 @@ use super::disk::{Dir, DiskError, Found, Stamp, TOO_MANY};
 /// Níveis de subpastas publicados.
 const DEPTH_MAX: usize = 32;
 
+/// Quanto uma varredura comporta.
+#[derive(Clone, Copy)]
+pub struct Room {
+    /// O que não é uma pasta, inclusive o que não será publicado.
+    pub files: usize,
+    /// `None`: as pastas contam junto com os arquivos.
+    pub folders: Option<usize>,
+}
+
+impl Room {
+    fn left(&self) -> usize {
+        self.files.saturating_add(self.folders.unwrap_or_default())
+    }
+
+    fn take(&mut self, is_folder: bool) -> Result<(), DiskError> {
+        let room = match &mut self.folders {
+            Some(folders) if is_folder => folders,
+            _ => &mut self.files,
+        };
+        *room = room.checked_sub(1).ok_or(DiskError::Refused(TOO_MANY))?;
+        Ok(())
+    }
+}
+
 /// Percorre a pasta e as subpastas, em ordem de nome. `file` recebe o caminho
 /// relativo e a versão de cada arquivo; `problem`, o que não será publicado e o
-/// motivo. Falha se houver mais de `max` itens.
+/// motivo. Falha se houver mais itens do que cabe em `room`.
 pub fn walk(
     dir: &Dir,
-    max: usize,
+    room: Room,
     file: &mut dyn FnMut(&str, Stamp),
     problem: &mut dyn FnMut(&str, &'static str),
 ) -> Result<(), DiskError> {
     let mut walk = Walk {
-        left: max,
+        room,
         chain: Vec::new(),
         file,
         problem,
@@ -26,7 +50,7 @@ pub fn walk(
 }
 
 struct Walk<'a> {
-    left: usize,
+    room: Room,
     /// Pastas em visita, pelo caminho real: um link para uma delas é um ciclo.
     chain: Vec<PathBuf>,
     file: &'a mut dyn FnMut(&str, Stamp),
@@ -35,20 +59,23 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn visit(&mut self, dir: &Dir, prefix: &str) -> Result<(), DiskError> {
-        let names = dir.names(self.left)?;
-        self.left -= names.len();
+        let names = dir.names(self.room.left())?;
         self.chain.push(dir.path().to_owned());
         let depth = self.chain.len();
         for name in names {
             let Some(text) = name.to_str().filter(|it| !it.contains(char::is_control)) else {
+                self.room.take(false)?;
                 let path = format!("{prefix}{}", name.to_string_lossy());
                 (self.problem)(&path, "the name is not UTF-8 or has control characters");
                 continue;
             };
             let path = format!("{prefix}{text}");
-            match dir.find(text) {
+            let found = dir.find(text);
+            self.room.take(matches!(found, Ok(Found::Dir(_))))?;
+            match found {
                 Ok(Found::File(found)) => (self.file)(&path, found.stamp),
-                Ok(Found::Dir(_)) if depth == DEPTH_MAX => {
+                // A própria pasta da varredura não é uma subpasta.
+                Ok(Found::Dir(_)) if depth > DEPTH_MAX => {
                     (self.problem)(&path, "too many nested folders");
                 }
                 Ok(Found::Dir(child)) if self.chain.iter().any(|it| it == child.path()) => {
@@ -90,18 +117,28 @@ mod tests {
         symlink("/etc", root.path().join("etc")).unwrap();
         symlink("b/c", root.path().join("same")).unwrap();
         let dir = Dir::open(root.path(), None).unwrap();
-        let (mut files, mut problems) = (Vec::new(), Vec::new());
-        let mut run = |max| {
+        let (mut found, mut problems) = (Vec::new(), Vec::new());
+        let mut run = |files, folders| {
             walk(
                 &dir,
-                max,
-                &mut |path, _| files.push(path.to_owned()),
+                Room { files, folders },
+                &mut |path, _| found.push(path.to_owned()),
                 &mut |path, _| problems.push(path.to_owned()),
             )
         };
-        run(100).unwrap();
-        assert!(matches!(run(3), Err(DiskError::Refused(TOO_MANY))));
-        assert_eq!(files[..4], ["a", "b/c/file", "same/file", "z"]);
+        run(100, None).unwrap();
+        // Quatro arquivos, um link recusado e quatro pastas: `b`, `b/c`, `same`
+        // e a de `b/up`, um ciclo.
+        run(9, None).unwrap();
+        run(5, Some(4)).unwrap();
+        for (files, folders) in [(8, None), (4, Some(4)), (5, Some(3)), (3, None)] {
+            let result = run(files, folders);
+            assert!(
+                matches!(result, Err(DiskError::Refused(TOO_MANY))),
+                "{files} {folders:?}"
+            );
+        }
+        assert_eq!(found[..4], ["a", "b/c/file", "same/file", "z"]);
         assert_eq!(problems[..2], ["b/up", "etc"]);
     }
 
@@ -121,7 +158,10 @@ mod tests {
         let mut files = Vec::new();
         let result = walk(
             &dir,
-            9,
+            Room {
+                files: 9,
+                folders: None,
+            },
             &mut |path, _| files.push(path.to_owned()),
             &mut |_, _| {},
         );

@@ -1464,6 +1464,150 @@ async fn prompt_served_from_the_previous_version_is_listed() {
     assert!(active.prompts().await.unwrap().items().is_empty());
 }
 
+/// 005 RF-15: sem versão anterior em cache, o prompt quebrado não poderia ser
+/// entregue, e por isso sai da lista, com aviso.
+#[tokio::test(start_paused = true)]
+async fn prompt_never_read_leaves_the_list_when_it_breaks() {
+    let rig = Rig::new(&[("prompts/a.md", "one"), ("prompts/b.md", "x")]);
+    let handle = rig.open().await;
+    let active = handle.enter();
+    assert_eq!(keys(&active.prompts().await.unwrap()), ["a", "b"]);
+    active.prompt("a").await.unwrap();
+    let mut channel = handle.subscribe(Interest::lists());
+    pass(Duration::ZERO).await;
+    for path in ["prompts/a.md", "prompts/b.md"] {
+        rig.write(path, "{{broken}}");
+    }
+    assert!(!is_quiet(&mut channel).await);
+    assert_eq!(keys(&active.prompts().await.unwrap()), ["a"]);
+    assert_eq!(active.prompt("b").await.unwrap_err(), ItemError::NotFound);
+    assert_eq!(active.prompt("a").await.unwrap().body().as_str(), "one");
+    assert!(is_quiet(&mut channel).await);
+
+    // A versão anterior saiu do cache.
+    let key = Key::Prompt("a".into());
+    drop(rig.source.0.shelf().remove("", &key));
+    assert!(!is_quiet(&mut channel).await);
+    assert!(active.prompts().await.unwrap().items().is_empty());
+    assert_eq!(active.prompt("a").await.unwrap_err(), ItemError::NotFound);
+    rig.write("prompts/a.md", "two");
+    assert!(!is_quiet(&mut channel).await);
+    assert_eq!(keys(&active.prompts().await.unwrap()), ["a"]);
+}
+
+/// 005 RF-15: um erro é registrado uma vez e, depois de uma correção, de novo.
+#[tokio::test(start_paused = true)]
+async fn error_that_comes_back_is_logged_again() {
+    let paths = [
+        "INSTRUCTIONS.md",
+        "prompts/a.md",
+        "resources/a.md",
+        "resources.yaml",
+        "skills/review/SKILL.md",
+        "skills/review/extra.md",
+        "tools.yaml",
+        "tools/t.yaml",
+    ];
+    let main = skill_text("Reviews");
+    let texts = [
+        "x",
+        "x",
+        "x",
+        "resources: {}",
+        &main,
+        "x",
+        "tools: []",
+        "command: [x]",
+    ];
+    let files: Vec<_> = paths.into_iter().zip(texts).collect();
+    let rig = Rig::new(&files);
+    let mut active = rig.enter().await;
+    let read = async |active: &Active| {
+        let _ = active.instructions().await;
+        let _ = active.tools().await;
+        let _ = active.prompts().await;
+        let _ = active.resources().await;
+        let _ = active.skill("review").await;
+        let _ = text(active, &uri("a.md")).await;
+    };
+    read(&active).await;
+    let errors = || {
+        let log = rig.folder.log().into_iter();
+        let mut log: Vec<_> = log.filter(|it| it.starts_with("content_invalid")).collect();
+        log.sort_unstable();
+        log
+    };
+    assert!(errors().is_empty());
+    for path in paths {
+        let place = rig.folder.path().join(path);
+        for round in 0..3 {
+            // O link quebrado não tem versão que o diferencie do anterior.
+            std::fs::remove_file(&place).unwrap();
+            rig.folder.link("none", path);
+            pass(INTERVAL).await;
+            read(&active).await;
+            let log = errors();
+            let start = format!("content_invalid {path}: ");
+            assert_eq!(log.len(), 1, "{path} {round}: {log:?}");
+            assert!(log[0].starts_with(&start), "{log:?}");
+            // Nem as checagens nem a liberação do cache o repetem.
+            pass(INTERVAL).await;
+            read(&active).await;
+            drop(active);
+            pass(2 * IDLE).await;
+            assert_eq!(rig.bytes(), 0);
+            active = rig.enter().await;
+            read(&active).await;
+            assert!(errors().is_empty(), "{path} {round}");
+
+            std::fs::remove_file(&place).unwrap();
+            let index = paths.iter().position(|it| *it == path).unwrap();
+            rig.write(path, texts[index]);
+            pass(INTERVAL).await;
+            read(&active).await;
+            assert!(errors().is_empty(), "{path} {round}");
+        }
+    }
+}
+
+/// O mesmo para o arquivo do servidor, o segredo que ele cita e as pastas.
+#[tokio::test(start_paused = true)]
+async fn server_error_that_comes_back_is_logged_again() {
+    let secret = tempfile::TempDir::new().unwrap();
+    let token = secret.path().join("token");
+    let file = format!("token: {{file: {}}}", token.display());
+    std::fs::write(&token, "one").unwrap();
+    let rig = Rig::with(&[("acme/server.yaml", &file)], &[MULTI]);
+    let count = || {
+        let log = rig.folder.log().into_iter();
+        log.filter(|it| it.starts_with("content_invalid")).count()
+    };
+    let open = async || {
+        pass(INTERVAL).await;
+        rig.source.open(Some("acme")).await.is_ok()
+    };
+    assert!(open().await);
+    for round in 0..3 {
+        std::fs::remove_file(&token).unwrap();
+        assert!(!open().await);
+        assert!(!open().await);
+        assert_eq!(count(), 1, "secret {round}");
+        std::fs::write(&token, "one").unwrap();
+        assert!(open().await);
+
+        rig.remove("acme/server.yaml");
+        rig.folder.link("none", "acme/server.yaml");
+        open().await;
+        open().await;
+        assert_eq!(count(), 1, "file {round}");
+        rig.remove_link("acme/server.yaml");
+        rig.write("acme/server.yaml", &file);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(open().await);
+        assert_eq!(count(), 0, "fixed {round}");
+    }
+}
+
 // --- Skills ------------------------------------------------------------------
 
 /// 007 RF-14: o digest nunca fica atrás do conteúdo entregue, nem o contrário.
@@ -1916,6 +2060,57 @@ mod watch {
             rig.open().await.token().unwrap().expose() == "two"
         })
         .await;
+    }
+
+    /// 005 RF-09: o arquivo do segredo pode ser lido, mas a pasta não pode ser
+    /// observada. A troca só é percebida pela checagem por intervalo.
+    #[tokio::test]
+    async fn folder_that_cannot_be_watched_falls_back_to_poll() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let secret = tempfile::TempDir::new().unwrap();
+        let token = secret.path().join("token");
+        fs::write(&token, "one").unwrap();
+        let allow = |mode| {
+            fs::set_permissions(secret.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o300);
+        if fs::read_dir(secret.path()).is_ok() {
+            // O root observa tudo.
+            return;
+        }
+        let server = format!("token: {{file: {}}}", token.display());
+        let files = [
+            ("closed/server.yaml", &*server),
+            ("other/tools.yaml", "tools: []"),
+            ("other/prompts/a.md", "x"),
+        ];
+        let rig = rig(&files, &[MULTI, ("WLM_REFRESH_INTERVAL", "1s")]);
+        let other = rig.source.open(Some("other")).await.unwrap().enter();
+        other.tools().await.unwrap();
+        settle(&rig).await;
+        let open = async || rig.source.open(Some("closed")).await.unwrap();
+        let _active = open().await.enter();
+        let watcher = rig.source.0.watcher.clone().unwrap();
+        until("poll", async || watcher.has_failed()).await;
+        // O outro servidor também passa a `poll`, com o que ler a partir daqui.
+        assert_eq!(other.prompts().await.unwrap().items().len(), 1);
+        rig.write("other/prompts/b.md", "x");
+        until("other server", async || {
+            other.prompts().await.unwrap().items().len() == 2
+        })
+        .await;
+        // Uma checagem por segundo de cada um, e não cinco.
+        let before = rig.operations();
+        sleep(Duration::from_secs(2)).await;
+        let checks = rig.operations() - before;
+        assert!((2..=6).contains(&checks), "{checks}");
+        fs::write(&token, "two").unwrap();
+        until("secret", async || {
+            open().await.token().unwrap().expose() == "two"
+        })
+        .await;
+        allow(0o700);
     }
 
     #[tokio::test]

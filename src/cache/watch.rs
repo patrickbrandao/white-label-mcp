@@ -51,7 +51,7 @@ mod system {
         os::fd::OwnedFd,
         path::{Path, PathBuf},
         sync::{
-            Arc, Mutex, MutexGuard, PoisonError, Weak,
+            Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
             atomic::{AtomicBool, Ordering},
         },
         thread,
@@ -107,7 +107,8 @@ mod system {
         /// Mantida durante todo um registro. As pastas de dois servidores podem
         /// ser a mesma, com um só número no sistema.
         registering: Mutex<()>,
-        started: AtomicBool,
+        /// Preenchido quando os avisos começam a ser recebidos.
+        store: OnceLock<Weak<Store>>,
         failed: AtomicBool,
     }
 
@@ -126,7 +127,7 @@ mod system {
                 fd: fd.ok().map(Arc::new),
                 watches: Mutex::default(),
                 registering: Mutex::default(),
-                started: AtomicBool::new(false),
+                store: OnceLock::new(),
                 failed: AtomicBool::new(false),
             }));
             if let Some(error) = error {
@@ -140,8 +141,14 @@ mod system {
         }
 
         fn fail(&self, reason: &str) {
-            if !self.0.failed.swap(true, Ordering::Relaxed) {
-                warn_unavailable(reason);
+            if self.0.failed.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            warn_unavailable(reason);
+            // Os outros servidores esperariam por um aviso, e o que passassem a ler
+            // não seria mais acompanhado.
+            if let Some(store) = self.0.store.get().and_then(Weak::upgrade) {
+                store.poll_all();
             }
         }
 
@@ -151,20 +158,18 @@ mod system {
         /// poucos KiB, e o Tokio só acompanha um descritor assim por uma função
         /// `unsafe`.
         pub fn start(&self, store: &Arc<Store>) {
-            if self.0.started.swap(true, Ordering::Relaxed) {
+            let weak = Arc::downgrade(store);
+            if self.0.store.set(Weak::clone(&weak)).is_err() {
                 return;
             }
             let Some(fd) = self.0.fd.clone() else { return };
-            let (watcher, weak) = (self.clone(), Arc::downgrade(store));
+            let watcher = self.clone();
             let thread = thread::Builder::new()
                 .name("watch".to_owned())
                 .stack_size(STACK)
                 .spawn(move || {
                     if let Err(error) = watcher.receive(&fd, &weak) {
                         watcher.fail(&error.to_string());
-                        if let Some(store) = weak.upgrade() {
-                            store.poll_all();
-                        }
                     }
                 });
             if let Err(error) = thread {
@@ -300,7 +305,11 @@ mod system {
 
     fn add(fd: &OwnedFd, dir: &Path) -> Result<i32, Problem> {
         let problem = |error| match error {
-            Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::ACCESS => Problem::Gone,
+            Errno::NOENT | Errno::NOTDIR | Errno::LOOP => Problem::Gone,
+            // Não muda sozinho: repetir a checagem a cada instante não ajudaria.
+            Errno::ACCESS => {
+                Problem::Unavailable("a folder cannot be watched: permission denied".to_owned())
+            }
             Errno::NOSPC => {
                 Problem::Unavailable("the limit fs.inotify.max_user_watches was reached".to_owned())
             }
