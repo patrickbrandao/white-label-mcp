@@ -57,7 +57,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 ## CI
 - GitHub Actions. A verificação completa roda a cada push no `main` e em cada tag de versão; a publicação depende dela.
 - Vulnerabilidade conhecida em dependência ou licença incompatível com Apache 2.0 reprova.
-- Falha crítica com correção disponível na imagem impede a release. As falhas altas com correção aparecem no resumo do CI. A busca roda também a cada push no `main`, e a base do Alpine é atualizada antes de cada versão.
+- Falha crítica com correção disponível na imagem impede a release. Uma busca sem resultado legível também reprova. As falhas altas com correção aparecem no resumo do CI. A busca roda também a cada push no `main`, e a base do Alpine é atualizada antes de cada versão.
 
 ## Logs
 - RF-13: uma linha JSON por evento, na saída padrão, com `ts`, `level`, `event` e `server`. Em eventos do processo, `server` é `null`.
@@ -76,8 +76,8 @@ O servidor não grava arquivos. A retenção dos logs é a do Docker; o compose 
 
 ## Critérios de aceite
 - [ ] Um push com erro de lint, teste ou conformidade reprova o CI.
-- [ ] O relatório de carga mostra as metas de [000](000-visao-geral.md) e o valor medido.
-- [ ] Um teste procura o token e os parâmetros de uma chamada nos logs em nível `debug` e não os encontra.
+- [x] O relatório de carga mostra as metas de [000](000-visao-geral.md) e o valor medido. Evidência: artefato `carga-1` do CI 52196073890.
+- [x] Um teste procura o token e os parâmetros de uma chamada nos logs em nível `debug` e não os encontra. Evidência: `tests/mcp_access.rs`, `tests/startup.rs` e `tests/tools_content.rs`.
 
 ## Fora de escopo
 Tracing com OpenTelemetry e painéis prontos.

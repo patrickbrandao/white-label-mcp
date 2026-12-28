@@ -39,7 +39,7 @@ A prioridade entre alternativas equivalentes é atender mais usuários com menos
 
 ## Critérios de aceite do MVP
 - [ ] RF-01 a RF-07 atendidos conforme as specs indicadas.
-- [ ] RNF-01 e RNF-02 comprovados pelo teste de carga de [010](010-qualidade-e-observabilidade.md).
+- [x] RNF-01 e RNF-02 comprovados pelo teste de carga de [010](010-qualidade-e-observabilidade.md). Evidência: CI 52196073890, 330 req/s com p95 de 0,42 a 0,46 ms, sem erro, e pico de 27,6 MB de 32.
 - [ ] RNF-03 cronometrado por um agente sem acesso ao código nem às specs, só ao README e à imagem publicada.
 
 ## Fora de escopo
