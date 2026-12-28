@@ -14,7 +14,7 @@
 use std::{cell::RefCell, collections::HashMap, fs, path::PathBuf, sync::Arc};
 
 use libfuzzer_sys::{Corpus, fuzz_mutator, fuzz_target};
-use serde_json::{Value, value::RawValue};
+use serde_json::{Number, Value, value::RawValue};
 use white_label_mcp::{
     content::{
         model::{Action, Command, Param, ParamType, Piece, Scalar, Template, Tool},
@@ -68,7 +68,7 @@ fuzz_target!(|data: &[u8]| -> Corpus {
             (Err(reason), Some(_)) => {
                 assert!(reason == TOO_LONG || reason.contains("must not be empty"));
             }
-            (Err(reason), None) => check_reason(reason, declaration, arguments),
+            (Err(reason), None) => check_reason(reason, command, declaration, arguments),
         }
         Corpus::Keep
     })
@@ -197,10 +197,53 @@ fn check_dashes(command: &Command, arguments: &str) {
     }
 }
 
+/// Se o motivo é, por inteiro, o nome de um parâmetro declarado e um texto que não
+/// depende do que foi enviado. Sem isto, um valor igual a um pedaço do texto, como
+/// `s not match the p`, passaria por vazamento.
+fn is_fixed(reason: &str, command: &Command) -> bool {
+    command.params.iter().any(|param| {
+        let text = reason.strip_prefix(&*param.name);
+        let Some(text) = text.and_then(|it| it.strip_prefix(": ")) else {
+            return false;
+        };
+        let item = text
+            .strip_prefix("item ")
+            .and_then(|it| it.split_once(": "));
+        let text = match item {
+            Some((index, text)) if index.parse::<usize>().is_ok() => text,
+            _ => text,
+        };
+        let limit = |text: &str, limit: &Option<Number>| {
+            let limit = limit.as_ref().map(ToString::to_string);
+            limit.is_some_and(|it| text == it)
+        };
+        match text {
+            "repeated"
+            | "required"
+            | "must be an array"
+            | "must not be empty"
+            | "is not a valid value"
+            | "must not start with a dash"
+            | "does not match the pattern"
+            | "must not have null characters"
+            | "an array must be alone in its element" => true,
+            _ => {
+                let least = text.strip_prefix("must be at least ");
+                let most = text.strip_prefix("must be at most ");
+                let kind = text.strip_prefix("must be of type ");
+                least.is_some_and(|it| limit(it, &param.minimum))
+                    || most.is_some_and(|it| limit(it, &param.maximum))
+                    || kind
+                        .is_some_and(|it| matches!(it, "string" | "integer" | "number" | "boolean"))
+            }
+        }
+    })
+}
+
 /// O motivo vai para o agente e pode ir ao log: não traz os valores (006 e 010
 /// RF-15).
-fn check_reason(reason: &str, declaration: &str, arguments: &str) {
-    if reason.starts_with("unknown parameter") {
+fn check_reason(reason: &str, command: &Command, declaration: &str, arguments: &str) {
+    if reason.starts_with("unknown parameter") || is_fixed(reason, command) {
         return;
     }
     for (_, raw) in pairs(arguments).unwrap_or_default() {

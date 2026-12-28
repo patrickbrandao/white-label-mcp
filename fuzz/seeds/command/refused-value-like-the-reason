@@ -1,0 +1,3 @@
+{"command":["x","{{a}}","{{n}}"],"params":{"a":{"pattern":"integar","required":true,"type":"string"},"n":{"maximum":5,"minimum":1,"type":"integer"}}}
+===
+{"a":"s not match the p","n":6}
