@@ -8,10 +8,10 @@ A imagem Docker é a forma de entrega do produto. A variante mínima serve à me
 
 ## Variantes
 
-| Variante | Conteúdo | Tags da versão 0.1.0 |
+| Variante | Conteúdo | Tags da versão 1.0.0 |
 |---|---|---|
-| Mínima | Alpine, binário, sh, bash, curl, jq | `0.1.0`, `0.1`, `latest` |
-| Completa | Mínima, mais Python e Node | `0.1.0-full`, `0.1-full`, `full` |
+| Mínima | Alpine, binário, sh, bash, curl, jq | `1.0.0`, `1.0`, `latest` |
+| Completa | Mínima, mais Python e Node | `1.0.0-full`, `1.0-full`, `full` |
 
 ## Requisitos
 - RF-01: as duas variantes saem para `linux/amd64` e `linux/arm64`.

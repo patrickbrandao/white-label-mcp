@@ -126,7 +126,7 @@ Valem só com o compose:
 
 ## Atualização
 
-As tags seguem a versão: `0.1.1` é fixa, `0.1` recebe correções e `latest` é a mais recente. A imagem com Python e Node acrescenta `-full`, como em `0.1.1-full`; `full` é a mais recente dela. Em produção, fixe a versão em `WLM_IMAGE` e leia o [histórico de mudanças](../CHANGELOG.md) antes de trocar.
+As tags seguem a versão: `1.0.0` é fixa, `1.0` recebe correções e `latest` é a mais recente. A imagem com Python e Node acrescenta `-full`, como em `1.0.0-full`; `full` é a mais recente dela. Em produção, fixe a versão em `WLM_IMAGE` e leia o [histórico de mudanças](../CHANGELOG.md) antes de trocar.
 
 Cada versão traz o próprio `docker-compose.yml`, com os limites dela. Atualize os dois juntos; seus ajustes ficam no `.env` e no `docker-compose.override.yml`. Com a versão fixa, troque antes a tag em `WLM_IMAGE`:
 
@@ -153,8 +153,8 @@ O servidor não guarda estado. Ao parar, ele espera até 10 s pelas chamadas em 
 As imagens não têm assinatura nem SBOM. O que as identifica é o digest, igual nos dois registros:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/patrickbrandao/white-label-mcp:0.1.1
-docker buildx imagetools inspect docker.io/tmsoftbrasil/white-label-mcp:0.1.1
+docker buildx imagetools inspect ghcr.io/patrickbrandao/white-label-mcp:1.0.0
+docker buildx imagetools inspect docker.io/tmsoftbrasil/white-label-mcp:1.0.0
 ```
 
 Para receber sempre a mesma imagem, ponha o valor de `Digest` em `WLM_IMAGE`, como `ghcr.io/patrickbrandao/white-label-mcp@sha256:...`.

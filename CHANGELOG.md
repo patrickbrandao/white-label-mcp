@@ -3,6 +3,12 @@
 Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versões [SemVer](https://semver.org/lang/pt-BR/).
 
 ## [Não lançado]
+
+## [1.0.0] - 2026-12-28
+Primeira versão estável. Variáveis, rotas, formato da pasta, eventos do log e métricas passam a seguir o SemVer; a exceção é a extensão de skills, ainda experimental no próprio MCP.
+
+**Ao vir da 0.1.1:** atualize por causa das correções de segurança. Se a raiz da pasta tem `server.json` ou `server.yaml` e também subpastas de servidores, defina `WLM_MODE` antes: sem ele, o servidor não inicia. Baixe também o `docker-compose.yml` desta versão.
+
 ### Segurança
 - O nome na URL precisa ser idêntico ao da pasta. Em volumes que não diferenciam maiúsculas, como os do Docker Desktop no macOS, outra grafia do nome abria um servidor protegido por alguns segundos quando o `server.yaml` sumia. Afeta a 0.1.1.
 - Um `server.yaml` lido no meio da gravação podia abrir o servidor sem token por até um intervalo de atualização, quando o relógio do arquivo estava adiantado, como no Docker Desktop. Afeta a 0.1.1.
@@ -40,6 +46,11 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Teste de resistência de 1 hora, com os três tipos de cliente, tools e arquivos que mudam.
 - Testes com entradas aleatórias (fuzzing) para mensagens, definições, cabeçalhos de IP e comandos.
 - Busca semanal de vulnerabilidades nas imagens publicadas e nas dependências.
+
+### Limitações conhecidas
+- As da 0.1.1 continuam valendo.
+- Não há teto de conexões por cliente: limite-as no proxy. Veja `docs/acesso.md`.
+- As imagens não têm assinatura nem SBOM.
 
 ## [0.1.1] - 2026-12-27
 Primeira versão com imagens publicadas, para uso inicial.
