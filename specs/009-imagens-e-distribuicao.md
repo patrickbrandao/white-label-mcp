@@ -31,6 +31,10 @@ A imagem Docker é a forma de entrega do produto. A variante mínima serve à me
 ## Compose
 O [docker-compose.yml](../docker-compose.yml) da raiz é o exemplo de referência: raiz somente leitura, sem privilégios adicionais, sem `init` do Docker (ver [006](006-execucao-de-tools.md)), prazo de encerramento de 15 s, limites de CPU, memória, processos e arquivos abertos, com valores ajustáveis por `.env`. O [.env.example](../.env.example) lista as variáveis, sem segredos.
 
+O limite de memória não admite swap extra (`memswap_limit` igual a `mem_limit`): sem isso, o Docker concede o mesmo tanto em swap, e uma tool com vazamento deixa a máquina inteira lenta antes de ser encerrada.
+
+Cada release no GitHub traz o `docker-compose.yml` da versão como anexo, e o README baixa o da última release. Assim, o arquivo corresponde à imagem `latest`, e não ao que está em desenvolvimento no `main`.
+
 O padrão de 256 MB de memória no compose reserva espaço para os processos das tools. A meta de 32 MB vale para o servidor e é medida à parte.
 
 ## Versionamento
