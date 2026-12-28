@@ -14,7 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -29,12 +29,13 @@ use hyper::{
     service::{Service, service_fn},
 };
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
-use rustix::net::sockopt::set_socket_send_buffer_size;
+use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
 use tokio::{
+    io::AsyncRead,
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinSet,
-    time::{Instant, sleep, timeout},
+    time::{Instant, error::Elapsed, sleep, timeout},
 };
 
 use crate::observability::log::{self, Throttle};
@@ -49,8 +50,18 @@ const HEAD_MAX: usize = 16 * 1024;
 const SEND_BUFFER: usize = 64 * 1024;
 /// Conexões de loopback aceitas além do teto, para a verificação de saúde.
 const LOOPBACK_RESERVE: usize = 8;
-/// Arquivos abertos que não são conexões do teto: a reserva acima, a entrada e
-/// as saídas do processo, os do runtime e os do conteúdo em leitura.
+/// Recusas por teto atingido que esperam o cliente fechar, ao mesmo tempo. As
+/// demais fecham na hora.
+const LINGERING_MAX: usize = 16;
+/// Espera para o cliente receber uma recusa e fechar.
+const LINGER_TIME: Duration = Duration::from_secs(1);
+/// Bytes descartados nessa espera. Cabe a maior requisição aceita.
+const LINGER_BYTES: usize = 1024 * 1024 + HEAD_MAX;
+/// Memória do sistema para o que chega a uma recusa, que o Linux dobra. Sem o
+/// valor fixo, ela cresceria até megabytes.
+const LINGER_BUFFER: usize = 64 * 1024;
+/// Arquivos abertos que não são conexões do teto: a reserva e as recusas acima,
+/// a entrada e as saídas do processo, os do runtime e os do conteúdo em leitura.
 const RESERVED_FILES: u64 = 64;
 /// Pausa após uma falha ao aceitar conexões, como falta de descritores.
 const ACCEPT_RETRY: Duration = Duration::from_millis(200);
@@ -99,7 +110,7 @@ pub fn connections_for(wanted: usize, open_files: Option<u64>, others: u64) -> u
 
 /// Arquivos que outro laço de conexões ocupa, com o teto `connections`.
 pub const fn files_for(connections: usize) -> u64 {
-    (connections + LOOPBACK_RESERVE + 1) as u64
+    (connections + LOOPBACK_RESERVE + LINGERING_MAX + 1) as u64
 }
 
 /// Cria o par que inicia e observa o encerramento.
@@ -156,6 +167,8 @@ pub async fn serve_counted(
     let _ = set_socket_send_buffer_size(&listener, SEND_BUFFER);
 
     let mut connections = JoinSet::new();
+    // Não ocupam o teto nem atrasam o encerramento: são interrompidas no fim.
+    let mut refused = JoinSet::new();
     let mut accept_warnings = Throttle::new(WARNING_INTERVAL);
     let mut limit_warnings = Throttle::new(WARNING_INTERVAL);
     let mut stopping = pin!({
@@ -175,7 +188,7 @@ pub async fn serve_counted(
                     if has_room(connections.len(), limits.connections, &stream, peer) {
                         connections.spawn(handle(stream, peer, app.clone(), shutdown.clone(), limits));
                     } else {
-                        refuse(stream);
+                        refuse(stream, &mut refused);
                         if let Some(skipped) = limit_warnings.pass(std::time::Instant::now()) {
                             log::warn("connection_limit_reached")
                                 .field("address", address)
@@ -227,17 +240,47 @@ fn is_same_host(peer: IpAddr, local: Option<IpAddr>) -> bool {
     peer.to_canonical().is_loopback() || Some(peer) == local
 }
 
-/// Responde 503 e fecha, sem esperar pelo cliente nem ocupar uma tarefa.
-fn refuse(stream: TcpStream) {
+/// Responde 503 sem esperar pela requisição.
+///
+/// Se ela chegar depois de a conexão fechar, e pela rede é o comum, o sistema
+/// responde com um erro, que pode esconder o 503 do cliente. Por isso a recusa
+/// espera em `lingering` que ele feche. Sem lugar ali, fecha na hora.
+fn refuse(stream: TcpStream, lingering: &mut JoinSet<Result<(), Elapsed>>) {
     // Continua sem bloqueio. Falhas daqui são do cliente, que já saiu.
     let Ok(mut stream) = stream.into_std() else {
         return;
     };
-    if stream.write_all(OVERLOADED).is_ok() && stream.shutdown(std::net::Shutdown::Write).is_ok() {
-        // O que já chegou, se não for lido, faz o sistema trocar o fim normal
-        // da conexão por um erro, que pode esconder a resposta.
+    if stream.write_all(OVERLOADED).is_err() || stream.shutdown(std::net::Shutdown::Write).is_err()
+    {
+        return;
+    }
+    while lingering.try_join_next().is_some() {}
+    if lingering.len() < LINGERING_MAX {
+        let _ = set_socket_recv_buffer_size(&stream, LINGER_BUFFER);
+        if let Ok(mut stream) = TcpStream::from_std(stream) {
+            lingering.spawn(timeout(LINGER_TIME, async move {
+                let mut left = LINGER_BYTES;
+                poll_fn(|cx| poll_discard(&mut stream, cx, &mut left)).await;
+            }));
+        }
+    } else {
+        // Ao menos o que já chegou não causa o erro.
         let _ = stream.read(&mut [0; 4096]);
     }
+}
+
+/// Descarta o que chega, até o cliente fechar ou `left` bytes.
+fn poll_discard(stream: &mut TcpStream, cx: &mut Context<'_>, left: &mut usize) -> Poll<()> {
+    let mut discarded = [MaybeUninit::uninit(); 4096];
+    while *left > 0 {
+        let mut buffer = tokio::io::ReadBuf::uninit(&mut discarded);
+        let result = ready!(Pin::new(&mut *stream).poll_read(cx, &mut buffer));
+        if result.is_err() || buffer.filled().is_empty() {
+            break;
+        }
+        *left = left.saturating_sub(buffer.filled().len());
+    }
+    Poll::Ready(())
 }
 
 async fn handle(
@@ -704,7 +747,7 @@ mod tests {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-            let text = std::task::ready!(self.0.poll_recv(cx));
+            let text = ready!(self.0.poll_recv(cx));
             Poll::Ready(text.map(|text| Ok(Frame::data(Bytes::from_static(text.as_bytes())))))
         }
     }
@@ -788,6 +831,64 @@ mod tests {
             }
             assert!(started.elapsed() < LIMIT, "o lugar não foi liberado");
         }
+    }
+
+    /// Recusa `count` conexões. Devolve os clientes, que não enviaram nada.
+    async fn refuse_all(
+        count: usize,
+        lingering: &mut JoinSet<Result<(), Elapsed>>,
+    ) -> Vec<TcpStream> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..count {
+            clients.push(TcpStream::connect(address).await.unwrap());
+            refuse(listener.accept().await.unwrap().0, lingering);
+        }
+        clients
+    }
+
+    #[tokio::test]
+    async fn few_refusals_wait_for_the_client_and_not_for_long() {
+        let mut lingering = JoinSet::new();
+        let started = Instant::now();
+        let mut clients = refuse_all(LINGERING_MAX + 5, &mut lingering).await;
+        assert_eq!(lingering.len(), LINGERING_MAX);
+        for client in &mut clients {
+            let answer = read_to_close(client).await;
+            assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        }
+
+        // Um cliente fecha, outro envia sem parar, e os demais não fazem nada.
+        drop(clients.remove(0));
+        assert_eq!(lingering.join_next().await.unwrap().unwrap(), Ok(()));
+        let flood = vec![b'a'; 2 * LINGER_BYTES];
+        let _ = clients[0].write_all(&flood).await;
+        assert_eq!(lingering.join_next().await.unwrap().unwrap(), Ok(()));
+        while let Some(end) = lingering.join_next().await {
+            assert!(end.unwrap().is_err());
+            assert!(started.elapsed() >= LINGER_TIME);
+        }
+        assert!(started.elapsed() < LIMIT, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn refusals_do_not_delay_the_shutdown() {
+        let limits = Limits {
+            connections: 0,
+            ..Limits::default()
+        };
+        let (address, trigger, server) = start(Router::new(), limits).await;
+        let mut clients = Vec::new();
+        for _ in 0..LOOPBACK_RESERVE + 1 {
+            clients.push(TcpStream::connect(address).await.unwrap());
+        }
+        let started = Instant::now();
+        let answer = read_to_close(clients.last_mut().unwrap()).await;
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        trigger.start();
+        assert_eq!(server.await.unwrap(), 0);
+        assert!(started.elapsed() < LINGER_TIME, "{:?}", started.elapsed());
     }
 
     #[test]

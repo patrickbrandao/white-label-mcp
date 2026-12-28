@@ -117,6 +117,37 @@ async fn connection_limit_comes_from_the_configuration() {
     assert_eq!(status(&mut connect(server.address)), "HTTP/1.1 503");
 }
 
+/// 001 RF-04: pela rede, a requisição chega depois de o servidor aceitar a
+/// conexão. O 503 não pode se perder por isso, em nenhuma das duas portas.
+#[tokio::test]
+async fn refusal_reaches_a_client_that_sends_late() {
+    let server = Server::builder(Content::new())
+        .env("WLM_CONNECTION_MAX", "1")
+        .env("WLM_METRICS_LISTEN", "127.0.0.1:0")
+        .start()
+        .await;
+    let event = server.wait_event("metrics_listening").await;
+    let metrics = event["address"].as_str().unwrap().parse().unwrap();
+    // Os tetos, mais as 8 da reserva de loopback.
+    for (address, limit) in [(server.address, 1), (metrics, 8)] {
+        let _open: Vec<_> = (0..limit + 8).map(|_| connect(address)).collect();
+        let started = Instant::now();
+        let mut clients: Vec<_> = (0..10).map(|_| connect(address)).collect();
+        for delay in [20, 50] {
+            sleep(Duration::from_millis(delay).saturating_sub(started.elapsed()));
+            // Aos poucos, como um corpo que segue os cabeçalhos.
+            for stream in &mut clients {
+                stream.write_all(REQUEST).unwrap();
+            }
+        }
+        for mut stream in clients {
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+        }
+    }
+}
+
 /// Endereço de loopback para um servidor que não pode informar a porta no log.
 /// No Linux, só deste processo de testes: é por ele que [`listening`] encontra a
 /// porta. O macOS só tem o 127.0.0.1.
