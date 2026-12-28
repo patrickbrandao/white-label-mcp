@@ -20,7 +20,7 @@ trap 'rm -rf "$FAKE"' EXIT
 export FAKE
 SCRIPTS=$PWD/scripts
 PROJECT=$FAKE/project
-mkdir -p "$FAKE/bin" "$FAKE/tags" "$PROJECT/scripts"
+mkdir -p "$FAKE/bin" "$FAKE/tags" "$FAKE/sent" "$PROJECT/scripts"
 cp "$SCRIPTS"/*.sh "$PROJECT/scripts/"
 
 # --- Comandos simulados -------------------------------------------------------
@@ -44,6 +44,19 @@ case "$1 $2 $3" in
     fi
     ;;
   "buildx imagetools create")
+    # A mesma recusa do Buildx a anotações em imagens com os tipos do Docker. O
+    # manifesto que chega aqui fica em $FAKE/sent, para conferência.
+    for argument in "$@"; do
+      case "$argument" in oci-layout://*@sha256:*) ;; *) continue ;; esac
+      layout=${argument#oci-layout://}
+      manifest=${layout%@*}/blobs/sha256/${layout##*:}
+      if grep -q vnd.docker "$manifest"; then
+        echo 'ERROR: annotations are not supported for Docker manifest lists; use "oci-mediatypes=true" when building the source images' >&2
+        exit 1
+      fi
+      name=${layout%@*}
+      cp "$manifest" "$FAKE/sent/${name##*/}"
+    done
     while [ "$#" -gt 0 ]; do
       case "$1:${2:-}" in
         --tag:oci-layout://*) ;;
@@ -122,10 +135,17 @@ blob() {
   echo "$sum"
 }
 
-# save_images <versão> <commit>: os quatro arquivos que scripts/test-image.sh
-# guardaria, só com o que release.sh lê.
+# save_images <versão> <commit> [docker|plain]: os quatro arquivos que
+# scripts/test-image.sh guardaria, só com o que release.sh lê. Sem o terceiro
+# argumento, com os tipos do OCI, do Docker 29; "docker", com os do Docker, da
+# versão 28, que está no runner; "plain", com camadas sem compressão.
 save_images() {
   local variant arch layout config manifest
+  local types=(oci.image.manifest.v1+json oci.image.config.v1+json oci.image.layer.v1.tar+gzip)
+  case "${3:-}" in
+    docker) types=(docker.distribution.manifest.v2+json docker.container.image.v1+json docker.image.rootfs.diff.tar.gzip) ;;
+    plain) types[2]=oci.image.layer.v1.tar ;;
+  esac
   mkdir -p "$FAKE/images"
   for variant in minimal full; do
     for arch in amd64 arm64; do
@@ -133,9 +153,10 @@ save_images() {
       rm -rf "$layout"
       image_json "$1" "$2" - | jq --arg arch "$arch" '.image["linux/" + $arch] + {os: "linux", architecture: $arch}' > "$FAKE/blob"
       config=$(blob "$FAKE/blob" "$layout")
-      printf '{"config":{"digest":"sha256:%s"},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip"}]}' "$config" > "$FAKE/blob"
+      printf '{"mediaType":"application/vnd.%s","config":{"mediaType":"application/vnd.%s","digest":"sha256:%s"},"layers":[{"mediaType":"application/vnd.%s","digest":"sha256:%s"}]}' \
+        "${types[0]}" "${types[1]}" "$config" "${types[2]}" "$variant-$arch" > "$FAKE/blob"
       manifest=$(blob "$FAKE/blob" "$layout")
-      printf '{"manifests":[{"digest":"sha256:%s"}]}' "$manifest" > "$layout/index.json"
+      printf '{"manifests":[{"mediaType":"application/vnd.%s","digest":"sha256:%s"}]}' "${types[0]}" "$manifest" > "$layout/index.json"
       tar -cf "$FAKE/images/$variant-$arch.tar" -C "$layout" .
     done
   done
@@ -205,6 +226,29 @@ rm "$FAKE/tags/localhost_5000_ghcr_1.2.3-full"
 accepts "retomar a publicação do mesmo commit" "${LOCAL[@]}" "${PUBLISH[@]}"
 wrote "localhost:5000/ghcr:1.2.3-full"
 if grep -q -- '--tag localhost:5000/ghcr:1.2.3 ' "$FAKE/calls"; then broken "a retomada reescreveu 1.2.3"; fi
+
+# As imagens do runner: só os tipos de mídia mudam, e o resto do manifesto é igual.
+rm -f "$FAKE/tags/localhost_5000_ghcr_"* "$FAKE/sent/"*
+save_images 1.2.3 "$REVISION" docker
+accepts "publicar imagens com os tipos do Docker" "${LOCAL[@]}" "${PUBLISH[@]}"
+for name in minimal-amd64 minimal-arm64 full-amd64 full-arm64; do
+  original=$FAKE/layout-$name/blobs/$(jq -r '.manifests[0].digest | sub(":"; "/")' "$FAKE/layout-$name/index.json")
+  OUTPUT=$(jq -c . "$original" "$FAKE/sent/$name")
+  jq -es '(.[0] | [.. | .digest? // empty]) == (.[1] | [.. | .digest? // empty]) and
+    (.[1] | [.. | .mediaType? // empty] == ["application/vnd.oci.image.manifest.v1+json",
+      "application/vnd.oci.image.config.v1+json", "application/vnd.oci.image.layer.v1.tar+gzip"])' \
+    "$original" "$FAKE/sent/$name" > /dev/null || broken "conversão de $name para o OCI"
+done
+rm -f "$FAKE/tags/localhost_5000_ghcr_"*
+save_images 1.2.3 "$REVISION" plain
+refuses "publicar camadas sem compressão" "camadas sem compressão" "${LOCAL[@]}" "${PUBLISH[@]}"
+save_images 1.2.3 outro-commit
+refuses "publicar imagens de outro commit" "não é a imagem linux/amd64 da versão 1.2.3" "${LOCAL[@]}" "${PUBLISH[@]}"
+save_images 1.2.3 "$REVISION"
+rm "$FAKE/images/minimal-arm64.tar"
+refuses "publicar sem uma das imagens" "minimal-arm64.tar" "${LOCAL[@]}" "${PUBLISH[@]}"
+save_images 1.2.3 "$REVISION"
+accepts "publicar imagens com os tipos do OCI" "${LOCAL[@]}" "${PUBLISH[@]}"
 
 commit
 refuses "publicar de outro commit" "nunca é sobrescrita" "${LOCAL[@]}" "${PUBLISH[@]}"

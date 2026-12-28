@@ -4,7 +4,8 @@
 #
 # As etapas de `scripts/verify.sh full` são divididas entre jobs simultâneos, e o
 # job `verify` reúne o resultado. As imagens que ele aprova são guardadas, e são
-# esses mesmos arquivos que o job `publish` envia: nada é construído de novo.
+# esses mesmos arquivos que o job `publish` envia: nada é construído de novo. O job
+# `rehearsal` ensaia a publicação com eles a cada push, em um registro descartável.
 #
 # Se a publicação parar no meio, "Re-run failed jobs" a completa; ver o início de
 # scripts/release.sh.
@@ -251,6 +252,33 @@ jobs:
       - name: Procurar falhas com correção disponível
         run: ./scripts/scan-images.sh "$RUNNER_TEMP/images"
 
+  # O caminho inteiro da publicação, com os mesmos arquivos e a mesma máquina do
+  # job `publish`, mas sem login e sem permissão de escrita em pacotes.
+  rehearsal:
+    name: Ensaio da publicação
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imagens-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+
+      - name: Versões das ferramentas
+        run: |
+          docker version --format 'docker {{.Server.Version}} {{.Server.Arch}}'
+          docker buildx version
+          jq --version
+
+      - name: Ensaiar em um registro local
+        run: ./scripts/rehearse-release.sh "$RUNNER_TEMP/images"
+
   # A carga mede o servidor: nada mais roda na máquina dela.
   load:
     name: Carga
@@ -304,7 +332,7 @@ jobs:
   # `needs` tenham passado; falha, cancelamento ou job pulado impedem a publicação.
   publish:
     name: Publicação no GHCR
-    needs: [version, verify, vulnerabilities]
+    needs: [version, verify, vulnerabilities, rehearsal]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

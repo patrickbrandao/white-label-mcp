@@ -2,12 +2,16 @@
 # Confere uma versão publicada nos dois registros
 # (specs/009-imagens-e-distribuicao.md).
 #
-# Uso: scripts/check-release.sh <X.Y.Z>
+# Uso: scripts/check-release.sh [--native|--tags] <X.Y.Z>
 #
 # Tags: todas existem, com o mesmo digest nos dois registros, e só com
 # linux/amd64 e linux/arm64.
 # Imagens: baixa de cada registro as duas variantes nas duas plataformas e roda o
 # roteiro curto de scripts/test-image.sh, com os limites do compose.
+#
+# --native baixa só a plataforma da máquina, sem emulação, e --tags não baixa
+# nenhuma. São para o ensaio (scripts/rehearse-release.sh); uma versão publicada é
+# conferida sem opções.
 #
 # Só as imagens que ele mesmo baixou são removidas do Docker local. A plataforma
 # diferente da máquina precisa de emulação.
@@ -16,7 +20,18 @@ cd "$(dirname "$0")/.."
 . scripts/env.sh
 . scripts/release-common.sh
 
-[ "$#" -eq 1 ] || { echo "uso: $0 <X.Y.Z>" >&2; exit 2; }
+ARCHS="amd64 arm64"
+case "${1:-}" in
+  --native)
+    ARCHS=$(docker version --format '{{.Server.Arch}}')
+    shift
+    ;;
+  --tags)
+    ARCHS=""
+    shift
+    ;;
+esac
+[ "$#" -eq 1 ] || { echo "uso: $0 [--native|--tags] <X.Y.Z>" >&2; exit 2; }
 VERSION=$1
 require_version "$VERSION"
 
@@ -95,7 +110,7 @@ check_tags
 # Os digests são iguais, mas cada registro precisa entregar todas as camadas.
 for registry in "$GHCR" "$HUB"; do
   for variant in minimal full; do
-    for arch in amd64 arm64; do check_image "$registry" "$variant" "$arch"; done
+    for arch in $ARCHS; do check_image "$registry" "$variant" "$arch"; done
   done
 done
-echo "Versão $VERSION conferida nos dois registros"
+echo "Versão $VERSION conferida nos dois registros; imagens baixadas: ${ARCHS:-nenhuma}"

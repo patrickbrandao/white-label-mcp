@@ -93,19 +93,44 @@ require_main() {
 
 # --- Publicação ---------------------------------------------------------------
 
+# to_oci <pasta>: troca os tipos de mídia do Docker pelos equivalentes do OCI, os
+# únicos que aceitam anotações no índice. O Docker 28, do runner, grava os do
+# Docker; o 29, os do OCI. Só o manifesto muda, e com ele o digest da plataforma:
+# a configuração e as camadas continuam as testadas, byte a byte.
+to_oci() {
+  local manifest digest
+  manifest="$1/blobs/$(jq -r '.manifests[0].digest | sub(":"; "/")' "$1/index.json")"
+  jq -e '.mediaType == "application/vnd.docker.distribution.manifest.v2+json"' "$manifest" > /dev/null || return 0
+  jq -c '
+    def oci: {
+      "application/vnd.docker.distribution.manifest.v2+json": "application/vnd.oci.image.manifest.v1+json",
+      "application/vnd.docker.container.image.v1+json": "application/vnd.oci.image.config.v1+json",
+      "application/vnd.docker.image.rootfs.diff.tar.gzip": "application/vnd.oci.image.layer.v1.tar+gzip"
+    }[.] // .;
+    (.mediaType, .config.mediaType, .layers[].mediaType) |= oci' "$manifest" > "$1/manifest.oci"
+  digest=$(shasum -a 256 "$1/manifest.oci" | cut -d ' ' -f 1)
+  jq --arg digest "sha256:$digest" --argjson size "$(wc -c < "$1/manifest.oci")" '
+    .manifests[0] += {mediaType: "application/vnd.oci.image.manifest.v1+json", digest: $digest, size: $size}' \
+    "$1/index.json" > "$1/index.oci"
+  mv "$1/manifest.oci" "$1/blobs/sha256/$digest"
+  mv "$1/index.oci" "$1/index.json"
+}
+
 # unpack <arquivo> <pasta> <arch>: abre o que o `docker save` gravou, que é um
 # diretório OCI, confere o conteúdo e imprime o digest do manifesto.
 unpack() {
   local digest manifest config
   mkdir -p "$2"
   tar -xf "$1" -C "$2"
-  digest=$(jq -er 'if (.manifests | length) == 1 then .manifests[0].digest else error("mais de um manifesto") end' "$2/index.json") ||
-    fail "$1: era esperada uma só imagem"
+  jq -e '.manifests | length == 1' "$2/index.json" > /dev/null || fail "$1: era esperada uma só imagem"
+  to_oci "$2" || fail "$1: não foi possível ler o manifesto"
+  digest=$(jq -r '.manifests[0].digest' "$2/index.json")
   manifest="$2/blobs/${digest/://}"
   # O armazenamento antigo do Docker guarda as camadas sem compressão, e o
   # digest seria outro.
-  jq -e '.layers | length > 0 and all(.mediaType | test("gzip$"))' "$manifest" > /dev/null ||
-    fail "$1: camadas sem compressão; o Docker precisa usar o armazenamento do containerd"
+  jq -e '.config.mediaType == "application/vnd.oci.image.config.v1+json" and (.layers | length > 0 and
+    all(.mediaType == "application/vnd.oci.image.layer.v1.tar+gzip"))' "$manifest" > /dev/null ||
+    fail "$1: camadas sem compressão ou de tipo inesperado; o Docker precisa usar o armazenamento do containerd"
   config="$2/blobs/$(jq -r '.config.digest | sub(":"; "/")' "$manifest")"
   jq -e --arg arch "$3" --arg version "$VERSION" --arg revision "$REVISION" '
     .os == "linux" and .architecture == $arch and
