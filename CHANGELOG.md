@@ -11,11 +11,19 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Ao atingir `WLM_SESSION_MAX`, sai uma sessão do cliente que tem mais sessões, e não a de outro cliente.
 
 ### Alterado
+- Em `auto`, uma raiz com `server.json` ou `server.yaml` e também subpastas com conteúdo de servidor impede a partida, com uma mensagem que pede `WLM_MODE`. Antes, parte do conteúdo ficava fora do ar sem aviso. Quem usa essa estrutura precisa definir `WLM_MODE` ao atualizar.
+- A saída de erro de uma tool tem espaço próprio, de um quarto do limite, e não encobre mais o resultado.
+- Tools com nome repetido dentro do arquivo central saem do ar, com erro no log. Antes, valia a primeira.
+- No modo vários, arquivos de servidor soltos na raiz geram um aviso no log.
 - `WLM_CACHE_MAX_BYTES` menor que 512 KiB funciona sem ajustar também `WLM_CACHE_MAX_FILE`.
 - `TRUSTED_PROXIES` recusa faixas IPv4 escritas em IPv6 com prefixo menor que 96, que cobririam endereços demais.
 
 ### Corrigido
-- Um número inteiro grande escrito com fração, como `9007199254740991.0`, chega à tool com o valor exato.
+- Um número inteiro grande escrito com fração, como `9007199254740991.0`, chega à tool com o valor exato, e zero negativo chega como `0`.
+- Uma skill aceita até 512 arquivos e, à parte, até 512 subpastas.
+- Links absolutos funcionam quando `WLM_ROOT` é, ele mesmo, um link.
+- Um prompt nunca lido que quebra sai da lista, e um erro que volta depois de corrigido aparece de novo no log.
+- Uma pasta sem permissão de observação passa a ser conferida por intervalo, com aviso, em vez de cinco vezes por segundo.
 
 ### Adicionado
 - Teste de resistência de 1 hora, com os três tipos de cliente, tools e arquivos que mudam.
