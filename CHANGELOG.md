@@ -26,4 +26,5 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Tetos no compose para `/tmp`, `/run`, `/dev/shm` e IPC System V, para uma tool não esgotar a memória.
 - README com roteiro até a primeira tool e guias de uso em `docs/`.
 - Publicação automática no GHCR por tag de versão, com cópia conferida para o Docker Hub.
+- Teste de carga da imagem mínima, com 200 clientes, 1 núcleo e 32 MB, também no CI.
 - Decisões principais: Rust, protocolo MCP próprio, cache sob demanda, tools sem shell, token opcional.

@@ -258,6 +258,15 @@ jobs:
       - name: Verificação
         run: ./scripts/verify.sh full --only load
 
+      - name: Guardar o relatório
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: carga-${{ github.run_attempt }}
+          path: target/load/report.*
+          if-no-files-found: warn
+          retention-days: 30
+
   # Aprova só com todos os outros aprovados. Sem `always()`, uma falha deixaria
   # este job pulado, e o GitHub aceita um job pulado como verificação exigida.
   verify:

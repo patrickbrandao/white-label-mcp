@@ -50,6 +50,7 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 ## Teste de carga
 - RF-09: roda na imagem mínima, com 1 núcleo e 32 MB de memória, 200 clientes simultâneos e conteúdo em cache.
 - RF-10: falha se houver menos de 300 requisições por segundo, p95 de 20 ms ou mais, erro de requisição ou encerramento por falta de memória.
+- RF-21: o relatório traz o pico do container e a memória em uso sem o cache de arquivos. O pico encosta no limite porque o sistema usa a sobra como cache, que devolve quando falta memória.
 - RF-11: mede separadamente clientes da versão 2026-07-28, clientes com sessão e conexões HTTP+SSE.
 - RF-12: no CI, máquinas compartilhadas variam. O limite de memória reprova sempre; os de vazão e latência reprovam após três tentativas.
 

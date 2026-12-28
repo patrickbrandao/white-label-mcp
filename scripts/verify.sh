@@ -399,9 +399,19 @@ run_tests() {
 
 # --- Etapas ------------------------------------------------------------------
 
-step_format() { cargo fmt --all --check; }
+# O gerador de carga não faz parte do pacote do cargo e é conferido à parte.
+LOAD_GENERATOR=tests/load/generator.rs
 
-step_lint() { cargo clippy --locked --all-targets -- -D warnings; }
+step_format() {
+  cargo fmt --all --check && rustfmt --edition 2024 --check "$LOAD_GENERATOR"
+}
+
+step_lint() {
+  local target=${CARGO_TARGET_DIR:-target}
+  cargo clippy --locked --all-targets -- -D warnings &&
+    clippy-driver --edition 2024 -D warnings --emit=metadata \
+      --out-dir "$target/load-lint" "$LOAD_GENERATOR"
+}
 
 BROKEN=""  # não vazio quando algum teste não compila
 
