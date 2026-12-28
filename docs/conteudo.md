@@ -116,6 +116,6 @@ Ao editar em produção, grave em outro nome e renomeie (`mv`), para o servidor 
 
 ## Limites
 
-- Arquivos de definição, `INSTRUCTIONS.md`, prompts e `SKILL.md`: até `WLM_CACHE_MAX_FILE`, 512 KiB.
+- Arquivos de definição, `INSTRUCTIONS.md`, prompts e `SKILL.md`: até `WLM_CACHE_MAX_FILE`, 512 KiB por padrão.
 - Resources não têm esse limite: os maiores são lidos do disco a cada pedido.
 - Cada pasta comporta 32.768 itens com o cache padrão de 16 MiB: o teto do cache dividido por 512, com mínimo de 1.024.

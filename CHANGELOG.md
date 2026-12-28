@@ -9,6 +9,13 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Trocar ou retirar um token encerra os canais de eventos abertos com o token antigo.
 - Ao atingir `WLM_SESSION_MAX`, sai uma sessão do cliente que tem mais sessões, e não a de outro cliente.
 
+### Alterado
+- `WLM_CACHE_MAX_BYTES` menor que 512 KiB funciona sem ajustar também `WLM_CACHE_MAX_FILE`.
+- `TRUSTED_PROXIES` recusa faixas IPv4 escritas em IPv6 com prefixo menor que 96, que cobririam endereços demais.
+
+### Adicionado
+- Busca semanal de vulnerabilidades nas imagens publicadas e nas dependências.
+
 ## [0.1.1] - 2026-12-27
 Primeira versão com imagens publicadas, para uso inicial.
 

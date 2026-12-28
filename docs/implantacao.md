@@ -94,7 +94,7 @@ Valem só com o compose:
 | `WLM_REFRESH_INTERVAL` | `30s` | Intervalo entre as checagens da pasta |
 | `WLM_IDLE_TIMEOUT` | `2m` | Tempo sem uso até liberar a memória do conteúdo |
 | `WLM_CACHE_MAX_BYTES` | `16MiB` | Memória para o conteúdo, somados todos os servidores |
-| `WLM_CACHE_MAX_FILE` | `512KiB` | Maior arquivo guardado em memória |
+| `WLM_CACHE_MAX_FILE` | vazio | Maior arquivo guardado em memória. Vazio: 512 KiB ou `WLM_CACHE_MAX_BYTES`, o que for menor |
 | `WLM_TOOL_TIMEOUT` | `30s` | Tempo máximo de uma tool |
 | `WLM_TOOL_MAX_OUTPUT` | `128KiB` | Saída máxima de uma tool |
 | `WLM_TOOL_MAX_PER_IP` | `30` | Tools simultâneas por IP de cliente |
