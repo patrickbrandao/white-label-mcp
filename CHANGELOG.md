@@ -26,6 +26,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Uma pasta sem permissão de observação passa a ser conferida por intervalo, com aviso, em vez de cinco vezes por segundo.
 
 ### Adicionado
+- Guias com as limitações de segurança, a raiz ambígua, os códigos HTTP de erro e todos os eventos do log.
 - Teste de resistência de 1 hora, com os três tipos de cliente, tools e arquivos que mudam.
 - Testes com entradas aleatórias (fuzzing) para mensagens, definições, cabeçalhos de IP e comandos.
 - Busca semanal de vulnerabilidades nas imagens publicadas e nas dependências.
