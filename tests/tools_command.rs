@@ -301,11 +301,18 @@ async fn output_is_cut_at_the_limit(mode: Mode) {
     assert!(is_marked_as_cut(&text), "{text}");
     assert!(server.content().has(".finished"), "a tool foi interrompida");
 
-    // O limite é o das duas saídas somadas.
-    let script = format!("{}; {} >&2; exit 1", fill(800, '#'), fill(800, '%'));
+    // A saída de erro tem um espaço próprio, de um quarto do limite.
+    let script = format!("{} >&2; {}; exit 1", fill(800, '%'), fill(1024, '#'));
     let text = fail(&mut client, "sh", json!({"script": script})).await;
-    assert_eq!(count(&text, '#') + count(&text, '%'), 1024, "{text}");
+    assert_eq!(
+        (count(&text, '#'), count(&text, '%')),
+        (1024, 256),
+        "{text}"
+    );
     assert!(is_marked_as_cut(&text), "{text}");
+    let script = format!("{} >&2; echo resultado", fill(200_000, '%'));
+    let text = succeed(&mut client, "sh", json!({"script": script})).await;
+    assert_eq!(text.trim_end(), "resultado");
 
     // O corte não quebra uma letra ao meio de forma que invalide a resposta.
     let script =

@@ -142,7 +142,7 @@ fn expected(command: &Command, arguments: &str) -> Option<Vec<String>> {
 }
 
 /// Um valor válido, como texto. Um número vai como foi escrito; se for inteiro,
-/// só com algarismos.
+/// só com algarismos. Zero negativo vai como `0` (RF-08).
 fn text(param: &Param, raw: &str) -> String {
     let (ParamType::One(scalar) | ParamType::List(scalar)) = param.kind;
     let is_digits = |it: &str| {
@@ -150,7 +150,12 @@ fn text(param: &Param, raw: &str) -> String {
             .bytes()
             .all(|it| it.is_ascii_digit())
     };
+    let is_zero = |it: &str| {
+        let digits = it.split(['e', 'E']).next().unwrap_or_default();
+        !digits.contains(|it: char| matches!(it, '1'..='9'))
+    };
     match scalar {
+        Scalar::Integer | Scalar::Number if raw.starts_with('-') && is_zero(raw) => "0".to_owned(),
         Scalar::String => serde_json::from_str(raw).unwrap(),
         Scalar::Integer if !is_digits(raw) => {
             let digits = format!("{:.0}", raw.parse::<f64>().unwrap() + 0.0);

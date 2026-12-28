@@ -12,11 +12,16 @@ const CHUNKS_PER_PIPE: u32 = 4;
 /// dezenas de MiB por segundo, em vez de ocupar um núcleo dela e um do servidor.
 const DISCARD_PAUSE: Duration = Duration::from_millis(1);
 
-/// Saída guardada, com no máximo `limit` bytes somados.
+/// A saída de erro guarda até esta parte do limite, fora dele: não ocupa o lugar do
+/// resultado, e uma tool ocupa no máximo 1,25 limite.
+const STDERR_PART: usize = 4;
+
+/// Saída guardada, cada uma até o próprio limite.
 pub struct Capture {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    limit: usize,
+    /// Da saída padrão e da de erro.
+    limits: [usize; 2],
     /// Quais das duas passaram do limite.
     is_cut: [bool; 2],
     /// Tudo o que a tool escreveu, com o que foi descartado.
@@ -25,10 +30,11 @@ pub struct Capture {
 
 impl Capture {
     pub fn new(limit: u64) -> Self {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Self {
             stdout: Vec::new(),
             stderr: Vec::new(),
-            limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            limits: [limit, limit / STDERR_PART],
             is_cut: [false; 2],
             total: 0,
         }
@@ -73,14 +79,14 @@ impl Capture {
 
     fn keep(&mut self, bytes: &[u8], index: usize) {
         self.total += bytes.len() as u64;
-        let left = self.limit - self.stdout.len() - self.stderr.len();
-        self.is_cut[index] |= bytes.len() > left;
-        let bytes = &bytes[..bytes.len().min(left)];
         let kept = if index == 0 {
             &mut self.stdout
         } else {
             &mut self.stderr
         };
+        let left = self.limits[index] - kept.len();
+        self.is_cut[index] |= bytes.len() > left;
+        let bytes = &bytes[..bytes.len().min(left)];
         let size = kept.len() + bytes.len();
         if size > kept.capacity() {
             // Dobra, mas nunca além do que ainda pode chegar.
@@ -92,35 +98,32 @@ impl Capture {
 
     /// Só a saída padrão, para uma tool que terminou bem.
     pub fn into_success(self) -> String {
-        let (limit, mut is_cut) = (self.limit, self.is_cut[0]);
-        let mut text = into_text(self.stdout, limit, &mut is_cut);
-        push_notice(&mut text, limit, is_cut);
-        text
+        into_part(self.stdout, self.limits[0], self.is_cut[0])
     }
 
     /// As duas saídas, depois do motivo da falha.
     pub fn into_failure(self, reason: &str) -> String {
-        let (mut left, mut is_cut) = (self.limit, self.is_cut != [false; 2]);
         let mut text = reason.to_owned();
-        for (title, bytes) in [("stdout", self.stdout), ("stderr", self.stderr)] {
+        let outputs = [("stdout", self.stdout), ("stderr", self.stderr)];
+        for (index, (title, bytes)) in outputs.into_iter().enumerate() {
             if bytes.is_empty() {
                 continue;
             }
-            let part = into_text(bytes, left, &mut is_cut);
-            left -= part.len();
-            text.reserve_exact(title.len() + part.len() + 64);
+            let part = into_part(bytes, self.limits[index], self.is_cut[index]);
+            text.reserve_exact(title.len() + part.len() + 4);
             text.extend(["\n\n", title, ":\n", part.trim_end_matches('\n')]);
         }
-        push_notice(&mut text, self.limit, is_cut);
         text
     }
 }
 
-/// O mesmo aviso das tools automáticas de skills.
-fn push_notice(text: &mut String, limit: usize, is_cut: bool) {
+/// Uma das saídas, com o mesmo aviso de corte das tools automáticas de skills.
+fn into_part(bytes: Vec<u8>, limit: usize, mut is_cut: bool) -> String {
+    let mut text = into_text(bytes, limit, &mut is_cut);
     if is_cut {
         text.push_str(&format!("\n[output truncated at {limit} bytes]"));
     }
+    text
 }
 
 /// Troca o que não é UTF-8 por `U+FFFD`, em até `limit` bytes: a troca pode
@@ -193,13 +196,45 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_is_for_both_outputs() {
-        let notice = "\n[output truncated at 6 bytes]";
-        assert_eq!(capture(6, b"abcdef", b"").into_success(), "abcdef");
-        let text = capture(6, b"abcdefg", b"").into_success();
-        assert_eq!(text, format!("abcdef{notice}"));
-        let text = capture(6, b"abcd", b"efgh").into_failure("Why");
-        assert_eq!(text, format!("Why\n\nstdout:\nabcd\n\nstderr:\nef{notice}"));
+    fn each_output_has_its_own_limit() {
+        let notice = "\n[output truncated at 8 bytes]";
+        let error_notice = "\n[output truncated at 2 bytes]";
+        assert_eq!(capture(8, b"abcdefgh", b"").into_success(), "abcdefgh");
+        let text = capture(8, b"abcdefghi", b"").into_success();
+        assert_eq!(text, format!("abcdefgh{notice}"));
+        for (stdout, stderr, expected) in [
+            (
+                &b"abcdefgh"[..],
+                &b"ij"[..],
+                "abcdefgh\n\nstderr:\nij".to_owned(),
+            ),
+            (
+                b"abcd",
+                b"efg",
+                format!("abcd\n\nstderr:\nef{error_notice}"),
+            ),
+            (
+                b"abcdefghi",
+                b"j",
+                format!("abcdefgh{notice}\n\nstderr:\nj"),
+            ),
+        ] {
+            let text = capture(8, stdout, stderr).into_failure("Why");
+            assert_eq!(text, format!("Why\n\nstdout:\n{expected}"));
+        }
+    }
+
+    /// RF-16: nem que a tool escreva os avisos antes.
+    #[test]
+    fn standard_error_never_takes_the_place_of_the_result() {
+        let mut capture = Capture::new(128 * 1024);
+        for _ in 0..200 {
+            capture.keep(&[b'w'; 1000], 1);
+        }
+        capture.keep(b"resultado\n", 0);
+        assert_eq!(capture.stderr.len(), 32 * 1024);
+        assert!(capture.stderr.capacity() <= 32 * 1024);
+        assert_eq!(capture.into_success(), "resultado\n");
     }
 
     #[test]

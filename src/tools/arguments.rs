@@ -194,25 +194,40 @@ fn from_default(param: &Param, value: &Value) -> Result<Given, String> {
 }
 
 /// Valor já conferido, como texto. Números vão como o cliente os escreveu, para
-/// não perder precisão; `3.0` e `3e0`, em um parâmetro inteiro, viram `3`.
+/// não perder precisão; `3.0` e `3e0`, em um parâmetro inteiro, viram `3`, e zero
+/// negativo é `0` (RF-08).
 fn text(scalar: Scalar, value: Value, raw: Option<&str>) -> String {
     let is_plain = |raw: &str| {
         scalar == Scalar::Number || raw.bytes().all(|it| it == b'-' || it.is_ascii_digit())
     };
     match value {
         Value::String(text) => text,
-        Value::Number(number) => match raw {
-            Some(raw) if is_plain(raw) => raw.to_owned(),
-            _ => match number.as_f64() {
-                // A soma troca `-0` por `0`.
-                Some(float) if scalar == Scalar::Integer && number.is_f64() => {
-                    format!("{:.0}", float + 0.0)
-                }
-                _ => number.to_string(),
-            },
-        },
+        Value::Number(number) => {
+            let text = match raw {
+                Some(raw) if is_plain(raw) => raw.to_owned(),
+                _ => match number.as_f64() {
+                    Some(float) if scalar == Scalar::Integer && number.is_f64() => {
+                        format!("{float:.0}")
+                    }
+                    _ => number.to_string(),
+                },
+            };
+            if is_negative_zero(&text) {
+                "0".to_owned()
+            } else {
+                text
+            }
+        }
         other => other.to_string(),
     }
+}
+
+/// `-0`, `-0.0`, `-0e5`... Um valor pequeno demais para o tipo não é zero.
+fn is_negative_zero(number: &str) -> bool {
+    let digits = number.split(['e', 'E']).next().unwrap_or_default();
+    digits
+        .strip_prefix('-')
+        .is_some_and(|it| it.bytes().all(|byte| matches!(byte, b'0' | b'.')))
 }
 
 /// Campos do objeto, sem interpretar os valores.
@@ -363,6 +378,15 @@ mod tests {
             ("integer", "-3", "-3"),
             ("integer", "3.0", "3"),
             ("integer", "-0.0", "0"),
+            ("integer", "-0", "0"),
+            // Sem `float_roundtrip`, seria lido como o número anterior.
+            ("integer", "9007199254740991.0", "9007199254740991"),
+            ("number", "-0", "0"),
+            ("number", "-0.0", "0"),
+            ("number", "-0.00E5", "0"),
+            ("number", "0.0", "0.0"),
+            ("number", "-0.05", "-0.05"),
+            ("number", "-1e-5", "-1e-5"),
             ("integer", "1e3", "1000"),
             (
                 "integer",
@@ -383,6 +407,11 @@ mod tests {
             build(defaults, "{}").unwrap(),
             ["3", "1.5", "true", "false"]
         );
+        let zeros = "command: [x, '{{a}}', '{{b}}', '{{c}}']\nparams:\n  \
+                     a: {type: integer, default: -0.0}\n  b: {type: number, default: -0.0}\n  \
+                     c: {type: array, items: number, default: [-0.0, -1.5]}";
+        assert_eq!(build(zeros, "{}").unwrap(), ["0", "0", "0", "-1.5"]);
+        assert_eq!(build(zeros, r#"{"c":[-0,-0e1]}"#).unwrap(), ["0"; 4]);
     }
 
     #[test]
