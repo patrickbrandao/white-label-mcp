@@ -64,10 +64,10 @@ As fases são sequenciais; dentro de cada uma, as frentes indicadas rodam em par
   - `infra`: teste de resistência, testes de entrada aleatória (fuzzing) e atualização de dependências;
   - `monitor-mcp`: leitura final das fontes oficiais.
 - **Critério de saída:**
-  - [ ] Todo critério de aceite das specs está marcado, com o teste ou a evidência que o comprova.
-  - [ ] Conformidade aprovada em todos os cenários aplicáveis, e testes próprios de 2025-03-26 e do HTTP+SSE aprovados.
-  - [ ] Teste de resistência de 1 hora sob carga, sem erro e sem crescimento de RAM acima de 10% após o aquecimento.
-  - [ ] Fuzzing de 10 minutos por alvo (JSON-RPC, YAML/JSON de definição, cabeçalhos de IP e montagem de comando), sem falha.
-  - [ ] Nenhum achado de segurança alto ou crítico em aberto; os demais registrados.
+  - [x] Todo critério de aceite das specs está marcado, com o teste ou a evidência que o comprova. Evidência: nenhum critério aberto nas specs 000 a 010.
+  - [x] Conformidade aprovada em todos os cenários aplicáveis, e testes próprios de 2025-03-26 e do HTTP+SSE aprovados. Evidência: CI 52288111897.
+  - [x] Teste de resistência de 1 hora sob carga, sem erro e sem crescimento de RAM acima de 10% após o aquecimento. Evidência: 2026-12-28, commit d536976, 1.263.803 requisições, nenhum erro e memória com 0% de variação. A primeira medição reprovou e levou à ADR 0018.
+  - [x] Fuzzing de 10 minutos por alvo (JSON-RPC, YAML/JSON de definição, cabeçalhos de IP e montagem de comando), sem falha. Evidência: 2026-12-28, commit d536976, 26,6 milhões de execuções.
+  - [x] Nenhum achado de segurança alto ou crítico em aberto; os demais registrados. Evidência: três revisões por leitura, sem achado alto nem crítico; o único médio, na leitura de `server.yaml`, foi corrigido. Não houve teste de invasão.
   - [ ] As imagens publicadas, baixadas dos dois registros, passam pelo roteiro do README nas duas variantes e plataformas.
-  - [ ] Valores de 0013 confirmados ou alterados, e nenhuma ADR provisória restante.
+  - [x] Valores de 0013 confirmados ou alterados, e nenhuma ADR provisória restante. Evidência: revisão de 2026-12-28 em 0013.

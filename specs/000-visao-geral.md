@@ -39,7 +39,7 @@ A prioridade entre alternativas equivalentes é atender mais usuários com menos
 
 ## Critérios de aceite do MVP
 - [x] RF-01 a RF-07 atendidos conforme as specs indicadas. Evidência: critérios de 001 a 008 marcados, cada um com o seu teste.
-- [x] RNF-01 e RNF-02 comprovados pelo teste de carga de [010](010-qualidade-e-observabilidade.md). Evidência: CI 52196073890, 330 req/s com p95 de 0,42 a 0,46 ms, sem erro, e pico de 27,6 MB de 32.
+- [x] RNF-01 e RNF-02 comprovados pelo teste de carga de [010](010-qualidade-e-observabilidade.md). Evidência: CI 52288111897, 330 req/s com p95 de 0,51 a 0,58 ms, sem erro, e pico de 24,4 MB de 32. Na resistência de 1 hora de 2026-12-28, com 200 clientes e tools, 26,3 MB no máximo.
 - [x] RNF-03 cronometrado por um agente sem acesso ao código nem às specs, só ao README e à imagem publicada. Evidência: 0.1.1, em 2026-12-27, 37 s até a tool do exemplo responder em um cliente MCP, com o download da imagem. O agente lê e digita quase sem demora; a estimativa dele para uma pessoa é de 3,5 minutos.
 
 ## Fora de escopo
