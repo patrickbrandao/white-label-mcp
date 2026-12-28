@@ -113,9 +113,13 @@ O Codex guarda o nome da variável, não o token. Ela precisa existir no termina
 
 Informe a URL `http://localhost:8080/mcp`, o transporte Streamable HTTP e o cabeçalho `Authorization: Bearer <token>`. Clientes que só conhecem o transporte antigo, HTTP+SSE, usam `http://localhost:8080/sse`.
 
-### 6. Continue
+### 6. Crie a sua
 
-Edite ou crie arquivos em `data/`. A mudança vale em até 30 segundos, sem reiniciar. O próximo passo é o guia de [tools](docs/tools.md).
+Copie os dois arquivos com outro nome e adapte. O nome do `.yaml` é o nome da tool, e o caminho do script em `command` é relativo a `data/`. Para testar com o curl do passo 4, troque `Mcp-Name`, `name` e `arguments`.
+
+A mudança vale em até 30 segundos, sem reiniciar. Até lá, uma tool nova responde `Unknown tool`.
+
+Para parar o servidor, rode `docker compose down`; para retirá-lo do Claude Code, `claude mcp remove meu-mcp`. O próximo passo é o guia de [tools](docs/tools.md).
 
 ## Guias
 

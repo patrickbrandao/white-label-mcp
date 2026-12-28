@@ -44,7 +44,7 @@ SemVer. Antes da 1.0.0, uma quebra de compatibilidade muda o segundo número e �
 - [x] As duas variantes iniciam nas duas plataformas com raiz somente leitura e sem privilégios. Evidência: `scripts/test-image.sh`, nos jobs nativos amd64 e arm64 do CI.
 - [x] `docker compose config` valida o arquivo de exemplo. Evidência: `scripts/test-image.sh`.
 - [x] Uma tool em Bash roda na mínima; uma em Python e outra em Node rodam na completa. Evidência: `scripts/test-image.sh`.
-- [ ] As imagens nos dois registros têm o mesmo digest por plataforma.
+- [x] As imagens nos dois registros têm o mesmo digest por plataforma. Evidência: `scripts/publish-hub.sh` e `scripts/check-release.sh 0.1.1`, em 2026-12-27.
 
 ## Fora de escopo
 Pacotes para sistemas operacionais, binários avulsos, Helm chart, assinatura de imagens e SBOM.

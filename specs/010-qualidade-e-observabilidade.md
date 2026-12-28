@@ -54,6 +54,11 @@ Os demais cenários de servidor são obrigatórios em cada versão a que se apli
 - RF-11: mede separadamente clientes da versão 2026-07-28, clientes com sessão e conexões HTTP+SSE.
 - RF-12: no CI, máquinas compartilhadas variam. O limite de memória reprova sempre; os de vazão e latência reprovam após três tentativas.
 
+## Entrada aleatória e resistência
+- RF-22: há um alvo de fuzzing para cada entrada que vem de fora ou define o que será executado: mensagens JSON-RPC, definições em YAML e JSON, cabeçalhos de IP e montagem do comando. Cada um verifica propriedades, como não falhar, não passar dos limites e nunca trocar o programa executado, e não só a ausência de `panic`. Toda falha encontrada vira teste de regressão.
+- RF-23: antes de cada versão principal, cada alvo roda 10 minutos sem falha.
+- RF-24: o teste de resistência mantém carga por 1 hora com os três tipos de cliente, chamadas de tools, arquivos que mudam e sessões que nascem e morrem. Reprova com qualquer erro ou se a RAM em uso crescer mais de 10% depois do aquecimento. Roda sozinho na máquina, antes de cada versão principal, com um modo curto para conferir o próprio teste.
+
 ## CI
 - GitHub Actions. A verificação completa roda a cada push no `main` e em cada tag de versão; a publicação depende dela.
 - Vulnerabilidade conhecida em dependência ou licença incompatível com Apache 2.0 reprova.
