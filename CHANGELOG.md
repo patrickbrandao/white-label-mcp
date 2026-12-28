@@ -11,6 +11,8 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - Ao atingir `WLM_SESSION_MAX`, sai uma sessão do cliente que tem mais sessões, e não a de outro cliente.
 
 ### Alterado
+- `Accept` com `q=0` exclui o formato, inclusive com curingas, e a faixa mais específica vence.
+- Dentro de uma sessão vale a versão negociada nela: um cabeçalho com outra versão não libera lotes.
 - Em `auto`, uma raiz com `server.json` ou `server.yaml` e também subpastas com conteúdo de servidor impede a partida, com uma mensagem que pede `WLM_MODE`. Antes, parte do conteúdo ficava fora do ar sem aviso. Quem usa essa estrutura precisa definir `WLM_MODE` ao atualizar.
 - A saída de erro de uma tool tem espaço próprio, de um quarto do limite, e não encobre mais o resultado.
 - Tools com nome repetido dentro do arquivo central saem do ar, com erro no log. Antes, valia a primeira.
@@ -19,6 +21,10 @@ Formato [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versõe
 - `TRUSTED_PROXIES` recusa faixas IPv4 escritas em IPv6 com prefixo menor que 96, que cobririam endereços demais.
 
 ### Corrigido
+- Depois de um aviso de mudança, a leitura nunca traz a versão antiga. Antes, isso ocorria em cerca de 3% das vezes sob carga.
+- Uma mudança feita logo após abrir um canal de eventos não se perde mais.
+- Uma sessão com chamada em andamento é a última do cliente a ser encerrada quando falta espaço.
+- No HTTP+SSE, a memória reservada para respostas de tools cobre o tamanho real delas.
 - Um número inteiro grande escrito com fração, como `9007199254740991.0`, chega à tool com o valor exato, e zero negativo chega como `0`.
 - Uma skill aceita até 512 arquivos e, à parte, até 512 subpastas.
 - Links absolutos funcionam quando `WLM_ROOT` é, ele mesmo, um link.
