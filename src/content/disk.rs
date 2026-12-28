@@ -133,12 +133,13 @@ impl Stamp {
     }
 
     /// Mudou há menos de `age`? Um arquivo tão novo pode ainda estar sendo
-    /// escrito.
+    /// escrito. Uma data no futuro também conta: ela vem de outro relógio, e nada
+    /// diz da idade.
     pub fn is_newer_than(&self, age: Duration) -> bool {
         let modified = Duration::from_nanos(u64::try_from(self.modified).unwrap_or_default());
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .is_ok_and(|now| now.checked_sub(modified).is_some_and(|it| it < age))
+            .is_ok_and(|now| now.checked_sub(modified).is_none_or(|it| it < age))
     }
 }
 

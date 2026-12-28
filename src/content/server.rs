@@ -19,7 +19,10 @@ const FIELDS: [&str; 6] = ["name", "title", "version", "token", "limits", "skill
 const LIMIT_FIELDS: [&str; 2] = ["toolTimeout", "toolMaxOutput"];
 /// Um arquivo alterado há menos que isto pode estar sendo escrito sem troca
 /// atômica. Lido pela metade, ele poderia ficar sem o token e abrir o acesso.
-const SETTLE: Duration = Duration::from_millis(50);
+///
+/// No Docker Desktop, o container só vê uma mudança feita no macOS depois de
+/// alguns milissegundos: até 48 em 450 medidas. A espera precisa passar disso.
+const SETTLE: Duration = Duration::from_millis(100);
 const SETTLE_TRIES: usize = 20;
 /// Consultas durante [`SETTLE`].
 const SETTLE_LOOKS: u32 = 5;
@@ -192,9 +195,13 @@ fn settled(folder: &Folder) -> Result<(Option<Item>, bool), DiskError> {
 /// Acha o arquivo e espera um pouco se ele acabou de mudar, se o destino do link
 /// falta ou, com `may_be_back`, se ele falta. `false` se ele não parou de mudar: o
 /// que foi achado não basta para abrir o acesso.
+///
+/// A data pode vir de outro relógio, como o do macOS no Docker Desktop, e estar
+/// no futuro. Por isso também serve ver a mesma versão durante [`SETTLE`].
 fn settle(folder: &Folder, mut may_be_back: bool) -> Result<(Option<Item>, bool), DiskError> {
     let mut item = folder.definition(FILE)?;
     let mut absences = 1;
+    let mut repeats = 0;
     for _ in 0..SETTLE_TRIES {
         let is_absent = item.as_ref().is_none_or(|it| it.stamp == Err(NO_TARGET));
         may_be_back |= item.is_some();
@@ -202,13 +209,16 @@ fn settle(folder: &Folder, mut may_be_back: bool) -> Result<(Option<Item>, bool)
             may_be_back && absences < SETTLE_LOOKS
         } else {
             let version = item.as_ref().and_then(Item::version);
-            version.is_some_and(|it| it.is_newer_than(SETTLE))
+            repeats < SETTLE_LOOKS && version.is_some_and(|it| it.is_newer_than(SETTLE))
         };
         if !is_waiting {
             return Ok((item, true));
         }
         thread::sleep(SETTLE / SETTLE_LOOKS);
-        item = folder.definition(FILE)?;
+        let next = folder.definition(FILE)?;
+        let is_same = items_signature(&next) == items_signature(&item);
+        repeats = if is_same { repeats + 1 } else { 0 };
+        item = next;
         absences = if is_absent { absences + 1 } else { 1 };
     }
     Ok((item, false))
@@ -832,6 +842,37 @@ mod tests {
             secrets.is_some() && barred(&folder) == "TOKEN_B"
         };
         assert!((0..10).any(is_noticed));
+    }
+
+    /// O mesmo com a data de outro relógio, adiantado, como pode ser o do macOS
+    /// para a máquina virtual do Docker Desktop.
+    #[test]
+    fn date_in_the_future_does_not_hide_a_file_being_written() {
+        fn write(path: &Path, text: &str) {
+            let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+            std::fs::write(path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(later).unwrap();
+        }
+        let is_noticed = |_| {
+            let folder = TestFolder::new(&[]);
+            let path = folder.path().join("server.yaml");
+            write(&path, "name: a\n");
+            let writer = thread::spawn(move || {
+                thread::sleep(SETTLE / 5);
+                write(&path, "name: a\ntoken: {value: s3cret}");
+            });
+            let loaded = load(&folder.open(), None).unwrap();
+            writer.join().unwrap();
+            token(&loaded) == Some("s3cret")
+        };
+        assert!((0..10).any(is_noticed));
+
+        // Parado, ele vale: a data errada não deixa o servidor fora do ar.
+        let folder = TestFolder::new(&[]);
+        write(&folder.path().join("server.yaml"), "name: a");
+        assert!(load(&folder.open(), None).unwrap().server.is_some());
+        assert!(load_secrets(&folder.open()).is_some());
     }
 
     const TOKEN: &str = "token: {value: s3cret}";
